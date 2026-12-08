@@ -97,6 +97,9 @@ function makeEnv(opts) {
   };
   const calls = { renderFlow: 0, addPub: [], revoke: [], confirm: [] };
   const toasts = [];
+  // 撤回 Promise 可延迟控制（用于 async 竞态测试）
+  let revokeResolve = null;
+  let revokeReject = null;
   // 确认弹窗：可控制"用户点了确认 / 取消"，并可选择填写的链接
   let confirmResolve = null;
   const confirmModal = function (c) {
@@ -112,6 +115,12 @@ function makeEnv(opts) {
       },
       revokePub: function (pubKey) {
         calls.revoke.push(pubKey);
+        if (o.revokeDeferred) {
+          return new Promise(function (resolve, reject) {
+            revokeResolve = resolve;
+            revokeReject = reject;
+          });
+        }
         if (o.revokeResult) return Promise.resolve(o.revokeResult);
         const res = store.deleteManualPub(pubKey);
         return Promise.resolve(res && res.deleted
@@ -154,7 +163,11 @@ function makeEnv(opts) {
     confirm: function (value) { confirmResolve({ value: value === undefined ? '' : value }); },
     // 模拟用户点「取消」
     cancel: function () { confirmResolve(false); },
-    button: function (pid) { return api.pubMarkActionHtml(pid || 'github', state.copies[pid || 'github']); }
+    button: function (pid) { return api.pubMarkActionHtml(pid || 'github', state.copies[pid || 'github']); },
+    resolveRevoke: function (v) { if (revokeResolve) revokeResolve(v); },
+    rejectRevoke: function (e) { if (revokeReject) revokeReject(e); },
+    manualOwners: function () { return windowStub.markPubManual && windowStub.markPubManual.__pendingOwners; },
+    revokeOwners: function () { return windowStub.revokeManualMark && windowStub.revokeManualMark.__inFlight; }
   };
 }
 
@@ -385,5 +398,142 @@ describe('「标记已发布」按钮状态 · 撤回', () => {
     await flush();
     expect(env.calls.revoke.length).toBe(0);
     expect(store.listPubs().length).toBe(1);
+  });
+});
+
+describe('「标记已发布」撤回与新手动确认异步竞态', () => {
+  async function markedEnv(opts) {
+    const env = makeEnv(opts);
+    env.api.markPubManual('github');
+    env.confirm('');
+    await flush(); await flush();
+    return env;
+  }
+
+  it('R-A · 旧撤回 pending 期间，新确认在业务入口被阻止；旧撤回成功后正常清理', async () => {
+    const env = await markedEnv({ revokeDeferred: true });
+    const copy = env.state.copies.github;
+    const oldOp = copy.manualMarkOp;
+    const oldKey = oldOp.pub_key;
+    const confirmCount = env.calls.confirm.length;
+
+    env.api.revokeManualMark('github');
+    expect(env.calls.revoke.length).toBe(1);
+    expect(env.revokeOwners().has(copy)).toBe(true);
+
+    env.api.markPubManual('github');
+    expect(env.calls.confirm.length).toBe(confirmCount);
+    expect(env.manualOwners().has(copy)).toBe(false);
+    expect(copy.manualMarkPending).toBeFalsy();
+
+    env.resolveRevoke({ ok: true, deleted: 1 });
+    await flush(); await flush();
+
+    expect(copy.manualMarkOp).toBeUndefined();
+    expect(copy.done).toBe(false);
+    expect(env.state.pubLog.some(function (r) { return r.pub_key === oldKey; })).toBe(false);
+    expect(env.button('github')).toContain(BTN_MARK);
+    expect(env.revokeOwners().has(copy)).toBe(false);
+  });
+
+  it('R-B · 旧撤回失败：新确认被阻止，原状态保留，撤回 token 释放', async () => {
+    const env = await markedEnv({ revokeDeferred: true });
+    const copy = env.state.copies.github;
+    const oldOp = copy.manualMarkOp;
+    const oldKey = oldOp.pub_key;
+    const confirmCount = env.calls.confirm.length;
+
+    env.api.revokeManualMark('github');
+    env.api.markPubManual('github');
+    expect(env.calls.confirm.length).toBe(confirmCount);
+
+    env.resolveRevoke({ ok: false, deleted: 0, error: 'revoke-failed' });
+    await flush(); await flush();
+
+    expect(copy.manualMarkOp).toBe(oldOp);
+    expect(copy.manualMarkOp.pub_key).toBe(oldKey);
+    expect(env.state.pubLog.some(function (r) { return r.pub_key === oldKey; })).toBe(true);
+    expect(env.button('github')).toContain(BTN_REVOKE);
+    expect(env.revokeOwners().has(copy)).toBe(false);
+
+    const afterFail = env.calls.confirm.length;
+    env.api.markPubManual('github');
+    expect(env.calls.confirm.length).toBe(afterFail + 1);
+    env.cancel();
+    await flush();
+  });
+
+  it('R-C · 撤回期间 copy 被替换：旧撤回不触碰新 copy 状态', async () => {
+    const env = await markedEnv({ revokeDeferred: true });
+    const oldCopy = env.state.copies.github;
+    env.api.revokeManualMark('github');
+
+    const newCopy = { title: '新', body: '', tags: [], done: false, time: '' };
+    env.state.copies.github = newCopy;
+    const beforeConfirm = env.calls.confirm.length;
+    env.api.markPubManual('github');
+    expect(env.calls.confirm.length).toBe(beforeConfirm + 1);
+    env.confirm('');
+    await flush(); await flush();
+
+    const newOp = newCopy.manualMarkOp;
+    expect(newOp).toBeTruthy();
+    const newKey = newOp.pub_key;
+    expect(env.state.pubLog.some(function (r) { return r.pub_key === newKey; })).toBe(true);
+
+    env.resolveRevoke({ ok: true, deleted: 1 });
+    await flush(); await flush();
+
+    expect(env.state.copies.github).toBe(newCopy);
+    expect(newCopy.manualMarkOp).toBe(newOp);
+    expect(newCopy.manualMarkPending).toBe(false);
+    expect(env.state.pubLog.some(function (r) { return r.pub_key === newKey; })).toBe(true);
+    expect(env.revokeOwners().has(oldCopy)).toBe(false);
+  });
+
+  it('R-D · 防御性测试：旧撤回不能清理同 copy 上后来建立的 token/pending', async () => {
+    const env = await markedEnv({ revokeDeferred: true });
+    const copy = env.state.copies.github;
+    const oldOp = copy.manualMarkOp;
+    const oldKey = oldOp.pub_key;
+
+    env.api.revokeManualMark('github');
+    // 正常入口已被 guard 阻止；这里直接构造异常交错，专门验证回调侧所有权防线。
+    const defensiveToken = { defensive: true };
+    env.manualOwners().set(copy, defensiveToken);
+    copy.manualMarkPending = true;
+
+    env.resolveRevoke({ ok: true, deleted: 1 });
+    await flush(); await flush();
+
+    expect(copy.manualMarkPending).toBe(true);
+    expect(env.manualOwners().get(copy)).toBe(defensiveToken);
+    expect(copy.manualMarkOp).toBe(oldOp);
+    expect(env.state.pubLog.some(function (r) { return r.pub_key === oldKey; })).toBe(true);
+    expect(env.revokeOwners().has(copy)).toBe(false);
+  });
+
+  it('R-E · 防御性测试：新操作已成功后旧撤回返回，不得覆盖新状态', async () => {
+    const env = await markedEnv({ revokeDeferred: true });
+    const copy = env.state.copies.github;
+
+    env.api.revokeManualMark('github');
+    // 正常入口已被 guard 阻止；这里直接模拟“新操作已经写入成功”的异常交错。
+    const newOp = { pub_key: 'manual|github|w1|mk_new_success', url: '', time: 'new' };
+    copy.manualMarkOp = newOp;
+    copy.done = true;
+    copy.time = 'new';
+    copy.manualMarkPending = false;
+    if (env.manualOwners()) env.manualOwners().delete(copy);
+    env.state.pubLog.push({ pub_key: newOp.pub_key, status: 'manual', session: true });
+
+    env.resolveRevoke({ ok: true, deleted: 1 });
+    await flush(); await flush();
+
+    expect(copy.manualMarkOp).toBe(newOp);
+    expect(copy.done).toBe(true);
+    expect(copy.time).toBe('new');
+    expect(env.state.pubLog.some(function (r) { return r.pub_key === newOp.pub_key; })).toBe(true);
+    expect(env.revokeOwners().has(copy)).toBe(false);
   });
 });

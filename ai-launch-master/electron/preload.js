@@ -235,6 +235,23 @@ contextBridge.exposeInMainWorld('api', {
   //   work-videos/、saved-videos/、videos/、voice-profiles/ 永不触碰。
   //   protectPath：当前会话仍在使用的成品视频（主进程一律保留该文件）。
   videoTempCleanup: (protectPath) => ipcRenderer.invoke('video-temp:cleanup', protectPath || ''),
+  // ── 视频缓存管理（设置页手动清理）────────────────────────────────────
+  // 三个窄范围 API，与主进程 IPC channel 一一对应：
+  //   video-cache:scan         —— 无参数；不接受任何路径参数
+  //   video-cache:open-folder  —— 只接受 'recorder' | 'final'
+  //   video-cache:purge        —— 只接受 { tokens: string[], protectPath?: string }
+  // ★ 不暴露通用文件删除 API，也不暴露通用路径打开 API。
+  //   renderer 只能提交扫描阶段拿到的 token，绝不能提交任意绝对路径 / 文件名 / sidecar 路径。
+  videoCacheScan: () => ipcRenderer.invoke('video-cache:scan'),
+  videoCacheOpenFolder: (group) => ipcRenderer.invoke('video-cache:open-folder', { group: String(group || '') }),
+  videoCachePurge: (payload) => {
+    const p = payload || {};
+    return ipcRenderer.invoke('video-cache:purge', {
+      tokens: Array.isArray(p.tokens) ? p.tokens.slice() : [],
+      // protectPath 仅用于"当前会话成品"这一层额外保护，主进程仍会重新做完整校验
+      protectPath: String(p.protectPath || '')
+    });
+  },
   // 抓取作品信息（GitHub / 普通网址）
   fetchMeta: (url) => ipcRenderer.invoke('fetch:meta', url),
   // 自动发布浏览器（内置登录态自动填表/发布）

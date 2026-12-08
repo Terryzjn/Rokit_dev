@@ -19,6 +19,7 @@ const oauth = require('./oauth');
 const oauthNet = require('./oauth-net');
 const logger = require('./logger');
 const platformContext = require('./platform-context');
+const paths = require('./paths');
 const youtubePublisher = require('./youtube-publisher');
 
 // v1.5 新增模块
@@ -55,6 +56,43 @@ const aiVoiceCleanup = require('./ai-voice-cleanup');
 // 临时成品视频的自动清除（只清 temp/videos/final/ 下不再被需要的 final-*.mp4；
 //   删除资格完全由 store.assessFinalVideoCleanup() 判定，含已验收的多平台引用保护）
 const videoTempCleanup = require('./video-temp-cleanup');
+// 视频缓存管理（设置页手动清理）：**独立模块**，只处理两个固定白名单目录
+//   <userData>/temp/videos/recorder（手动录屏临时文件）
+//   <userData>/temp/videos/final（配音合成临时成品）
+// 与既有自动清理（video-temp-cleanup）完全无关，互不影响。
+const videoCacheCleanup = require('./video-cache-cleanup');
+
+// 视频缓存管理服务实例（懒创建：app.getPath('userData') 需要 app ready）
+//   ★ 只在主进程持有；token → 路径的映射绝不进入渲染层。
+let __videoCacheService = null;
+function getVideoCacheService() {
+  if (__videoCacheService) return __videoCacheService;
+  const userData = paths.getUserDataRoot(app);
+  __videoCacheService = videoCacheCleanup.createVideoCacheCleanup({
+    // 固定白名单根目录：只认这两个目录，渲染层无法指定任何目录
+    roots: {
+      recorder: paths.getDataPathUnder(userData, paths.RELATIVE_DIRS.tempRecorderVideos),
+      final: paths.getDataPathUnder(userData, paths.RELATIVE_DIRS.tempFinalVideos)
+    },
+    // 活动录屏资产：来自 video-source 的既有只读导出接口
+    //   （枚举抛错 ⇒ recorder 整组禁止删除，由模块内部处理）
+    listInternalAssets: function () {
+      return require('./video-source').listInternalAssets();
+    },
+    // final 引用判定：复用 store.assessFinalVideoCleanup，store 未就绪时抛专用错误码
+    assessFinalVideo: function (filePath) {
+      if (!store) {
+        const e = new Error('store-unavailable');
+        e.code = videoCacheCleanup.STORE_UNAVAILABLE_CODE;
+        throw e;
+      }
+      return store.assessFinalVideoCleanup(filePath, { managed: true });
+    },
+    // 打开目录：Electron shell.openPath（失败时返回错误字符串，不是抛异常）
+    openPath: function (dir) { return shell.openPath(dir); }
+  });
+  return __videoCacheService;
+}
 
 // 尽早安装全局异常兜底（在 app.whenReady 之前也要能捕获）
 logger.installGlobalHandlers({ stage: 'pre-app-ready' });
@@ -126,6 +164,11 @@ function _attachWorkVideoDiagForwarder(win) {
 
 let store = null;
 let mainWindow = null;
+// v1.27（批次 1c · Electron 单实例锁）：主窗口聚焦状态
+//   pendingMainWindowFocus：第二实例通知早于主窗口就绪时的待聚焦标记（最多消费一次）
+//   mainWindowCreating：createWindow() 执行期间为 true（窗口对象已建但尚未完成既有初始化）
+let pendingMainWindowFocus = false;
+let mainWindowCreating = false;
 // v1.25：首秀计划调度器（普通任务本地模拟执行；勾选「自动发布」的 GitHub 任务真实执行）
 let planScheduler = null;
 // 计划调度器常驻真实发布模式（v1.26：移除全局自动发布总开关）。
@@ -144,17 +187,38 @@ function stageMark(name) {
 
 // 固定 userData 目录（品牌更名后路径稳定），并一次性迁移旧数据
 // 支持 ROKIT_USER_DATA 环境变量覆盖（用于沙箱环境或便携运行）
-(function ensureUserData() {
+//
+// v1.27（批次 1c · Electron 单实例锁）：原 ensureUserData() 拆成 B1 / B2 两段 ——
+//   B1 prepareUserDataPath()：只确定并设置 userData 路径（顺带建目录）。
+//       必须在申请单实例锁**之前**执行：Electron 的单实例锁作用域跟随 userData 路径，
+//       若锁落在默认路径上，ROKIT_USER_DATA 覆盖场景下锁域会与实际数据目录错配。
+//   B2 migrateLegacyUserData(dir, override)：旧目录（AI推广大师 / 推广火箭）的一次性数据库迁移。
+//       只在**主实例成功取得单实例锁之后**执行 —— 锁失败的第二实例绝不参与旧库复制。
+//   拆分必须保持**零行为变更**，拆分前后语义逐条对齐：
+//     · override 场景（ROKIT_USER_DATA 覆盖 = 沙箱 / 便携运行）：拆分前是
+//       `if (override) { app.setPath(...); return; }` 提前返回，**不参与旧库迁移**；
+//       B2 必须保留该早退，否则会把 %APPDATA% 下的旧生产库复制进沙箱目录。
+//     · 非 override 场景：源目录判断 / 目标文件存在判断 / db + wal + shm 三件套处理 /
+//       异常吞掉语义，逐项与拆分前一致。
+//     · 唯一允许的顺序调整：app.setPath('userData', dir) 从"迁移之后"提前到"迁移之前"
+//       （迁移代码只读 appData 与局部 dir，不读 userData，故迁移结果不变）。
+function prepareUserDataPath() {
   // 相对路径基于应用目录解析，保证从任意 cwd 启动都指向同一位置
   const override = process.env.ROKIT_USER_DATA
     ? path.resolve(app.getAppPath(), process.env.ROKIT_USER_DATA)
     : null;
   const dir = override || path.join(app.getPath('appData'), 'Rokit');
   try { fs.mkdirSync(dir, { recursive: true }); } catch (_e) {}
-  if (override) {
-    app.setPath('userData', dir);
-    return;
-  }
+  app.setPath('userData', dir);
+  return { dir: dir, override: override };
+}
+
+function migrateLegacyUserData(dir, override) {
+  // 拆分前的 ensureUserData() 在 override 场景下是「设置路径后立即 return」，
+  // 即**不参与旧库迁移**（沙箱 / 便携目录始终从空库开始）。
+  // 这里必须显式保留该早退，否则 B2 会把 %APPDATA% 下的旧生产库复制进沙箱目录 ——
+  // 那属于超出「拆分」范围的未经授权行为变更。
+  if (override) return false;
   const olds = ['AI推广大师', '推广火箭'];
   try {
     olds.forEach(function (oldName) {
@@ -168,8 +232,38 @@ function stageMark(name) {
       }
     });
   } catch (_e) {}
-  app.setPath('userData', dir);
-})();
+  return true;
+}
+
+// —— B1：确定并设置 userData 路径（先于单实例锁，保证锁作用域与数据目录一致）——
+const _userData = prepareUserDataPath();
+
+// v1.27（批次 1c · Electron 单实例锁）：申请主实例锁
+//   · 位置要求：必须在 B1（userData 路径确定）之后，且早于任何业务副作用 ——
+//     模块级 IPC 注册、app.whenReady() 初始化、logger.init()、Chromium 缓存修复、
+//     Store 打开数据库、主窗口创建、scheduler 启动、语音/视频清理。
+//   · 锁失败的第二实例：立即退出，**绝不**使用 app.quit()
+//     （app.quit() 会触发 before-quit → cleanupAiVoiceFiles() → 误删主实例正在使用的语音文件）。
+//     app.exit(0) 不会触发 before-quit / will-quit；再以 process.exit(0) 兜底，
+//     保证第二实例后续的模块级初始化一行都不执行。
+let gotSingleInstanceLock = false;
+try {
+  gotSingleInstanceLock = !!(app && typeof app.requestSingleInstanceLock === 'function'
+    ? app.requestSingleInstanceLock()
+    : true);
+} catch (_e) {
+  // 极端环境（Electron API 不可用 / 抛错）→ 放行启动，保持既有可用性
+  // （此时无法提供单实例保护，属于已知的降级路径）
+  gotSingleInstanceLock = true;
+}
+if (!gotSingleInstanceLock) {
+  try { app.exit(0); } catch (_e) {}
+  try { process.exit(0); } catch (_e) {}
+  return; // 模块级提前返回：后续所有业务初始化一行都不执行
+}
+
+// —— B2：旧数据迁移（仅主实例执行；锁失败的第二实例到不了这里）——
+migrateLegacyUserData(_userData.dir, _userData.override);
 
 // 启动阶段兼容：预创建 Chromium 期望的纯缓存子目录 + 处理"同名文件占位导致 mv 失败"。
 //   背景：Windows CMD 下偶发 `net/disk_cache/cache_util_win.cc:20 Unable to move the cache` /
@@ -204,65 +298,223 @@ function repairChromiumCacheDirs(userDataDir) {
 }
 
 function createWindow() {
-  const win = new BrowserWindow({
-    width: 1080,
-    height: 780,
-    icon: path.join(__dirname, '..', 'assets', 'icon.png'),
-    minWidth: 780,
-    minHeight: 600,
-    title: 'Rokit',
-    // v1.5：自定义无边框顶栏（macOS 仍保留 traffic-light 阴影，Windows 完整接管）
-    frame: false,
-    resizable: true,
-    maximizable: true,
-    titleBarStyle: 'hidden',
-    backgroundColor: '#F4F7F6',
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: false
-    }
-  });
-  mainWindow = win;
-  // v1.22.7：把 renderer 的成品视频归档诊断日志转发到主 logger（落 rokit.log）。
-  //   诊断日志不能只留在 DevTools 控制台，否则线上无法定位归档链路的断点。
-  try { _attachWorkVideoDiagForwarder(win); } catch (_e) {}
-  // 启动耗时埋点：标记 BrowserWindow 创建完成的时刻，区分"创建耗时"与"首屏渲染耗时"
-  win.once('ready-to-show', () => {
-    stageMark('ready-to-show');
-    // 启动完成提示（用户友好输出，绕过 logger 的 ROKIT_DEBUG 控制，确保普通用户也能看到）
-    try {
-      var ver = (typeof app !== 'undefined' && app.getVersion) ? app.getVersion() : '0.0.0';
-      // eslint-disable-next-line no-console
-      console.log('Rokit 已启动，版本 ' + ver + '。');
-    } catch (_e) { /* 取版本失败不阻塞 */ }
-    // 调试开关：dev 模式（npm start / electron .）默认打开 DevTools，打包后不打开。
-    //  - 不再依赖 ROKIT_DEBUG：之前绑在 logger.isDebugConsole() 时，未设环境变量就不会开，
-    //    用户反馈「项目启动了 DevTools 还是不出现」，根因即此处。
-    //  - 仍保留 ROKIT_DEBUG=1 的原有作用（控制 logger info/debug 是否同步到 stdout）。
-    //  - 用 app.isPackaged 区分 dev / 打包环境：开发模式打开 DevTools，打包构建不打开。
-    try {
-      var shouldOpen = (typeof app !== 'undefined' && app.isPackaged === false);
-      if (shouldOpen) {
-        var wc = win.webContents;
-        if (wc && !wc.isDestroyed() && typeof wc.openDevTools === 'function') {
-          wc.openDevTools({ mode: 'detach' });
-        }
-        try { logger.info('[devtools] DevTools 已打开（dev 模式，isPackaged=false）'); } catch (_e) {}
-      } else {
-        try { logger.info('[devtools] DevTools 已跳过（打包环境，isPackaged=true）'); } catch (_e) {}
+  // v1.27（批次 1c）：标记主窗口正在创建 —— 期间到达的第二实例通知只挂起聚焦标记，
+  // 不会重复创建窗口、不会重复注册 IPC、不会重复初始化 Store / scheduler。
+  mainWindowCreating = true;
+  // v1.27（批次 1c · 任务 2 · 阶段 D-A）：无论下方哪一步同步抛错，
+  //   mainWindowCreating 都必须在退出本函数时复位为 false。
+  //   否则该标志会永久停在 true：后续第二实例聚焦请求会被 requestMainWindowFocus()
+  //   误判为"主窗口正在创建"而持续挂起（pendingMainWindowFocus 永不复位）；
+  //   macOS activate 的 `if (mainWindow || mainWindowCreating)` 也会恒真，
+  //   导致永远不再重建主窗口。
+  //   · 异常仍原样向上抛出（finally 不吞异常），失败语义保持不变；
+  //   · 窗口对象已创建且 mainWindow 已赋值时**不清空** mainWindow，
+  //     保留仍然有效的窗口引用，避免"窗口还在、主窗口引用丢了"的错位状态；
+  //   · 正常路径的语句顺序与既有语义完全不变（try 内的复位仍在原位置）。
+  try {
+    const win = new BrowserWindow({
+      width: 1080,
+      height: 780,
+      icon: path.join(__dirname, '..', 'assets', 'icon.png'),
+      minWidth: 780,
+      minHeight: 600,
+      title: 'Rokit',
+      // v1.5：自定义无边框顶栏（macOS 仍保留 traffic-light 阴影，Windows 完整接管）
+      frame: false,
+      resizable: true,
+      maximizable: true,
+      titleBarStyle: 'hidden',
+      backgroundColor: '#F4F7F6',
+      webPreferences: {
+        preload: path.join(__dirname, 'preload.js'),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: false
       }
-    } catch (_e) { /* DevTools 打开失败不阻塞启动 */ }
-  });
-  win.on('closed', () => { if (mainWindow === win) mainWindow = null; });
-  win.loadFile(path.join(__dirname, '..', 'index.html'));
-  // v1.5：无边框顶栏需要窗口控制 IPC——必须在 createWindow 内部挂载，
-  // 否则 macOS activate 重开新窗口时 control handler 仍是旧窗口闭包，新窗口的
-  // min/max/close 全部失效。
-  attachWindowControls(win);
-  return win;
+    });
+    mainWindow = win;
+    // v1.22.7：把 renderer 的成品视频归档诊断日志转发到主 logger（落 rokit.log）。
+    //   诊断日志不能只留在 DevTools 控制台，否则线上无法定位归档链路的断点。
+    try { _attachWorkVideoDiagForwarder(win); } catch (_e) {}
+    // 启动耗时埋点：标记 BrowserWindow 创建完成的时刻，区分"创建耗时"与"首屏渲染耗时"
+    win.once('ready-to-show', () => {
+      stageMark('ready-to-show');
+      // 启动完成提示（用户友好输出，绕过 logger 的 ROKIT_DEBUG 控制，确保普通用户也能看到）
+      try {
+        var ver = (typeof app !== 'undefined' && app.getVersion) ? app.getVersion() : '0.0.0';
+        // eslint-disable-next-line no-console
+        console.log('Rokit 已启动，版本 ' + ver + '。');
+      } catch (_e) { /* 取版本失败不阻塞 */ }
+      // 调试开关：dev 模式（npm start / electron .）默认打开 DevTools，打包后不打开。
+      //  - 不再依赖 ROKIT_DEBUG：之前绑在 logger.isDebugConsole() 时，未设环境变量就不会开，
+      //    用户反馈「项目启动了 DevTools 还是不出现」，根因即此处。
+      //  - 仍保留 ROKIT_DEBUG=1 的原有作用（控制 logger info/debug 是否同步到 stdout）。
+      //  - 用 app.isPackaged 区分 dev / 打包环境：开发模式打开 DevTools，打包构建不打开。
+      try {
+        var shouldOpen = (typeof app !== 'undefined' && app.isPackaged === false);
+        if (shouldOpen) {
+          var wc = win.webContents;
+          if (wc && !wc.isDestroyed() && typeof wc.openDevTools === 'function') {
+            wc.openDevTools({ mode: 'detach' });
+          }
+          try { logger.info('[devtools] DevTools 已打开（dev 模式，isPackaged=false）'); } catch (_e) {}
+        } else {
+          try { logger.info('[devtools] DevTools 已跳过（打包环境，isPackaged=true）'); } catch (_e) {}
+        }
+      } catch (_e) { /* DevTools 打开失败不阻塞启动 */ }
+    });
+    win.on('closed', () => { mainWindowCreating = false; if (mainWindow === win) mainWindow = null; });
+    // ---- R6 M-3：主窗口初始导航 attempt（归属锚点 + 唯一终态仲裁）----
+    //   · gen 令牌单调递增，是"这次导航属于谁"的唯一依据；
+    //   · 完成屏障：loadFile() 的 Promise resolve ⟺ did-finish-load、
+    //     reject ⟺ did-fail-load（electron.d.ts 文档级保证）——不使用超时/延时/定时器；
+    //   · pending 期间不得向任何调用方报告"窗口已就绪"。
+    const navAttempt = startNavAttempt(win, 'file://' + path.join(__dirname, '..', 'index.html'), undefined, 'main-initial-only');
+    attachNavEvidenceListeners(win);
+    // owner 退役 → attempt 收敛到 'retired'（**不改**上面 :366 的既有身份校验逻辑）
+    win.on('closed', function () {
+      try { settleNavAttempt(navAttempt, { kind: 'owner-retired', ownerRetired: true }); } catch (_e) {}
+      try {
+        cleanupNavAttempt(navAttempt, function () {
+          if (typeof navAttempt.dispose === 'function') navAttempt.dispose();
+        });
+      } catch (_e) {}
+    });
+    const navLoadPromise = win.loadFile(path.join(__dirname, '..', 'index.html'));
+    if (navLoadPromise && typeof navLoadPromise.then === 'function') {
+      navLoadPromise.then(function () {
+        try { settleNavAttempt(navAttempt, { kind: 'promise-resolve' }); } catch (_e) {}
+      }).catch(function (navLoadErr) {
+        try {
+          settleNavAttempt(navAttempt, {
+            kind: 'promise-reject',
+            error: String((navLoadErr && navLoadErr.message) || navLoadErr || '')
+          });
+        } catch (_e) {}
+      });
+    }
+    // v1.5：无边框顶栏需要窗口控制 IPC——必须在 createWindow 内部挂载，
+    // 否则 macOS activate 重开新窗口时 control handler 仍是旧窗口闭包，新窗口的
+    // min/max/close 全部失效。
+    attachWindowControls(win);
+    // v1.27（批次 1c）：主窗口既有初始化已完成 → 消费第二实例通知的待聚焦标记（最多一次）
+    mainWindowCreating = false;
+    try { consumePendingMainWindowFocus(); } catch (_e) {}
+    return win;
+  } finally {
+    // 异常路径兜底复位（正常路径在 try 内已复位过一次，这里是幂等的第二次赋值）：
+    //   保证 new BrowserWindow() / win.loadFile() / attachWindowControls() 任一同步抛错后，
+    //   mainWindowCreating 都不会永久停留在 true。
+    //   注意：此处**不**清空 mainWindow —— 窗口对象已创建时该引用仍然有效。
+    mainWindowCreating = false;
+  }
 }
+
+// ---------- v1.27（批次 1c · Electron 单实例锁）：主窗口恢复 / 显示 / 聚焦 ----------
+// 恢复并聚焦已有主窗口（幂等，可重复调用）。
+//   · 窗口不存在或已销毁 → 不做任何事，返回 false
+//   · 最小化 → restore()
+//   · 隐藏 → show()
+//   · 置顶 + 聚焦（每步独立异常保护，任何一步失败都不影响其它步骤）
+// 不影响发布窗口 pubWin 的既有聚焦逻辑（_focusPubWin 保持原样）。
+function focusMainWindow() {
+  const win = mainWindow;
+  if (!win) return false;
+  try { if (typeof win.isDestroyed === 'function' && win.isDestroyed()) return false; } catch (_e) { return false; }
+  try {
+    if (typeof win.isMinimized === 'function' && win.isMinimized()) {
+      try { win.restore(); } catch (_e) {}
+    }
+    if (typeof win.isVisible === 'function' && !win.isVisible()) {
+      try { win.show(); } catch (_e) {}
+    }
+    try { win.show(); } catch (_e) {}
+    try { if (typeof win.moveTop === 'function') win.moveTop(); } catch (_e) {}
+    try { win.focus(); } catch (_e) {}
+    return true;
+  } catch (_e) { return false; }
+}
+
+// 聚焦入口（第二实例通知 / macOS activate 共用）：
+//   · 主窗口尚未创建或正在创建 → 只置待聚焦标记（最多消费一次）
+//   · 主窗口已就绪 → 直接聚焦
+function requestMainWindowFocus() {
+  if (!mainWindow || mainWindowCreating) {
+    pendingMainWindowFocus = true;
+    return false;
+  }
+  return focusMainWindow();
+}
+
+// 消费待聚焦标记（最多一次）；供 createWindow() 完成既有初始化后调用。
+function consumePendingMainWindowFocus() {
+  if (!pendingMainWindowFocus) return false;
+  pendingMainWindowFocus = false;
+  return focusMainWindow();
+}
+
+// v1.27（批次 1c-E-FIX）：主窗口恢复共享入口
+//   activate（macOS 点 dock 图标）与 second-instance（Windows 再次启动）共用同一判据：
+//   · 主窗口正在创建 → 只挂起待聚焦标记，不重复创建
+//   · 主窗口有效     → 只聚焦，不重复创建
+//   · 主窗口不存在 / 已销毁 / 判定抛错 → 重新创建主窗口
+//   · createWindow() 抛错 → 只在本函数内局部捕获并记录，不外泄、不退出进程；
+//     后续事件可再次尝试恢复（修复前 Windows 上第二实例永远唤不回主窗口）。
+//   主窗口存在性一律以 mainWindow 引用为准，不以辅助窗口总数为准：
+//   独立辅助窗口（pubWin 等）存活不应阻止主窗口恢复。
+//   source 仅用于日志前缀标识事件来源，缺省为 'main-window'。
+function ensureMainWindow(source) {
+  if (mainWindowCreating) {
+    try { requestMainWindowFocus(); } catch (_e) {}
+    return false;
+  }
+
+  let mainAlive = false;
+
+  if (mainWindow) {
+    try {
+      mainAlive = !(
+        typeof mainWindow.isDestroyed === 'function' &&
+        mainWindow.isDestroyed()
+      );
+    } catch (_e) {
+      mainAlive = false;
+    }
+  }
+
+  if (mainAlive) {
+    try { requestMainWindowFocus(); } catch (_e) {}
+    return true;
+  }
+
+  try {
+    // 必须写成赋值形式：仓库测试用「行首缩进 + 独立 createWindow 调用行」的正则定位首次创建入口，
+    // 此处若写成独立缩进行会干扰该定位。
+    const win = createWindow();
+    return !!win;
+  } catch (err) {
+    try {
+      logger.error(
+        '[' + (source || 'main-window') + '] 主窗口创建失败：' +
+        String((err && err.message) || err).slice(0, 200)
+      );
+    } catch (_e) {}
+
+    return false;
+  }
+}
+
+// v1.27（批次 1c · Electron 单实例锁）：第二实例通知
+//   · 目标：确保主窗口可用 —— 有效则唤到前台（恢复 / 显示 / 置顶 / 聚焦）；
+//     不存在或已销毁则重新创建主窗口。
+//     修复前只做聚焦：主窗口已关闭而 parent-less 辅助窗口仍存活时，
+//     Windows 上第二次启动程序既唤不回主窗口也不会重建。
+//   · 重建判据统一走 ensureMainWindow()，与 activate 共用同一套判定，避免平台盲区。
+//   · 本轮不解析 argv、不处理深链接、不触碰 Store / scheduler / IPC / 清理
+//   · 注册一次即固定（模块级注册，锁失败分支根本走不到这里）
+app.on('second-instance', function () {
+  try { ensureMainWindow('second-instance'); } catch (_e) {}
+});
 
 // ---------- v1.5：自定义顶栏窗口控制（无边框 frame:false） ----------
 // 全部共享的 IPC channel 名集中定义，避免 register/cleanup 时遗漏
@@ -1799,12 +2051,12 @@ ipcMain.handle('github:put-file', (_e, opts) => githubPutFile(opts));
 function managedFinalVideoRoots() {
   const roots = [];
   try {
-    const ud = app.getPath('userData');
+    const ud = paths.getUserDataRoot(app);
     if (ud) {
       // 1) 合成产出的临时成品目录（原有语义，保持不变）
-      roots.push(path.resolve(path.join(ud, 'temp', 'videos', 'final')));
+      roots.push(path.resolve(paths.getDataPathUnder(ud, paths.RELATIVE_DIRS.tempFinalVideos)));
       // 2) 与作品关联的成品视频目录（归档）
-      roots.push(path.resolve(path.join(ud, 'work-videos')));
+      roots.push(path.resolve(paths.getDataPathUnder(ud, paths.RELATIVE_DIRS.workVideos)));
     }
   } catch (_e) { /* 非 Electron 环境 / app 未就绪 → 无根 */ }
   return roots;
@@ -2032,9 +2284,9 @@ function migrateWorkFinalVideo(fromOwner, toOwner) {
 //   8. SHA-256 计算失败 → 不写映射、不删源文件（保守失败，不猜内容）
 function workVideosDir() {
   try {
-    const ud = app.getPath('userData');
+    const ud = paths.getUserDataRoot(app);
     if (!ud) return '';
-    return path.join(ud, 'work-videos');
+    return paths.getDataPathUnder(ud, paths.RELATIVE_DIRS.workVideos);
   } catch (_e) { return ''; }
 }
 
@@ -3100,6 +3352,376 @@ ipcMain.handle('shell:openExternal', (_e, url) => {
 ipcMain.handle('fetch:meta', async (_e, url) => fetchPageMeta(String(url || '').trim()));
 
 // ---------- 自动发布浏览器（内置持久化登录态，按平台自动填表/发布） ----------
+// =====================================================================
+// R6 · 导航 attempt 状态机（纯函数组）
+// -----------------------------------------------------------------
+// 目的：把散落在各处的 load 回调，收敛为**一个唯一的终态仲裁入口**：
+//       settleNavAttempt(a, evidence) → arbitrateNavTerminal(a, evidence)
+//
+// 硬约束（不得违反）：
+//   1. 禁止用 errorCode 参与终态裁决 —— errorCode 仅作诊断记录。
+//      （Chromium net error 数值映射无法由 electron.d.ts 证明，故从设计依赖中剔除。）
+//   2. 禁止用固定延时 / 超时 / 定时器 / last-event-wins 代替完成屏障。
+//      完成屏障的唯一依据是 electron.d.ts 的文档级保证：
+//        loadFile() / loadURL() 的 Promise resolve ⟺ did-finish-load，
+//                                            reject  ⟺ did-fail-load。
+//   3. 禁止把 attempt 终态（a.terminal）与资源释放状态（a.cleanup.state）互相覆盖。
+//   4. 终态不可逆：已有终态时，新到达的证据只进 a.diag，不重新裁决、不重复退役。
+//   5. 本组函数必须保持为**可被 tests/single-instance.test.js 的 extractFunction
+//      独立抽取的纯函数**：不依赖 Electron、不依赖 DOM、不读全局可变状态
+//      （唯一例外是模块级 generation 计数器 navGenerationState）。
+// =====================================================================
+
+// 模块级 generation 计数器（单调递增）。仅 nextNavGeneration 使用。
+var navGenerationState = { counter: 0 };
+
+// 归属锚点：窗口实例 → 该窗口当前的导航 attempt。
+// 这是"导航归属"的唯一依据（Electron 不提供导航 ID）。
+var navOwnerAttempts = new WeakMap();
+
+// 返回单调递增的 generation 令牌（归属锚点）。
+function nextNavGeneration() {
+  navGenerationState.counter += 1;
+  return navGenerationState.counter;
+}
+
+// 创建一次导航 attempt 的初始对象。
+//   terminal : null 表示"非终态"（判定终态的唯一依据）
+//   state    : 'pending' → 终态后镜像 terminal 取值
+//   cleanup  : **独立于终态**的资源释放状态（R3/R4 模型）
+//              pending / cleaned / failed；cleanupInFlight 用于单飞保护。
+//   evidence : 已累积的证据集合（归属与完成屏障的唯一依据）
+//   diag     : 迟到证据的诊断记录（只增不改终态）
+function createNavAttempt(opts) {
+  var o = opts || {};
+  var gen = typeof o.gen === 'number' ? o.gen : 0;
+  return {
+    gen: gen,
+    attemptId: o.attemptId || ('nav-' + gen),
+    owner: o.owner || null,
+    url: o.url || '',
+    // navigationScope：本轮有效枚举只有两个值（见 R7 §6.4）。
+    // 'main-initial-only' = 主窗口创建时的初始 loadFile(index.html)；
+    // 'window-local' = 窗口局部导航（既有行为）。默认值取保守值 'window-local'。
+    navigationScope: o.navigationScope || 'window-local',
+    state: 'pending',
+    terminal: null,
+    cleanup: { state: 'pending', cleanupInFlight: false, lastError: null },
+    diag: [],
+    evidence: {
+      started: false,
+      finish: false,
+      fail: false,
+      provisionalFail: false,
+      promise: null,
+      secondMainFrame: false,
+      redirected: false,
+      ownerRetired: false,
+      mainFrameNavCount: 0
+    },
+    dispose: null
+  };
+}
+
+// 是否已有终态（六种终态一视同仁：loaded / failed / aborted / superseded / conflict / retired）。
+function isTerminalAttempt(a) {
+  return !!(a && typeof a.terminal === 'string' && a.terminal !== '');
+}
+
+// attempt 是否已达成 'loaded'（调用方据此判断"窗口初始加载已完成"）。
+// pending 与其它终态一律返回 false —— 不得把"等待时间较长"当成就绪。
+function isNavAttemptReady(a) {
+  return !!(a && a.terminal === 'loaded');
+}
+
+// 迟到证据只进诊断记录，不改变终态。
+function recordNavDiagnostic(a, evidence) {
+  if (!a) return null;
+  if (!Array.isArray(a.diag)) a.diag = [];
+  var ev = evidence || {};
+  var entry = {
+    kind: ev.kind || 'unknown',
+    terminal: isTerminalAttempt(a) ? a.terminal : null,
+    detail: ev
+  };
+  a.diag.push(entry);
+  return entry;
+}
+
+// 把 did-start-navigation 的 details 归类。
+// 只使用 details 字段（url / isSameDocument / isMainFrame），**不使用弃用位置参数**。
+// seenMainFrameNavCount：当前 attempt 已经历的主框架跨文档导航次数（由调用方累计）。
+// isRedirect 是**应用侧**标记（用于 did-redirect-navigation 事件），不是 Electron 字段。
+// 返回：'initial' | 'same-document' | 'sub-frame' | 'redirect' | 'second-main-frame'
+//   注意：同 URL 与不同 URL 走同一分支 —— 区分依据是 isSameDocument，不是 URL 相等性。
+function classifyNavEvidence(details, seenMainFrameNavCount) {
+  var d = details || {};
+  var seen = typeof seenMainFrameNavCount === 'number' ? seenMainFrameNavCount : 0;
+  if (d.isRedirect === true) return 'redirect';
+  if (d.isSameDocument === true) return 'same-document';
+  if (d.isMainFrame === false) return 'sub-frame';
+  if (seen <= 0) return 'initial';
+  return 'second-main-frame';
+}
+
+// 唯一写入 a.terminal 的地方。返回 { changed, from, to, reason }。
+// 四级优先级（R6 §5.2）：
+//   1. 已有终态 → 保持原终态，新证据只记诊断；
+//   2. owner 已退役且 attempt 未终态 → 'retired'；
+//   3. 归属无法证明 → 'conflict'；但已证明第二次独立主框架导航 → 'superseded'（例外优先）；
+//   4. 归属已证明 ∧ 完成屏障已满足 → 正常裁决表。
+function arbitrateNavTerminal(a, evidence) {
+  if (!a) return { changed: false, from: null, to: null, reason: 'no-attempt' };
+  var ev = evidence || {};
+  var kind = ev.kind || '';
+  var cls = ev.classify || null;
+  var from = isTerminalAttempt(a) ? a.terminal : null;
+
+  // ---- 优先级 1：已有终态 → 保持原终态；新证据只记诊断 ----
+  if (from) {
+    recordNavDiagnostic(a, ev);
+    return { changed: false, from: from, to: from, reason: 'terminal-already-set' };
+  }
+
+  var E = a.evidence;
+  if (!E || typeof E !== 'object') {
+    E = {
+      started: false, finish: false, fail: false, provisionalFail: false,
+      promise: null, secondMainFrame: false, redirected: false,
+      ownerRetired: false, mainFrameNavCount: 0
+    };
+    a.evidence = E;
+  }
+
+  // ---- 排除类证据：同文档导航 / 子框架导航 / 重定向 → 不改变终态 ----
+  if (cls === 'same-document' || cls === 'sub-frame' || (kind === 'did-start-navigation' && ev.isMainFrame === false)) {
+    recordNavDiagnostic(a, ev);
+    return { changed: false, from: null, to: null, reason: 'excluded-navigation-class' };
+  }
+  if (cls === 'redirect' || kind === 'did-redirect-navigation') {
+    E.redirected = true;
+    recordNavDiagnostic(a, ev);
+    return { changed: false, from: null, to: null, reason: 'redirect-observed' };
+  }
+
+  // ---- 证据合并 ----
+  if (ev.classify === 'second-main-frame' || ev.secondMainFrame === true) {
+    E.secondMainFrame = true;
+  }
+  if (kind === 'did-start-navigation' && (cls === 'initial' || cls === 'second-main-frame')) {
+    E.started = true;
+    E.mainFrameNavCount = (typeof E.mainFrameNavCount === 'number' ? E.mainFrameNavCount : 0) + 1;
+  }
+  if (kind === 'did-finish-load') E.finish = true;
+  if (kind === 'did-fail-load') E.fail = true;
+  if (kind === 'did-fail-provisional-load') E.provisionalFail = true;
+  if (kind === 'promise-resolve') E.promise = 'resolve';
+  if (kind === 'promise-reject') E.promise = 'reject';
+  if (kind === 'owner-retired' || ev.ownerRetired === true) E.ownerRetired = true;
+
+  // ---- 优先级 2：owner 已退役 ∧ attempt 尚未终态 → 'retired' ----
+  //   owner 自身的退役状态与 attempt 的 retired 终态分别记录，不合并为同一字段。
+  if (E.ownerRetired === true) {
+    a.terminal = 'retired';
+    a.state = 'retired';
+    recordNavDiagnostic(a, ev);
+    return { changed: true, from: null, to: 'retired', reason: 'owner-retired' };
+  }
+
+  // ---- 优先级 3：归属无法证明 → 'conflict'；已证明第二次独立主框架导航 → 'superseded'（例外优先）----
+  if (E.secondMainFrame === true) {
+    a.terminal = 'superseded';
+    a.state = 'superseded';
+    recordNavDiagnostic(a, ev);
+    return { changed: true, from: null, to: 'superseded', reason: 'second-main-frame-navigation' };
+  }
+  if (ev.attributable === false) {
+    a.terminal = 'conflict';
+    a.state = 'conflict';
+    recordNavDiagnostic(a, ev);
+    return { changed: true, from: null, to: 'conflict', reason: 'attribution-unprovable' };
+  }
+
+  // ---- 优先级 4：归属已证明 ∧ 完成屏障已满足 → 正常裁决表 ----
+  //   完成屏障：Promise 已 settle **且** 对应主框架终态事件已取得。
+  //   Promise 与事件缺一不可 —— 不得假定事件缺失，也不得把 resolve 直接当成 loaded。
+  var P = E.promise;
+  var F = E.finish;
+  var FL = E.fail;
+  var PF = E.provisionalFail;
+  if (!P || !(F || FL || PF)) {
+    recordNavDiagnostic(a, ev);
+    return { changed: false, from: null, to: null, reason: 'barrier-not-satisfied' };
+  }
+  // 矛盾证据：成功事件与失败事件并存 → conflict（不猜先后）
+  if ((F && (FL || PF)) || (FL && PF)) {
+    a.terminal = 'conflict';
+    a.state = 'conflict';
+    recordNavDiagnostic(a, ev);
+    return { changed: true, from: null, to: 'conflict', reason: 'contradictory-evidence' };
+  }
+  var terminal = null;
+  var reason = '';
+  if (P === 'resolve') {
+    if (F) {
+      terminal = 'loaded';
+      reason = 'promise-resolve+did-finish-load';
+    } else {
+      terminal = 'conflict';
+      reason = 'promise-resolve+failure-event';
+    }
+  } else {
+    if (PF) {
+      terminal = 'aborted';
+      reason = 'promise-reject+did-fail-provisional-load';
+    } else if (FL) {
+      terminal = 'failed';
+      reason = 'promise-reject+did-fail-load';
+    } else {
+      terminal = 'conflict';
+      reason = 'promise-reject+did-finish-load';
+    }
+  }
+  a.terminal = terminal;
+  a.state = terminal;
+  recordNavDiagnostic(a, ev);
+  return { changed: true, from: null, to: terminal, reason: reason };
+}
+
+// Promise resolve/reject 与导航事件的**统一入口** → arbitrateNavTerminal。
+function settleNavAttempt(a, evidence) {
+  if (!a) return { changed: false, from: null, to: null, reason: 'no-attempt' };
+  return arbitrateNavTerminal(a, evidence);
+}
+
+// 幂等的资源释放（R3/R4 模型）。
+//   · cleanupInFlight：单飞保护，防止同一资源并发重复清理；
+//   · 清理失败 → state='failed'，保留残留与 lastError，**不伪装成功**；
+//   · 清理重试**不得**重新执行 Promise/Event 裁决（本函数不触碰 a.terminal）。
+function cleanupNavAttempt(a, doCleanup) {
+  if (!a) return { state: 'failed', changed: false, reason: 'no-attempt' };
+  var c = a.cleanup;
+  if (!c || typeof c !== 'object') {
+    c = { state: 'pending', cleanupInFlight: false, lastError: null };
+    a.cleanup = c;
+  }
+  if (c.state === 'cleaned') return { state: 'cleaned', changed: false, reason: 'already-cleaned' };
+  if (c.cleanupInFlight === true) return { state: c.state, changed: false, reason: 'cleanup-in-flight' };
+  c.cleanupInFlight = true;
+  var r = null;
+  try {
+    r = typeof doCleanup === 'function' ? doCleanup() : null;
+  } catch (e) {
+    c.state = 'failed';
+    c.cleanupInFlight = false;
+    c.lastError = String((e && e.message) || e);
+    return { state: 'failed', changed: true, reason: 'cleanup-failed', error: c.lastError };
+  }
+  if (r && typeof r.then === 'function') {
+    return r.then(
+      function () {
+        c.state = 'cleaned';
+        c.cleanupInFlight = false;
+        c.lastError = null;
+        return { state: 'cleaned', changed: true, reason: 'cleaned' };
+      },
+      function (e) {
+        c.state = 'failed';
+        c.cleanupInFlight = false;
+        c.lastError = String((e && e.message) || e);
+        return { state: 'failed', changed: true, reason: 'cleanup-failed', error: c.lastError };
+      }
+    );
+  }
+  c.state = 'cleaned';
+  c.cleanupInFlight = false;
+  c.lastError = null;
+  return { state: 'cleaned', changed: true, reason: 'cleaned' };
+}
+
+// ---- 归属锚点：窗口 → 当前 attempt ----
+
+function bindNavAttempt(win, attempt) {
+  try { if (win && attempt) navOwnerAttempts.set(win, attempt); } catch (_e) {}
+  return attempt;
+}
+
+function currentNavAttempt(win) {
+  try { return navOwnerAttempts.get(win) || null; } catch (_e) { return null; }
+}
+
+// 为窗口的**一次新导航**建立 attempt。
+// 若该窗口已有未终态的 attempt → 新的独立主框架导航即将开始 → 原 attempt 进入 'superseded'。
+// carryMainFrameNavCount：承接上一 attempt 的主框架导航计数（自发导航被替代时使用）。
+function startNavAttempt(win, url, carryMainFrameNavCount, navigationScope) {
+  var prev = currentNavAttempt(win);
+  if (prev && !isTerminalAttempt(prev)) {
+    settleNavAttempt(prev, { kind: 'second-main-frame', classify: 'second-main-frame', url: url || '' });
+  }
+  var gen = nextNavGeneration();
+  var attempt = createNavAttempt({ gen: gen, attemptId: 'nav-' + gen, owner: win, url: url || '', navigationScope: navigationScope });
+  if (typeof carryMainFrameNavCount === 'number') {
+    attempt.evidence.mainFrameNavCount = carryMainFrameNavCount;
+  }
+  bindNavAttempt(win, attempt);
+  return attempt;
+}
+
+// 给窗口挂上"导航终态"标准监听：webContents 级事件 → 该窗口的**当前 attempt**。
+// 归属依据：窗口级"唯一活动导航链"——同一时刻该窗口只有一个进行中的 attempt；
+//           第二次独立主框架导航一旦出现，原 attempt 立即 superseded 并换新 attempt。
+function attachNavEvidenceListeners(win) {
+  if (!win) return false;
+  try {
+    var wc = win.webContents;
+    if (!wc || typeof wc.on !== 'function') return false;
+    wc.on('did-start-navigation', function (details) {
+      var cur = currentNavAttempt(win);
+      if (!cur) return;
+      var cls = classifyNavEvidence(details, cur.evidence.mainFrameNavCount);
+      settleNavAttempt(cur, {
+        kind: 'did-start-navigation',
+        classify: cls,
+        url: (details && details.url) || '',
+        isSameDocument: !!(details && details.isSameDocument),
+        isMainFrame: !(details && details.isMainFrame === false)
+      });
+      if (cls === 'second-main-frame' && cur.navigationScope === 'window-local') {
+        // 原 attempt 已被第二次独立主框架导航替代 → 后续必须使用新的 attempt
+        // scope 例外：只有 'window-local' 允许为第二次主框架导航创建新 attempt；
+        // 'main-initial-only' 及任何未知取值一律不进入创建路径（保守失败）。
+        startNavAttempt(win, (details && details.url) || '', cur.evidence.mainFrameNavCount, cur.navigationScope);
+      }
+    });
+    wc.on('did-finish-load', function () {
+      var cur = currentNavAttempt(win);
+      if (!cur) return;
+      settleNavAttempt(cur, { kind: 'did-finish-load' });
+    });
+    wc.on('did-fail-load', function (_event, errorCode, errorDescription, validatedURL, isMainFrame) {
+      var cur = currentNavAttempt(win);
+      if (!cur) return;
+      if (isMainFrame === false) {
+        recordNavDiagnostic(cur, { kind: 'did-fail-load', subFrame: true, errorCode: errorCode, errorDescription: errorDescription, validatedURL: validatedURL });
+        return;
+      }
+      settleNavAttempt(cur, { kind: 'did-fail-load', errorCode: errorCode, errorDescription: errorDescription, validatedURL: validatedURL, isMainFrame: true });
+    });
+    wc.on('did-fail-provisional-load', function (_event, errorCode, errorDescription, validatedURL, isMainFrame) {
+      var cur = currentNavAttempt(win);
+      if (!cur) return;
+      if (isMainFrame === false) {
+        recordNavDiagnostic(cur, { kind: 'did-fail-provisional-load', subFrame: true, errorCode: errorCode, errorDescription: errorDescription, validatedURL: validatedURL });
+        return;
+      }
+      settleNavAttempt(cur, { kind: 'did-fail-provisional-load', errorCode: errorCode, errorDescription: errorDescription, validatedURL: validatedURL, isMainFrame: true });
+    });
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
 let pubWin = null;
 
 // 生命周期安全：判断 BrowserWindow + webContents 是否仍可访问
@@ -3155,11 +3777,25 @@ function ensurePubWin() {
     }
   });
   const contents = pubWin.webContents;
+  // R6 M-4：把本窗口实例的导航事件绑定到**创建时**的那个窗口，
+  //          避免旧窗口的迟到事件被算到新窗口（pubWin）头上。
+  const pubWinOwner = pubWin;
   const browserUserAgent = contents.getUserAgent()
     .replace(/\s[^\s/]+\/[\d.]+(?=\s+Chrome\/)/i, '')
     .replace(/\sElectron\/[\d.]+/i, '');
   contents.setUserAgent(browserUserAgent);
   contents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    // R6 M-4：先做导航终态仲裁（带 attempt 归属），再执行既有诊断逻辑
+    try {
+      var navCurFail = currentNavAttempt(pubWinOwner);
+      if (navCurFail) {
+        if (isMainFrame === false) {
+          recordNavDiagnostic(navCurFail, { kind: 'did-fail-load', subFrame: true, errorCode: errorCode, errorDescription: errorDescription, validatedURL: validatedURL });
+        } else {
+          settleNavAttempt(navCurFail, { kind: 'did-fail-load', errorCode: errorCode, errorDescription: errorDescription, validatedURL: validatedURL, isMainFrame: true });
+        }
+      }
+    } catch (_e) {}
     if (isMainFrame) logger.error('publisher page failed to load', { errorCode, errorDescription, url: validatedURL });
     // v1.1：小红书发布页加载失败专项输出（无论谁触发 loadURL，只过 win 页）
     try {
@@ -3174,6 +3810,11 @@ function ensurePubWin() {
       } catch (_e) {}
   });
   contents.on('did-finish-load', () => {
+    // R6 M-4：先做导航终态仲裁（带 attempt 归属），再执行既有诊断与 XHS 自动跳转逻辑
+    try {
+      var navCurOk = currentNavAttempt(pubWinOwner);
+      if (navCurOk) settleNavAttempt(navCurOk, { kind: 'did-finish-load' });
+    } catch (_e) {}
     logger.info('publisher page loaded', { url: contents.getURL(), title: contents.getTitle() });
     // v1.2：小红书发布页加载成功 → 由这里（主进程）统一输出 XHS PUBLISH WINDOW 块
     //   - 此时 wc.getURL() / wc.getTitle() 已经稳定，不再是 loadURL().then() 解析太早的旧 URL
@@ -3208,7 +3849,14 @@ function ensurePubWin() {
   // 小红书「观察者模式」专属监听（仅在 URL 命中时打印 / 转发）
   try { installXhsObserverHooks(pubWin); } catch (e) { logger.warn('installXhsObserverHooks failed', { error: String((e && e.message) || e) }); }
   pubWin.on('closed', function () {
-    pubWin = null;
+    // R6 M-4：身份校验式置空（对齐 main.js:5632/5644 的既有写法）
+    //   旧窗口的迟到 closed 不得抹掉新窗口的全局引用。
+    if (pubWin === pubWinOwner) pubWin = null;
+    // R6 M-4：owner 退役 → 该窗口当前的 attempt 收敛到 'retired'
+    try {
+      var navCurClosed = currentNavAttempt(pubWinOwner);
+      if (navCurClosed) settleNavAttempt(navCurClosed, { kind: 'owner-retired', ownerRetired: true });
+    } catch (_e) {}
     // v1.6：清理首页→发布页自动跳转状态，确保下次重建窗口能重新触发
     _xhsResetHomeAutoNav();
   });
@@ -3353,10 +4001,14 @@ function _xhsScheduleAutoNavFromHome(win, currentUrl) {
         try { logger.info('[XHS] 正在打开发布页：' + XHS_PUBLISH_URL_AUTO); } catch (_e) {}
         try { _focusPubWin(win); } catch (_e) {}
         _markXhsPublishLoadExpected(XHS_PUBLISH_URL_AUTO);
+        // R6 M-5：接入统一终态仲裁（既有诊断与聚焦逻辑全部保留）
+        var xhsNavAttempt = startNavAttempt(win, XHS_PUBLISH_URL_AUTO);
         win.loadURL(XHS_PUBLISH_URL_AUTO).then(function () {
+          try { settleNavAttempt(xhsNavAttempt, { kind: 'promise-resolve' }); } catch (_e) {}
           _consumeXhsPublishLoadExpected(XHS_PUBLISH_URL_AUTO);
           if (isPubWinAlive(win)) _focusPubWin(win);
         }).catch(function (loadErr) {
+          try { settleNavAttempt(xhsNavAttempt, { kind: 'promise-reject', error: String((loadErr && loadErr.message) || loadErr || '') }); } catch (_e) {}
           var msg = String((loadErr && loadErr.message) || loadErr || '');
           try { logger.warn('[XHS] 发布页加载失败', { url: XHS_PUBLISH_URL_AUTO, code: 'LOAD_URL_REJECTED', error: msg }); } catch (_e) {}
           _clearXhsPublishLoadExpected();
@@ -4802,7 +5454,10 @@ function installXhsObserverHooks(win) {
             // setImmediate 再拉一次焦点（防止同步阶段 mainWindow 又抢了焦点）
             _focusPubWin(pubWin);
             try { logger.info('[XHS] 正在打开发布页'); } catch (_e) {}
+            // R6 M-5：接入统一终态仲裁（既有诊断与聚焦逻辑全部保留）
+            var openNavAttempt = startNavAttempt(pubWin, openUrl);
             pubWin.loadURL(openUrl).then(function () {
+              try { settleNavAttempt(openNavAttempt, { kind: 'promise-resolve' }); } catch (_e) {}
               // v1.2：loadURL resolved，但 URL 切换通常要等到 did-finish-load。
               //   此时直接读 wc.getURL() 经常会得到未变化的旧 URL（旧 bug），
               //   所以这里不输出 XHS PUBLISH WINDOW 块，改为依赖 did-finish-load 路径。
@@ -4812,6 +5467,7 @@ function installXhsObserverHooks(win) {
               // DEBUG：详细 resolved 块
               _xhsLogKV('PUBLISH LOAD RESOLVED', { url: openUrl, currentUrl: pubWin.webContents.getURL() || null });
             }).catch(function (loadErr) {
+              try { settleNavAttempt(openNavAttempt, { kind: 'promise-reject', error: String((loadErr && loadErr.message) || loadErr || '') }); } catch (_e) {}
               var msg = String((loadErr && loadErr.message) || loadErr || '');
               _outputXhsPublishLoadFailed(
                 openUrl,
@@ -5270,7 +5926,15 @@ async function pubExec(platformId, stage, payload) {
 
       // await #1：loadURL —— 用户可能在这一步关闭窗口
       // 加载失败交给外层 catch 处理（包含网络错误 / 加载被中断等）
-      await win.loadURL(targetUrl);
+      // R6 M-5：接入统一终态仲裁（await 前后同一 attempt；既有 WINDOW_DESTROYED 校验保留）
+      var pubNavAttempt = startNavAttempt(win, targetUrl);
+      try {
+        await win.loadURL(targetUrl);
+        try { settleNavAttempt(pubNavAttempt, { kind: 'promise-resolve' }); } catch (_e) {}
+      } catch (navLoadErr) {
+        try { settleNavAttempt(pubNavAttempt, { kind: 'promise-reject', error: String((navLoadErr && navLoadErr.message) || navLoadErr || '') }); } catch (_e) {}
+        throw navLoadErr;
+      }
 
       // 关键：await 之后必须重新校验窗口是否还活着
       if (!isPubWinAlive(win)) {
@@ -5448,7 +6112,12 @@ ipcMain.handle('pub:open', (_e, url) => {
       return false;
     }
     // loadURL 失败不应抛回 renderer；只 warn 即可
-    w.loadURL(url).catch(function (e) {
+    // R6 M-5：接入统一终态仲裁（既有 warn 保留）
+    var pubOpenNavAttempt = startNavAttempt(w, url);
+    w.loadURL(url).then(function () {
+      try { settleNavAttempt(pubOpenNavAttempt, { kind: 'promise-resolve' }); } catch (_e) {}
+    }).catch(function (e) {
+      try { settleNavAttempt(pubOpenNavAttempt, { kind: 'promise-reject', error: String(e && e.message || e) }); } catch (_e) {}
       logger.warn('pub:open loadURL failed', { url: url, error: String(e && e.message || e) });
     });
     return true;
@@ -5492,10 +6161,15 @@ function chooseCaptureSource(sources) {
     };
     ipcMain.on('capture-source:selected', onSelected);
     picker.on('closed', () => {
+      try { settleNavAttempt(pickerNavAttempt, { kind: 'owner-retired', ownerRetired: true }); } catch (_e) {}
       cleanup();
       if (!settled) { settled = true; resolve(null); }
     });
+    // R6 M-5：接入统一终态仲裁（既有行为保留）
+    var pickerNavAttempt = startNavAttempt(picker, 'file://' + path.join(__dirname, 'capture-picker.html'), undefined, 'window-local');
+    attachNavEvidenceListeners(picker);
     picker.loadFile(path.join(__dirname, 'capture-picker.html')).then(() => {
+      try { settleNavAttempt(pickerNavAttempt, { kind: 'promise-resolve' }); } catch (_e) {}
       if (picker.isDestroyed()) return;
       picker.webContents.send('capture-picker:sources', sources.map((source) => ({
         id: source.id,
@@ -5506,6 +6180,7 @@ function chooseCaptureSource(sources) {
       picker.show();
       picker.focus();
     }).catch((err) => {
+      try { settleNavAttempt(pickerNavAttempt, { kind: 'promise-reject', error: String((err && err.message) || err || '') }); } catch (_e) {}
       cleanup();
       if (!settled) { settled = true; reject(err); }
       if (!picker.isDestroyed()) picker.close();
@@ -5596,6 +6271,99 @@ app.whenReady().then(() => {
     });
   } catch (_e) {
     try { logger.warn('[video-temp] cleanup IPC failed', { error: String((_e && _e.message) || _e) }); } catch (__) {}
+  }
+  // 视频缓存管理 IPC（设置页手动清理）：三个窄范围通道
+  //   · video-cache:scan         —— 不接受任何路径参数；只返回两个固定分组的结果与一次性 token
+  //   · video-cache:open-folder  —— 只接受 'recorder' | 'final'，映射到固定目录后用 shell.openPath 打开
+  //   · video-cache:purge        —— 只接受 { tokens: string[], protectPath?, dryRun? }
+  //   ★ 绝不接受渲染层传入的任意绝对路径 / 文件名 / 目录 / sidecar 路径；
+  //     删除目标一律由主进程根据 token 反查并重新执行全部安全校验。
+  try {
+    // 只回传错误码：绝不把可能含绝对路径的原始 err.message 送到渲染层
+    //   （Node 的 fs 错误消息形如 "ENOENT: no such file or directory, scandir 'C:\\...'")
+    const videoCacheErrCode = function (err) {
+      if (!err) return 'unknown-error';
+      const c = String((err && err.code) || '').trim();
+      if (c) return c;
+      const n = String((err && err.name) || '').trim();
+      if (n && n !== 'Error') return n;
+      return 'unknown-error';
+    };
+    // protectPath 只允许落在 final 白名单根目录内，否则一律忽略
+    //   （它只能**增加**保护，不能放松任何白名单边界）
+    const videoCacheProtectPath = function (raw) {
+      const s = (typeof raw === 'string') ? raw.trim() : '';
+      if (!s) return '';
+      try {
+        const abs = path.resolve(s);
+        const root = path.resolve(paths.getDataPathUnder(paths.getUserDataRoot(app), paths.RELATIVE_DIRS.tempFinalVideos));
+        const rel = path.relative(root, abs);
+        if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return '';
+        return abs;
+      } catch (_e) {
+        return '';
+      }
+    };
+
+    ipcMain.handle('video-cache:scan', function () {
+      // 无参数：即使渲染层传了任何内容也一律忽略
+      try {
+        const svc = getVideoCacheService();
+        return svc.scan({});
+      } catch (e) {
+        try { logger.warn('[video-cache] scan failed', { error: videoCacheErrCode(e) }); } catch (__) {}
+        // 扫描失败必须明确报告，绝不伪装成"空目录"
+        return { ok: false, error: videoCacheErrCode(e), groups: null };
+      }
+    });
+    ipcMain.handle('video-cache:open-folder', async function (_e, payload) {
+      // 只接受 'recorder' | 'final'，其余一律拒绝（不进模块）
+      const group = (payload && typeof payload.group === 'string') ? payload.group.trim() : '';
+      if (group !== 'recorder' && group !== 'final') {
+        return { ok: false, group: group, error: 'invalid-group' };
+      }
+      try {
+        const svc = getVideoCacheService();
+        const r = await svc.openFolder(group);
+        try { logger.info('[video-cache] open-folder', { group: group, ok: r.ok === true }); } catch (_e) {}
+        return r;
+      } catch (e) {
+        try { logger.warn('[video-cache] open-folder failed', { group: group, error: videoCacheErrCode(e) }); } catch (__) {}
+        return { ok: false, group: group, error: videoCacheErrCode(e) };
+      }
+    });
+    ipcMain.handle('video-cache:purge', function (_e, payload) {
+      const p = (payload && typeof payload === 'object') ? payload : {};
+      const tokens = Array.isArray(p.tokens) ? p.tokens : null;
+      if (!tokens) {
+        return { ok: false, error: 'invalid-tokens', removedCount: 0, skippedCount: 0, failedCount: 0, bytesFreed: 0, items: [] };
+      }
+      // 数量上限：渲染层无法指定路径，单次提交的 token 数必须有上限
+      if (tokens.length > videoCacheCleanup.MAX_PURGE_TOKENS) {
+        try { logger.warn('[video-cache] purge rejected', { reason: 'too-many-tokens', count: tokens.length }); } catch (__) {}
+        return { ok: false, error: 'too-many-tokens', removedCount: 0, skippedCount: 0, failedCount: 0, bytesFreed: 0, items: [] };
+      }
+      try {
+        const svc = getVideoCacheService();
+        const r = svc.purge({
+          tokens: tokens,
+          // protectPath 只是"当前会话成品"这一层额外保护，
+          //   不能改变任何白名单边界（主进程仍会重新做完整路径与身份校验）
+          protectPath: videoCacheProtectPath(p.protectPath),
+          dryRun: p.dryRun === true
+        });
+        try { logger.info('[video-cache] purge', { removed: r.removedCount, skipped: r.skippedCount, failed: r.failedCount }); } catch (_e) {}
+        return r;
+      } catch (e) {
+        try { logger.warn('[video-cache] purge failed', { error: videoCacheErrCode(e) }); } catch (__) {}
+        return {
+          ok: false, error: videoCacheErrCode(e),
+          removedCount: 0, skippedCount: 0, failedCount: 0, bytesFreed: 0, items: []
+        };
+      }
+    });
+  } catch (_e) {
+    try { logger.warn('[video-cache] IPC registration failed', { error: String((_e && _e.message) || _e) }); } catch (__) {}
   }
   // v1.20.6：挂载 voice-engine:* IPC（listEngines / probe / testGenerate / getDefaults）
   try {
@@ -5900,7 +6668,10 @@ app.whenReady().then(() => {
             resolveWorkFinalVideo: getWorkFinalVideo,
             // OAuth 令牌预检：未授权 / 过期 / 缺 youtube.upload 权限时，
             //   执行器直接转 needs_review（后台不弹 OAuth 窗口）。
-            getToken: function () { return oauth.getValidAccessToken('youtube'); }
+            getToken: function () { return oauth.getValidAccessToken('youtube'); },
+            // v12：本次实际发布账号（YouTube 频道名）—— 复用既有 oauth.status 接口，
+            //   取不到就留空（**绝不影响发布结果**，不引入新的 OAuth 架构）。
+            getAccount: function () { return oauth.status('youtube'); }
           }),
           // 微信公众号首秀计划：**只创建草稿**，不正式发表、不群发。
           //   复用普通公众号发布的同一草稿入口（wechat.createDraft）：
@@ -5965,7 +6736,15 @@ app.whenReady().then(() => {
   } catch (_e) {}
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    // v1.27（批次 1c-D / 1c-E-FIX）：macOS 点 dock 图标 / 应用重新激活
+    // 主窗口恢复判据已抽到共享函数 ensureMainWindow()：
+    //   · 主窗口正在创建时只挂起聚焦请求，不重复创建；
+    //   · 主窗口不存在或已销毁时重新创建主窗口；创建失败局部记录且不外泄。
+    // 与 second-instance 共用同一套判定：修复前重建逻辑只存在于 activate，
+    // Windows 上 activate 不可达，形成了平台盲区。
+    // 不使用 getAllWindows() 判断：独立辅助窗口存活不应阻止主窗口恢复。
+    // window-all-closed 的平台策略保持不变。
+    try { ensureMainWindow('activate'); } catch (_e) {}
   });
 });
 

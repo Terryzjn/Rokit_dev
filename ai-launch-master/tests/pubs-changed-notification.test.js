@@ -292,7 +292,7 @@ const REFRESH_SRC = [
 function makeRefreshEnv(opts) {
   const o = opts || {};
   const state = o.state || { pubLog: [], route: 'dashboard' };
-  const calls = { listPubs: 0, dash: 0, list: 0, detail: 0, workBody: 0 };
+  const calls = { listPubs: 0, dash: 0, list: 0, detail: 0, workBody: 0, workPage: 0 };
   const modal = o.modalOpen
     ? { classList: { contains: function (c) { return c === 'show'; } } }
     : null;
@@ -309,7 +309,7 @@ function makeRefreshEnv(opts) {
   };
   const fn = new Function(
     'window', 'state', 'document', 'console',
-    'renderDash', 'renderPubListPage', 'renderPubDetailPage', 'renderWorkDetailBody',
+    'renderDash', 'renderPubListPage', 'renderPubDetailPage', 'renderWorkDetailBody', 'renderWorkDetailPage',
     REFRESH_SRC + '\nreturn { refreshPubsFromDb: refreshPubsFromDb, renderPubsAfterChange: renderPubsAfterChange };'
   );
   const api = fn(
@@ -317,7 +317,8 @@ function makeRefreshEnv(opts) {
     function () { calls.dash++; },
     function () { calls.list++; },
     function () { calls.detail++; },
-    function () { calls.workBody++; }
+    function () { calls.workBody++; },
+    function () { calls.workPage++; }
   );
   return { state: state, calls: calls, api: api, window: windowStub };
 }
@@ -386,6 +387,7 @@ describe('发布记录变更通知 · renderer', () => {
     expect(env.calls.list).toBe(0);
     expect(env.calls.detail).toBe(0);
     expect(env.calls.workBody).toBe(0);
+    expect(env.calls.workPage).toBe(0);
     expect(env.state.route).toBe(before);
     // 数据仍然刷新进了内存（只是不重绘当前页）
     expect(env.state.pubLog.length).toBe(1);
@@ -406,20 +408,32 @@ describe('发布记录变更通知 · renderer', () => {
     expect(env3.calls.detail).toBe(1);
   });
 
-  it('N10c 作品详情弹窗开着才刷新当前作品；没开就不动', async () => {
+  it('N10c 作品详情页（workdetail 路由）刷新当前作品；不在该页就不动', async () => {
+    // G1 批次 1：作品详情已从**弹窗**改为**独立页面**（路由 workdetail）。
+    //   刷新判定不再依赖旧弹窗的 .show 状态，而是**当前路由**是否为 workdetail。
     const env1 = makeRefreshEnv({
-      state: { pubLog: [], route: 'works', workDetailWork: 'w1' },
+      state: { pubLog: [], route: 'works', workDetailWorkId: 'w1' },
       modalOpen: false
     });
     await env1.api.refreshPubsFromDb();
-    expect(env1.calls.workBody).toBe(0);
+    expect(env1.calls.workPage).toBe(0);
 
     const env2 = makeRefreshEnv({
-      state: { pubLog: [], route: 'works', workDetailWork: 'w1' },
-      modalOpen: true
+      state: { pubLog: [], route: 'workdetail', workDetailWorkId: 'w1' },
+      modalOpen: false
     });
     await env2.api.refreshPubsFromDb();
-    expect(env2.calls.workBody).toBe(1);
+    expect(env2.calls.workPage).toBe(1);
+
+    // 不在作品详情页时：看板 / 发布列表 / 发布详情 各自刷新，其它页面一律不动
+    const env3 = makeRefreshEnv({
+      state: { pubLog: [], route: 'flow', workDetailWorkId: 'w1' }
+    });
+    await env3.api.refreshPubsFromDb();
+    expect(env3.calls.workPage).toBe(0);
+    expect(env3.calls.dash).toBe(0);
+    expect(env3.calls.list).toBe(0);
+    expect(env3.calls.detail).toBe(0);
   });
 
   it('N10d 监听只在初始化阶段注册一次（页面切换不会重复注册）', () => {

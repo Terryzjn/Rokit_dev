@@ -902,23 +902,36 @@ describe('L9 · 「我的作品」的详情入口清晰可见', () => {
   });
 
   it('作品详情展示基本信息 + 该作品的全部平台发布记录，每条可进独立详情', () => {
-    // 弹窗内容由 renderWorkDetailBody 渲染；openWorkDetail 负责渲染 + 打开弹窗
+    // G1 批次 1：作品详情已从**弹窗**改为**独立页面**（路由 workdetail）。
+    //   · 作品基本信息由 renderWorkDetailPage 渲染（只读，不含制作状态与累计数据）
+    //   · 发布历史按批次分组属 G1 批次 2；本批次只放占位
+    //   · 旧的 renderWorkDetailBody（弹窗版）暂时保留，其「每条记录可进独立详情」的能力仍在
+    const page = extractBlock(HTML, 'function renderWorkDetailPage(){');
+    expect(page).toContain('api.byWork(');
+    ['作品名称', '作品类型', '作品简介'].forEach((label) => {
+      expect(page).toContain(label);
+    });
+    // 独立页面：不是弹窗
+    expect(page).not.toContain("openModal('workDetailModal')");
+    expect(page).not.toContain("renderWorkDetailBody(");
+    // 旧弹窗渲染函数仍在（其发布记录列表 + 单次详情入口能力保留）
     const body = extractBlock(HTML, 'function renderWorkDetailBody(workId){');
     expect(body).toContain('api.byWork(workId)');
-    ['作品标题', '类型', '状态', '简介', '发布标题', '正文', '视频'].forEach((label) => {
-      expect(body).toContain(label);
-    });
     expect(body).toContain('openPubDetail(');
+    // 稳定门面：openWorkDetail 走独立页面
     const fn = extractBlock(HTML, 'window.openWorkDetail=function(workId){');
-    expect(fn).toContain('renderWorkDetailBody(workId)');
-    expect(fn).toContain("openModal('workDetailModal')");
+    expect(fn).toContain("go('workdetail')");
+    expect(fn).not.toContain("openModal('workDetailModal')");
   });
 
   it('作品不存在时安全空状态', () => {
-    const body = extractBlock(HTML, 'function renderWorkDetailBody(workId){');
-    expect(body).toContain('找不到这个作品');
+    // G1 批次 1：空状态由独立页面的 renderWorkDetailPage 负责
+    const page = extractBlock(HTML, 'function renderWorkDetailPage(){');
+    expect(page).toContain('找不到这个作品');
+    // 绝不回退 state.works[0]
+    expect(page).not.toContain('state.works[0]');
     const fn = extractBlock(HTML, 'window.openWorkDetail=function(workId){');
-    expect(fn).toContain('renderWorkDetailBody(workId)');
+    expect(fn).toContain("go('workdetail')");
   });
 
   it('openWorkDetail 在真实作品数据上能取到该作品的全部平台记录', () => {

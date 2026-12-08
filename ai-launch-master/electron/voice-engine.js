@@ -20,6 +20,7 @@ const https = require('https');
 const { URL } = require('url');
 const { spawn } = require('child_process');
 const ffmpegResolver = require('./ffmpeg-resolver');
+const paths = require('./paths');
 
 // ===== 基础类型 =============================================================
 
@@ -529,9 +530,9 @@ function _resolveTtsTmpRoot() {
     const electron = require('electron');
     const app = electron && (electron.app || (electron.default && electron.default.app));
     if (app && typeof app.getPath === 'function') {
-      const ud = app.getPath('userData');
+      const ud = paths.getUserDataRoot(app);
       if (ud) {
-        const dir = path.join(ud, 'temp', 'voices');
+        const dir = paths.getDataPathUnder(ud, paths.RELATIVE_DIRS.tempVoices);
         try { fs.mkdirSync(dir, { recursive: true }); } catch (_e) {}
         try {
           // 探测性写入：保证 root 在权限上可写

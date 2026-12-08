@@ -29,6 +29,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const paths = require('./paths');
 
 // —— 通用内核 ——
 // 只删除**文件**（绝不递归删目录），只删除名称匹配 patterns 的文件。
@@ -71,8 +72,8 @@ function _ttsTmpRoot() {
     const electron = require('electron');
     const app = electron && (electron.app || (electron.default && electron.default.app));
     if (app && typeof app.getPath === 'function') {
-      const ud = app.getPath('userData');
-      if (ud) return path.join(ud, 'temp', 'voices');
+      const ud = paths.getUserDataRoot(app);
+      if (ud) return paths.getDataPathUnder(ud, paths.RELATIVE_DIRS.tempVoices);
     }
   } catch (_e) { /* 非 Electron 环境 → fallback */ }
   return path.join(os.tmpdir(), 'rokit-temp', 'voices');
@@ -85,8 +86,8 @@ function _tempVideosRoot() {
     const electron = require('electron');
     const app = electron && (electron.app || (electron.default && electron.default.app));
     if (app && typeof app.getPath === 'function') {
-      const ud = app.getPath('userData');
-      if (ud) return path.join(ud, 'temp', 'videos');
+      const ud = paths.getUserDataRoot(app);
+      if (ud) return paths.getDataPathUnder(ud, paths.RELATIVE_TEMP_VIDEOS);
     }
   } catch (_e) { /* 非 Electron 环境 → fallback */ }
   return path.join(os.tmpdir(), 'rokit-temp', 'videos');

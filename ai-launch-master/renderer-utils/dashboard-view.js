@@ -76,7 +76,7 @@
       var p2=function(n){ return (n<10?'0':'')+n; };
       return (d.getMonth()+1)+'-'+p2(d.getDate())+' '+p2(d.getHours())+':'+p2(d.getMinutes());
     }
-    // 把一条发布记录归一化：{id,platform,platform_id,status,title,time,ts,work_id,session,url,error,video_id,pub_key,recId}
+    // 把一条发布记录归一化：{id,platform,platform_id,status,title,time,ts,work_id,session,url,error,video_id,pub_key,recId,batch_id,publish_mode,publish_account}
     //   平台身份优先用 platform_id（**实际发布目标**）；旧数据没有 platform_id 时才按名称反查，
     //   反查不到就保留原名并标记 platform_known=false —— 绝不猜测成别的平台。
     function normalizePub(r){
@@ -105,6 +105,13 @@
         error:r.error||'',
         video_id:r.video_id||'',
         pub_key:r.pub_key||'',
+        // ★ v12 三字段：批次 ID / 发布方式 / 发布账号。
+        //   · 缺列（v11 旧库）/ NULL / 空串 → 统一落成 ''，不返回 undefined、不抛异常。
+        //   · **绝不**按平台 / 时间 / 账号反查去推测历史批次，也不编造发布方式或账号。
+        //   · 只负责把数据**传得到**，不参与任何展示或成功判定（status 语义完全不受影响）。
+        batch_id:r.batch_id||'',
+        publish_mode:r.publish_mode||'',
+        publish_account:r.publish_account||'',
         recId:r.recId||'',
         work_id:r.work_id||'',
         session:!!r.session
@@ -125,6 +132,93 @@
     //   unknown= 历史记录没有状态字段 → 显示"状态未知"，**不计入发布次数**（不冒充成功）
     // 只有 ok / manual 计入"发布次数"；pending / failed / unknown 只出现在记录明细里。
     function isPubSuccess(r){ return !!r && (r.status==='ok'||r.status==='manual'); }
+
+    /* ---------- G1 批次 2：发布记录按批次分组 ----------
+       用途：独立「作品详情页」的发布历史按真实发布批次分组展示。
+
+       ★ 分组只依据 **batch_id** 这一个字段（G0 已把它贯通到 normalizePub）：
+         · 有 batch_id → 相同 batch_id 归为同一批次；不同 batch_id **绝不合并**
+         · 无 batch_id（v11 旧库 / 未标注）→ **每条独立成组**，
+           **绝不**按"发布时间接近 / 平台相同 / 文案相同"推测它们属于同一批次
+
+       ★ 排序：按批次内能确认的发布时间**倒序**（最新在前）。
+         · 时间来源只用记录的 ts（归一化后的 created_at；会话行由 time 推导）
+         · 没有任何可靠时间的记录排在同批次有时间的记录**之后**（不伪造时间）
+
+       ★ 不改动任何 status 值、不改动发布记录本身、不写库。 */
+    // 一条记录的可比较时间（毫秒）；无可靠时间 → -1（表示"无时间"）
+    function pubTsNumOf(r){
+      if(!r) return -1;
+      var ts=String(r.ts||'');
+      if(ts){
+        var d=new Date(ts);
+        if(!isNaN(d.getTime())) return d.getTime();
+      }
+      return -1;
+    }
+    // 批次键：有 batch_id → 'b:<batch_id>'；无 → 'l:<记录唯一键>'（每条独立）
+    function pubBatchKeyOf(r){
+      var bid=String((r&&r.batch_id)||'').trim();
+      if(bid) return 'b:'+bid;
+      return 'l:'+pubRecKey(r);
+    }
+    // 把发布记录数组分成「有批次」与「历史（未标注批次）」两组
+    //   · batches：[{ key, batchId, records:[...] }]，按时间倒序
+    //   · legacy ：[{ key, records:[单条] }]，每条独立，按时间倒序
+    function groupPubsByBatch(rows){
+      var list=Array.isArray(rows)?rows:[];
+      var map={};
+      var order=[];
+      var legacy=[];
+      for(var i=0;i<list.length;i++){
+        var r=list[i];
+        if(!r) continue;
+        var bid=String(r.batch_id||'').trim();
+        if(!bid){
+          // 无批次 → 每条独立成组（绝不与其它记录合并）
+          legacy.push({ key:'l:'+pubRecKey(r), records:[r] });
+          continue;
+        }
+        var key='b:'+bid;
+        if(!map[key]){
+          map[key]={ key:key, batchId:bid, records:[] };
+          order.push(key);
+        }
+        map[key].records.push(r);
+      }
+      // 批次内记录：时间倒序；无时间的排在后面
+      function sortRecords(a,b){
+        var ta=pubTsNumOf(a), tb=pubTsNumOf(b);
+        if(ta===tb) return 0;
+        if(ta<0) return 1;
+        if(tb<0) return -1;
+        return tb-ta;
+      }
+      order.forEach(function(k){ map[k].records.sort(sortRecords); });
+      legacy.sort(function(a,b){
+        var ta=pubTsNumOf(a.records[0]), tb=pubTsNumOf(b.records[0]);
+        if(ta===tb) return 0;
+        if(ta<0) return 1;
+        if(tb<0) return -1;
+        return tb-ta;
+      });
+      // 批次之间：按批次内**最新**一条记录的时间倒序（最新批次在前）
+      var batches=order.map(function(k){ return map[k]; });
+      batches.forEach(function(g){
+        g.latestTs=-1;
+        for(var i=0;i<g.records.length;i++){
+          var t=pubTsNumOf(g.records[i]);
+          if(t>g.latestTs) g.latestTs=t;
+        }
+      });
+      batches.sort(function(a,b){
+        if(a.latestTs===b.latestTs) return 0;
+        if(a.latestTs<0) return 1;
+        if(b.latestTs<0) return -1;
+        return b.latestTs-a.latestTs;
+      });
+      return { batches:batches, legacy:legacy, total:list.length };
+    }
 
     // 一条发布记录是否属于某个平台：
     //   key 可能是平台 id（youtube），也可能是平台显示名（历史记录的平台名）。
@@ -267,6 +361,13 @@
           if (list[i].work_id === workId) out.push(list[i]);
         }
         return out;
+      },
+      // G1 批次 2：按批次分组（G1 独立作品详情页的发布历史用）
+      //   返回 { batches:[{key,batchId,records:[...]}], legacy:[{key,records:[单条]}], total }
+      //   · batches：按 batch_id 归组，同批次内多平台记录在一组；按最新时间倒序
+      //   · legacy ：没有 batch_id 的历史记录，**每条独立成组**，绝不与其它记录合并
+      groupByBatch: function(rows){
+        return groupPubsByBatch(rows);
       },
       // 发布记录列表页的查询入口（关键词 / 平台 / 状态 / 时间范围 / 排序）
       //   与看板统计共用同一份归一化数据，因此"列表条数"与"看板次数"口径一致。

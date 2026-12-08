@@ -244,8 +244,12 @@ describe('最终视频路径白名单 · resolveFinalVideoFile', () => {
     const rootsStart = src.indexOf('function managedFinalVideoRoots()');
     expect(rootsStart).toBeGreaterThan(0);
     const rootsFn = extractFn(src, 'function managedFinalVideoRoots()');
-    expect(rootsFn).toMatch(/'temp',\s*'videos',\s*'final'/);
-    expect(rootsFn).toMatch(/'work-videos'/);
+    // 目录名在 electron/paths.js 唯一定义，main.js 只引用常量
+    expect(rootsFn).toMatch(/paths\.RELATIVE_DIRS\.tempFinalVideos/);
+    expect(rootsFn).toMatch(/paths\.RELATIVE_DIRS\.workVideos/);
+    const pathsSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'paths.js'), 'utf8');
+    expect(pathsSrc).toMatch(/'temp',\s*'videos',\s*'final'/);
+    expect(pathsSrc).toMatch(/'work-videos'/);
     // 路径穿越防护（位于 isInsideManagedFinalDir）—— 两个受管根共用同一套判定
     const guardFn = extractFn(src, 'function isInsideManagedFinalDir(resolvedPath, roots)');
     expect(guardFn).toMatch(/rel\.indexOf\('\.\.'\)\s*===\s*0/);

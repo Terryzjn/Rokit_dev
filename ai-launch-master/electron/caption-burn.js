@@ -20,6 +20,7 @@ const { spawn } = require('child_process');
 const { app } = require('electron');
 
 const ffmpegResolver = require('./ffmpeg-resolver');
+const paths = require('./paths');
 
 // ---------- 与 video.js 一致的串行队列，避免并发 ffmpeg 打满 CPU ----------
 let queue = Promise.resolve();
@@ -40,7 +41,7 @@ function ensureDir(p) {
 //   非 Electron 环境（单元测试）回退到 os.tmpdir()/rokit-temp/videos/<sub>/。
 function outputDir(sub) {
   try {
-    return path.join(app.getPath('userData'), 'temp', 'videos', sub || '');
+    return paths.getDataPathUnder(paths.getUserDataRoot(app), paths.RELATIVE_TEMP_VIDEOS, sub || '');
   } catch (_e) {
     return path.join(os.tmpdir(), 'rokit-temp', 'videos', sub || '');
   }
@@ -54,7 +55,7 @@ function outputDir(sub) {
 //   非 Electron 环境（单元测试）回退到 os.tmpdir()/rokit-temp/voices。
 function voiceInputDir() {
   try {
-    return path.join(app.getPath('userData'), 'temp', 'voices');
+    return paths.getDataPathUnder(paths.getUserDataRoot(app), paths.RELATIVE_DIRS.tempVoices);
   } catch (_e) {
     return path.join(os.tmpdir(), 'rokit-temp', 'voices');
   }

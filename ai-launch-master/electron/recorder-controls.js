@@ -46,6 +46,25 @@ let currentDurationSec = 0;
 let attachedMainWindow = null;
 let followTimer = null;
 
+// ---------- 窗口代数（generation）----------
+// 目的：防止**旧代次**的异步回调作用到**新代次**的窗口上。
+// 契约（R6 §1.4 / W-1 ~ W-9）：
+//   · 每个控制条窗口实例分配一个单调递增的 gen 令牌；
+//   · 所有异步出口（closed / loadFile().then / catch / 状态推送 / 定时器）执行前
+//     必须自检 gen === currentControlsGen；
+//   · 过期回调**只记日志**，不产生任何副作用；
+//   · 资源按代次归属：定时器与主窗口监听器各自记录属于哪一代，
+//     旧代次的迟到释放**不得**清掉新代次的资源。
+let controlsGenerationState = { counter: 0 };
+let currentControlsGen = 0;
+// 已释放过的代次（幂等标记）：重复释放不产生二次副作用。
+const releasedControlsGens = new Set();
+// 兜底轮询定时器与主窗口跟随监听器各自归属的代次。
+let followTimerGen = 0;
+let attachedMainWindowGen = 0;
+// 控制条跟随主窗口的 5 个事件（W-5：关闭路径必须解绑）
+const FOLLOW_EVENTS = ['move', 'resize', 'maximize', 'unmaximize', 'restore'];
+
 // ---------- 位置计算 ----------
 
 // 计算控制条应放置的位置（贴在主窗口外侧）。
@@ -103,16 +122,149 @@ function syncPosition() {
 
 // ---------- 状态同步 ----------
 
-function pushState(state, durationSec) {
+// gen：可选参数，表示"调用方属于哪一代"。
+//   过期代次的推送**只记日志**，绝不打到当前窗口（R-4 / W-6）。
+//   不传 gen 的调用方（如 IPC 处理器）视为"当前代次"的合法推送者。
+function pushState(state, durationSec, gen) {
   currentState = state || 'IDLE';
   if (typeof durationSec === 'number') currentDurationSec = durationSec;
   if (!controlsWin || controlsWin.isDestroyed()) return;
+  if (typeof gen === 'number' && gen !== currentControlsGen) {
+    try {
+      logger.warn('[recorder-controls] 状态推送被丢弃（代次已过期）', { gen: gen, current: currentControlsGen });
+    } catch (_e) {}
+    return;
+  }
   try {
     controlsWin.webContents.send('recorder-controls:state', {
       state: currentState,
       durationSec: currentDurationSec
     });
   } catch (_e) { /* 忽略发送失败 */ }
+}
+
+// ---------- 窗口代数与资源释放 ----------
+
+// 返回单调递增的 generation 令牌（W-1）。
+function nextControlsGeneration() {
+  controlsGenerationState.counter += 1;
+  return controlsGenerationState.counter;
+}
+
+// 守卫：gen 必须仍是当前代次，且全局引用仍指向同一个窗口对象。
+function isCurrentControlsGeneration(gen, win) {
+  if (typeof gen !== 'number' || gen !== currentControlsGen) return false;
+  if (!win || controlsWin !== win) return false;
+  return true;
+}
+
+// 挂载主窗口跟随监听器（W-5 的挂载侧）。
+function attachFollowListeners(main) {
+  if (!main || typeof main.on !== 'function') return false;
+  try {
+    if (typeof main.isDestroyed === 'function' && main.isDestroyed()) return false;
+  } catch (_e) { return false; }
+  try {
+    for (let i = 0; i < FOLLOW_EVENTS.length; i++) {
+      main.on(FOLLOW_EVENTS[i], syncPosition);
+    }
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
+// 解绑主窗口跟随监听器（W-5 的解绑侧）——关闭路径必须调用。
+//   返回值语义：true = 已解绑，或本就无需解绑；
+//                false = 解绑过程出错（残留必须被记录，不得伪装成功）。
+function detachFollowListeners(main) {
+  if (!main || typeof main.removeListener !== 'function') return true;
+  try {
+    if (typeof main.isDestroyed === 'function' && main.isDestroyed()) return true;
+  } catch (_e) { return true; }
+  try {
+    for (let i = 0; i < FOLLOW_EVENTS.length; i++) {
+      main.removeListener(FOLLOW_EVENTS[i], syncPosition);
+    }
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
+// 幂等的资源释放（R6 §1.3 / W-4 / W-5 / W-7）：
+//   · 关闭路径显式 clearInterval(followTimer) 并置 null（**不依赖轮询自愈**）；
+//   · 解绑主窗口上的 5 个跟随监听器；
+//   · 清全局引用前做身份校验（全局引用 === win 且 gen === 当前代次）；
+//   · 资源按代次归属：旧代次的迟到释放不会清掉新代次的定时器与监听器；
+//   · 重复释放不产生二次副作用（releasedControlsGens 记录已释放的代次）；
+//   · 清理失败保留残留并记录状态，**不伪装成功**。
+function releaseControlsResources(win, gen) {
+  const key = typeof gen === 'number' ? gen : 0;
+  if (releasedControlsGens.has(key)) {
+    return {
+      released: false, reason: 'already-released', gen: key,
+      timerCleared: false, listenersDetached: false, referenceCleared: false, errors: []
+    };
+  }
+  const result = {
+    released: false, reason: 'released', gen: key,
+    timerCleared: false, listenersDetached: false, referenceCleared: false, errors: []
+  };
+
+  // 1) 兜底轮询定时器（只清属于本代次的那一个）
+  try {
+    if (followTimer && followTimerGen === gen) {
+      clearInterval(followTimer);
+      followTimer = null;
+      followTimerGen = 0;
+      result.timerCleared = true;
+    }
+  } catch (e) {
+    result.errors.push(String((e && e.message) || e));
+  }
+
+  // 2) 主窗口跟随监听器（只解绑属于本代次的那一组）
+  try {
+    if (attachedMainWindow && attachedMainWindowGen === gen) {
+      const detached = detachFollowListeners(attachedMainWindow);
+      if (detached === false) {
+        // 解绑失败 → 保留残留与引用（**不伪装成功**），以便后续重试
+        result.errors.push('detach-follow-listeners-failed');
+      } else {
+        result.listenersDetached = true;
+        attachedMainWindow = null;
+        attachedMainWindowGen = 0;
+      }
+    }
+  } catch (e) {
+    result.errors.push(String((e && e.message) || e));
+  }
+
+  // 3) 全局引用（身份校验式置空）
+  try {
+    if (controlsWin === win && gen === currentControlsGen) {
+      controlsWin = null;
+      currentState = 'IDLE';
+      currentDurationSec = 0;
+      result.referenceCleared = true;
+    }
+  } catch (e) {
+    result.errors.push(String((e && e.message) || e));
+  }
+
+  if (result.errors.length) {
+    // 失败 → 记录残留与状态，**不**把该代次标记为已释放（允许后续重试）
+    try {
+      logger.warn('[recorder-controls] 资源释放存在残留（不伪装成功）', { gen: key, errors: result.errors });
+    } catch (_e) {}
+    result.reason = 'release-incomplete';
+    return result;
+  }
+
+  releasedControlsGens.add(key);
+  result.released = true;
+  return result;
 }
 
 // ---------- 窗口创建 ----------
@@ -147,46 +299,71 @@ function createControlsWindow(mainWindow) {
       sandbox: false
     }
   });
+  // W-1：每个窗口实例分配一个单调递增的 gen 令牌，并在闭包中捕获 win 与 gen。
+  const win = controlsWin;
+  const gen = nextControlsGeneration();
+  currentControlsGen = gen;
+
   try { controlsWin.setAlwaysOnTop(true, 'screen-saver'); } catch (_e) {}
   try { controlsWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: false }); } catch (_e) {}
 
   // 控制条绝不能被当成"要录的主窗口"
   try { controlsWin.setTitle(CONTROLS_TITLE); } catch (_e) {}
 
-  controlsWin.on('closed', function () {
-    controlsWin = null;
-    currentState = 'IDLE';
-    currentDurationSec = 0;
+  // W-2：closed 回调只清理"自己这一代"：
+  //   置空全局引用前校验 全局引用 === win 且 gen === 当前代次；
+  //   过期代次的 closed **只记日志**，不产生任何副作用。
+  win.on('closed', function () {
+    if (controlsWin === win && gen === currentControlsGen) {
+      controlsWin = null;
+      currentState = 'IDLE';
+      currentDurationSec = 0;
+    } else {
+      try {
+        logger.warn('[recorder-controls] 忽略过期代次的 closed 回调', { gen: gen, current: currentControlsGen });
+      } catch (_e) {}
+    }
+    // 释放本代次的资源（幂等；与 hideControls 的释放路径互不冲突）
+    releaseControlsResources(win, gen);
   });
 
   // 主窗口移动 / 缩放 / 最大化 → 控制条跟随
+  //   （W-5：挂载侧 attachFollowListeners；关闭路径必须 detachFollowListeners）
   const main = attachedMainWindow;
   if (main && !main.isDestroyed()) {
-    try {
-      main.on('move', syncPosition);
-      main.on('resize', syncPosition);
-      main.on('maximize', syncPosition);
-      main.on('unmaximize', syncPosition);
-      main.on('restore', syncPosition);
-    } catch (_e) { /* 忽略 */ }
+    attachFollowListeners(main);
+    attachedMainWindowGen = gen;
   }
   // 兜底轮询：某些情况下 move/resize 事件不触发
-  if (followTimer) clearInterval(followTimer);
+  if (followTimer) { clearInterval(followTimer); followTimer = null; }
+  followTimerGen = gen;
   followTimer = setInterval(function () {
-    if (!controlsWin || controlsWin.isDestroyed()) {
-      if (followTimer) { clearInterval(followTimer); followTimer = null; }
+    if (!controlsWin || controlsWin.isDestroyed() || !isCurrentControlsGeneration(gen, controlsWin)) {
+      if (followTimer && followTimerGen === gen) { clearInterval(followTimer); followTimer = null; followTimerGen = 0; }
       return;
     }
     syncPosition();
   }, 500);
 
-  controlsWin.loadFile(path.join(__dirname, 'recorder-controls.html')).then(function () {
-    if (!controlsWin || controlsWin.isDestroyed()) return;
+  // W-3：loadFile() 的 then / catch 回调先校验 gen，过期只记诊断。
+  win.loadFile(path.join(__dirname, 'recorder-controls.html')).then(function () {
+    if (!isCurrentControlsGeneration(gen, win)) {
+      try {
+        logger.warn('[recorder-controls] 忽略过期代次的 loadFile 回调', { gen: gen, current: currentControlsGen });
+      } catch (_e) {}
+      return;
+    }
     syncPosition();
-    controlsWin.show();
+    win.show();
     // 把当前状态同步给控制条（可能已错过首次推送）
-    pushState(currentState, currentDurationSec);
+    pushState(currentState, currentDurationSec, gen);
   }).catch(function (err) {
+    if (!isCurrentControlsGeneration(gen, win)) {
+      try {
+        logger.warn('[recorder-controls] 忽略过期代次的 loadFile 失败回调', { gen: gen, current: currentControlsGen });
+      } catch (_e) {}
+      return;
+    }
     logger.warn('[recorder-controls] 载入失败', { error: String(err && err.message || err) });
   });
   return controlsWin;
@@ -197,9 +374,14 @@ function showControls(mainWindow) {
 }
 
 function hideControls() {
-  if (controlsWin && !controlsWin.isDestroyed()) {
-    try { controlsWin.close(); } catch (_e) {}
+  // R-3：先记录 gen 与 win，再 close —— closed 回调（可能迟到）据此判定自己是否过期；
+  //       关闭路径在这里就显式释放资源（幂等，与 closed 里的释放互不冲突）。
+  const win = controlsWin;
+  const gen = currentControlsGen;
+  if (win && !win.isDestroyed()) {
+    try { win.close(); } catch (_e) {}
   }
+  releaseControlsResources(win, gen);
   controlsWin = null;
   currentState = 'IDLE';
   currentDurationSec = 0;
@@ -267,6 +449,11 @@ module.exports = {
   computePosition: computePosition,
   syncPosition: syncPosition,
   pushState: pushState,
+  nextControlsGeneration: nextControlsGeneration,
+  isCurrentControlsGeneration: isCurrentControlsGeneration,
+  releaseControlsResources: releaseControlsResources,
+  attachFollowListeners: attachFollowListeners,
+  detachFollowListeners: detachFollowListeners,
   CONTROLS_TITLE: CONTROLS_TITLE,
   BAR_WIDTH: BAR_WIDTH,
   BAR_HEIGHT: BAR_HEIGHT

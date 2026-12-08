@@ -42,6 +42,8 @@ function loadProductionModule() {
   const fakeRequire = function (id) {
     if (id === 'electron') return { dialog: fakeDialog, app: fakeApp };
     if (id === './logger') return fakeLogger;
+    // 统一路径模块（生产源码本体）：内部不 require('electron')，app 由调用方显式注入
+    if (id === './paths') return require(path.join(ROOT, 'electron', 'paths.js'));
     return require(id);
   };
   const sandbox = {
@@ -188,7 +190,9 @@ describe('caption:save-final · 固定保存到 saved-videos/', function () {
   it('9. 源码约束：不再调用 showSaveDialog，固定写入 saved-videos/', function () {
     const body = VS_SRC.slice(VS_SRC.indexOf("ipcMain.handle('caption:save-final'"));
     expect(body.slice(0, body.indexOf('\n  });'))).not.toMatch(/showSaveDialog/);
-    expect(body).toMatch(/'saved-videos'/);
+    expect(body).toMatch(/paths\.RELATIVE_DIRS\.savedVideos/);
+    const pathsSrc = fs.readFileSync(path.join(ROOT, 'electron', 'paths.js'), 'utf8');
+    expect(pathsSrc).toMatch(/savedVideos:\s*Object\.freeze\(\[\s*'saved-videos'\s*\]\)/);
     expect(body).toMatch(/fs\.copyFileSync\(resolved, dest\)/);
     // 不删除既有目标文件（不覆盖策略）
     expect(body.slice(0, body.indexOf('\n  });'))).not.toMatch(/unlinkSync\(dest\)/);

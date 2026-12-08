@@ -20,6 +20,7 @@ const os = require('os');
 const { spawn, spawnSync } = require('child_process');
 const { app } = require('electron');
 const ffmpegResolver = require('./ffmpeg-resolver');
+const paths = require('./paths');
 
 // 兼容旧接口：video.js 之外的调用方（recorder.js / ai-demo.js）仍可用 `require('./video').ffmpegPath()`
 function ffmpegPath() {
@@ -49,7 +50,7 @@ function ffmpegDiagnostic() {
 //   非 Electron 环境（单元测试）回退到 os.tmpdir()/rokit-temp/videos/<sub>/。
 function outputDir(sub) {
   try {
-    return path.join(app.getPath('userData'), 'temp', 'videos', sub || '');
+    return paths.getDataPathUnder(paths.getUserDataRoot(app), paths.RELATIVE_TEMP_VIDEOS, sub || '');
   } catch (_e) {
     return path.join(os.tmpdir(), 'rokit-temp', 'videos', sub || '');
   }

@@ -141,9 +141,9 @@ function stage(id, o) {
    L1 · SQLite 迁移
    ================================================================== */
 describe('L1 · SQLite 迁移与重复迁移安全', () => {
-  it('CURRENT_VERSION 提升到 11（v7 建表，v8 模拟标识，v9 等待真实执行标记，v10 发布键唯一索引，v11 视频清理占用锁）', () => {
+  it('CURRENT_VERSION 提升到 12（v7 建表，v8 模拟标识，v9 等待真实执行标记，v10 发布键唯一索引，v11 视频清理占用锁，v12 发布批次/方式/账号）', () => {
     const { CURRENT_VERSION, migrations } = require('../electron/store');
-    expect(CURRENT_VERSION).toBe(11);
+    expect(CURRENT_VERSION).toBe(12);
     const v7 = migrations.filter(function (m) { return m.version === 7; })[0];
     expect(v7).toBeTruthy();
     expect(v7.up.toString()).toContain('plan_stages');
@@ -165,6 +165,12 @@ describe('L1 · SQLite 迁移与重复迁移安全', () => {
     expect(v11).toBeTruthy();
     expect(v11.up.toString()).toContain('video_cleanup_locks');
     expect(v11.up.toString()).toContain('expires_at');
+    // v12：发布记录补齐「发布批次 / 发布方式 / 发布账号」三列（只加列，不改既有数据）
+    const v12 = migrations.filter(function (m) { return m.version === 12; })[0];
+    expect(v12).toBeTruthy();
+    expect(v12.up.toString()).toContain('batch_id');
+    expect(v12.up.toString()).toContain('publish_mode');
+    expect(v12.up.toString()).toContain('publish_account');
   });
 
   it('迁移在真实 SQLite 上执行成功（v7 表存在）', () => {

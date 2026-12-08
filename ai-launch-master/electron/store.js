@@ -49,6 +49,36 @@ function isUniqueViolationError(e) {
   return /UNIQUE constraint failed|SQLITE_CONSTRAINT_UNIQUE/i.test(msg);
 }
 
+// 判断一次 ALTER TABLE ADD COLUMN 失败是否**只是因为该列已经存在**。
+//
+// ★ 为什么必须精确匹配（不能只看消息里有没有 'duplicate column' 子串）：
+//   'duplicate column name: <col>' 是 SQLite 原生的**唯一**表述形式，
+//   两个驱动（better-sqlite3 / node:sqlite）都由 SQLite 产出同样的文本：
+//     - node:sqlite   → e.message = "duplicate column name: batch_id"，e.code='ERR_SQLITE_ERROR'
+//     - better-sqlite3 → e.message = "duplicate column name: batch_id"，e.code='SQLITE_ERROR'
+//   而 SQLITE_BUSY / SQLITE_READONLY / SQLITE_FULL / SQLITE_IOERR / SQLITE_CORRUPT
+//   的消息里**不会**出现 'duplicate column'，因此不会被误判。
+//
+// ★ 为什么要连**目标列名**一起比对：
+//   同一条 DDL 只针对一个列，重复列错误里的列名必然就是目标列；
+//   带上列名比对可确保「别的列重复」不会被当成「本次目标列已存在」。
+//   （SQLite 在此场景下只会报目标列自身重复，但显式比对更保险、语义更明确。）
+//
+// ★ 注意：better-sqlite3 的 e.code 对**所有** SQLite 错误都相同（'SQLITE_ERROR'），
+//   无法据此区分错误种类 → 只能依据 SQLite 原生的错误消息文本。
+function isDuplicateColumnError(e, columnName) {
+  const msg = String((e && e.message) || e || '');
+  if (!/duplicate column name/i.test(msg)) return false;
+  if (!columnName) return true;
+  // 形如 'duplicate column name: batch_id' → 精确取冒号后的列名做比对
+  const m = /duplicate column name:\s*"?([A-Za-z0-9_]+)"?/i.exec(msg);
+  if (!m) {
+    // 消息里没有列名（极少数驱动格式差异）→ 不忽略，交给上层暴露
+    return false;
+  }
+  return String(m[1]).toLowerCase() === String(columnName).toLowerCase();
+}
+
 // 当前 schema 版本号。修改表结构时需追加新迁移，勿直接修改旧迁移。
 //   v1：初始表结构
 //   v2：新增 channels 表
@@ -108,7 +138,18 @@ function isUniqueViolationError(e) {
 //           全列唯一索引会因这些历史重复值建不出来并阻断启动；
 //           排除空键既约束了所有真实幂等键，又完全不触碰历史行。
 //         · 本迁移只新增索引：不改数据、不删行、不合并重复键、不迁移历史记录。
-const CURRENT_VERSION = 11;
+//   v12：发布记录（pubs）补齐「发布批次 / 发布方式 / 发布账号」
+//       batch_id         TEXT ：一次发布操作的唯一批次 ID（同批多平台共享同一值）
+//                              空串 = 历史记录未标注批次（**不猜测、不伪造**）。
+//       publish_mode     TEXT ：本次发布的实际方式
+//                              'api'    平台 API 直接发布
+//                              'browser' Rokit 自动填表、用户在平台页面完成最后确认
+//                              'manual' 用户自行发布后回 Rokit 点「标记已发布」
+//                              空串 = 未记录（与 status 是**两个独立维度**）
+//       publish_account  TEXT ：本次实际发布账号（确定不了就留空，不猜、不编）
+//       ★ 只新增列：不改任何既有行的数据、不删行、不合并记录、不改旧记录 ID、
+//         作品关联、发布结果与发布时间。历史行的三列一律保持空值。
+const CURRENT_VERSION = 12;
 
 // 任务取消原因标记：平台被移出该阶段（区别于「用户主动取消」）
 //   - 用它区分"被配置变更连带取消"与"用户明确取消"：
@@ -463,6 +504,77 @@ const migrations = [
             ON video_cleanup_locks(expires_at);
         `);
       }
+    },
+    {
+      // v12：发布记录（pubs）补齐「发布批次 / 发布方式 / 发布账号」。
+      //   迁移幂等：ALTER TABLE ADD COLUMN 重复执行会抛 duplicate column name。
+      //   ★ 只忽略**明确属于当前目标列**的重复列异常（见 isDuplicateColumnError）：
+      //     SQLITE_BUSY / SQLITE_READONLY / SQLITE_FULL / SQLITE_IOERR / SQLITE_CORRUPT
+      //     等真实数据库异常**必须重新抛出** → migrate() 会回滚事务且**不推进 user_version**，
+      //     应用进入 mode='error'（用户可见），下次启动可重新尝试迁移。
+      //   ★ 只新增列：不改任何既有行的数据、不删行、不合并记录、不改旧记录 ID、
+      //     作品关联、发布结果与发布时间。历史行的三列一律保持空值（= 未标注批次）。
+      //   ★ 与 status 完全独立：本迁移**不碰** status 的值、意义与成功判定口径。
+      //
+      // ★ 「pubs 表不存在」的处理（v12 修复）：
+      //   历史上有一种「逻辑版本已推进、但 pubs 表根本没建出来」的旧库
+      //   （例如只建过 works 表、user_version 却被设成 5 的库）。
+      //   对这种库执行 ALTER TABLE pubs 会报 'no such table: pubs'。
+      //   旧实现把这个错误一并吞掉 → 迁移「假成功」、版本推进 → 库里始终缺 pubs 表。
+      //   现在：**先按 v1 的定义补建 pubs 表**（CREATE TABLE IF NOT EXISTS，与 v1 完全一致，
+      //   不引入任何新结构），再补三列 —— 这不是忽略错误，而是把缺失的表补回来。
+      //   补建后仍失败（锁定 / 只读 / 磁盘满等）→ 一律上抛，版本不推进。
+      //
+      // ★ 补建 pubs 表后**还必须补齐 v6 的六个字段**（v12 修复）：
+      //   v6 的六条 ALTER 在「pubs 表不存在」时会抛 'no such table: pubs'，
+      //   而 v6 的每条 ALTER 都被自己的裸 catch 吞掉 → v6「迁移成功」但一列都没建。
+      //   等 v12 补建出 pubs 表时，v6 已经过去了、不会再跑 →
+      //   结果是一张**缺 platform_id / status / url / error / video_id / pub_key** 的残表，
+      //   addPub() 会直接抛 'table pubs has no column named platform_id' → 发布记录写不进去。
+      //   因此这里按**与 v6 原始定义逐字一致**的 DDL 补齐这六列
+      //   （status **不加 DEFAULT**，保持 v6 原义：旧值 NULL = 历史记录没有状态字段）。
+      //   · 已存在的字段**不重复添加**（PRAGMA table_info 先查）；
+      //   · 正常的 v11 库本就具备这六列 → 全部跳过，零影响；
+      //   · 补列与补表、补 v12 三列、user_version=12 同处**一个事务** → 失败一起回滚。
+      version: 12,
+      up: function (db) {
+        // 补齐可能缺失的 pubs 表（与 v1 的定义逐字一致；表已存在时是 no-op）
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS pubs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, work_id TEXT, platform TEXT,
+            title TEXT, body TEXT, tags TEXT, time TEXT, created_at TEXT
+          );
+        `);
+        // 统一的补列助手：只有「这一列已经存在」才可安全忽略；其余异常一律上抛。
+        const addCol = function (col, ddl) {
+          try {
+            db.exec(ddl);
+          } catch (e) {
+            // 只有「这一列已经存在」才可安全忽略；其余一律上抛。
+            if (isDuplicateColumnError(e, col)) return;
+            throw e;
+          }
+        };
+        // ---- 补齐 v6 的六个字段（与 v6 原始迁移定义逐字一致）----
+        //   platform_id / status / url / error / video_id / pub_key
+        //   先查 PRAGMA table_info → 已存在的跳过（不重复添加、不改变已有定义）。
+        const haveCols = new Set(db.all('PRAGMA table_info(pubs)').map(function (c) { return c.name; }));
+        [
+          ['platform_id', "ALTER TABLE pubs ADD COLUMN platform_id TEXT DEFAULT ''"],
+          ['status', "ALTER TABLE pubs ADD COLUMN status TEXT"],
+          ['url', "ALTER TABLE pubs ADD COLUMN url TEXT DEFAULT ''"],
+          ['error', "ALTER TABLE pubs ADD COLUMN error TEXT DEFAULT ''"],
+          ['video_id', "ALTER TABLE pubs ADD COLUMN video_id TEXT DEFAULT ''"],
+          ['pub_key', "ALTER TABLE pubs ADD COLUMN pub_key TEXT DEFAULT ''"]
+        ].forEach(function (w) {
+          if (haveCols.has(w[0])) return;
+          addCol(w[0], w[1]);
+        });
+        // ---- 补齐 v12 的三个字段 ----
+        addCol('batch_id', "ALTER TABLE pubs ADD COLUMN batch_id TEXT DEFAULT ''");
+        addCol('publish_mode', "ALTER TABLE pubs ADD COLUMN publish_mode TEXT DEFAULT ''");
+        addCol('publish_account', "ALTER TABLE pubs ADD COLUMN publish_account TEXT DEFAULT ''");
+      }
     }
   ];
 
@@ -553,9 +665,26 @@ class Store {
     //   （历史上 PRAGMA user_version 被先设到目标版本，但实际 ALTER 没生效），
     //   如果不补列就 return，会让用户继续撞到 "no such column: yt_url"。
     //   列已经齐全时是 no-op（Set.has 检查），不影响性能。
+    //
+    // ★ v12 修复：**pubs 三列不在这里补**。
+    //   ensurePubsColumns() 原本在这里执行 → 三列会在 v12 迁移的**事务之外**被建出来，
+    //   于是 v12 迁移里的 ALTER 全部走「列已存在」分支 → 迁移事务里其实什么都没做，
+    //   失败也无处体现。现在改为：
+    //     · user_version < 12 → 由 **v12 迁移**在**事务内**正式建立三列（与版本号原子提交）；
+    //     · user_version >= 12 → 由 ensurePubsColumns() **自愈**（字段缺失的历史库）。
     this.ensureWorksColumns();
     this.ensurePlanTaskColumns();
     this.ensurePlanStageColumns();
+    // ★ v12 修复：**pubs 三列的自愈放在版本早返之前**（不是放在迁移里）。
+    //   原本 ensurePubsColumns() 就在这里执行，但它会**提前**把三列建出来 →
+    //   v12 迁移里的 ALTER 全部走「列已存在」分支 → 迁移事务里其实什么都没做、
+    //   失败也无处体现。现在改为：
+    //     · user_version < 12  → 由 **v12 迁移**在**事务内**正式建立三列（与版本号原子提交）；
+    //     · user_version >= 12 → 由这里**自愈**（已标记 v12 但字段没建全的历史库）。
+    //   两种情况都需要「补列」，但执行时机不同：
+    //     · 未到 v12 的库：这里**跳过**（交给迁移，避免事务外的 DDL）；
+    //     · 已是 v12 的库：这里**执行**（迁移不会再跑，只能靠自愈）。
+    if (currentVersion >= CURRENT_VERSION) this.ensurePubsColumns();
 
     // 已是最新版本则跳过迁移
     //   ★ 不能直接 return —— 索引补建（ensurePubsPubKeyIndex）必须**每次**初始化都执行，
@@ -569,24 +698,24 @@ class Store {
         console.error('[store] migration version ' + m.version + ' exceeds CURRENT_VERSION ' + CURRENT_VERSION + ', skipping');
         continue;
       }
+      // ★ v12 修复：事务与版本推进的一致性
+      //   · **两个驱动都显式开事务**（node:sqlite 的 DatabaseSync.exec() 不会自动开事务，
+      //     旧实现「node:sqlite 自带事务」的假设是错的 → DDL 会逐条自动提交、失败无法回滚）；
+      //   · **PRAGMA user_version = N 放进事务内**（实测 SQLite 的 user_version 参与事务，
+      //     可随 ROLLBACK 一起回滚）→ 结构变更与版本号**原子**提交/回滚；
+      //   · 迁移中途失败 → ROLLBACK（结构变更与版本号一起回退）→ **版本不会被推进**；
+      //     异常继续上抛 → 构造函数置 mode='error' → 应用明确报错，下次启动可重试。
+      //   ★ 不改变其它历史迁移的**业务语义**（DDL 与版本推进结果一致），
+      //     仅把「失败时的部分提交」修正为「整体回滚」。
       try {
-        // better-sqlite3 显式事务；node:sqlite DatabaseSync.exec 本身在事务中
-        if (this.driver === 'better-sqlite3') {
-          this.db.exec('BEGIN');
-        }
+        this.db.exec('BEGIN');
         m.up(this);
-        if (this.driver === 'better-sqlite3') {
-          this.db.exec('COMMIT');
-        }
-        // 设置 user_version（标准 SQLite 迁移习惯）
+        // 设置 user_version（与 DDL 同一事务）
         this.run('PRAGMA user_version = ' + m.version);
+        this.db.exec('COMMIT');
         this.version = m.version;
       } catch (e) {
-        try {
-          if (this.driver === 'better-sqlite3') {
-            this.db.exec('ROLLBACK');
-          }
-        } catch (_e2) {}
+        try { this.db.exec('ROLLBACK'); } catch (_e2) {}
         throw new Error('migration v' + m.version + ' failed: ' + (e && e.message ? e.message : String(e)));
       }
     }
@@ -688,6 +817,48 @@ class Store {
     for (const w of want) {
       if (have.has(w[0])) continue;
       try { this.exec(w[1]); } catch (_e) { /* 已存在或失败：忽略 */ }
+    }
+  }
+
+  // 防御性补列：pubs.batch_id / publish_mode / publish_account（v12）
+  //   - 表不存在时跳过（全新库由迁移负责建表）
+  //   - 列已存在时跳过；**不改动任何既有行的数据**（历史行三列保持空值）
+  //   - 不提升 CURRENT_VERSION，避免对生产库做版本迁移
+  //   - 目的：与 ensureWorksColumns / ensurePlanTaskColumns 同款自愈 ——
+  //     万一历史上「PRAGMA user_version 被先推进、但 ALTER 没生效」，
+  //     这里每次启动都补一次列，保证旧库不会撞 "no such column: batch_id"。
+  //
+  // ★ v12 修复（异常处理）：
+  //   - 查询列失败（数据库不可读 / 锁 / 损坏）→ **向上抛出**，不再静默 return；
+  //   - 建列失败：只有「这一列已经存在」可忽略，其余（SQLITE_BUSY / SQLITE_READONLY /
+  //     SQLITE_FULL / SQLITE_IOERR / SQLITE_CORRUPT 等）**向上抛出**；
+  //     抛出后 migrate() → 构造函数 → mode='error'（应用明确报错，不假装成功）。
+  //   - 因此「字段没建成却当成成功」的错误成功状态不再可能发生。
+  ensurePubsColumns() {
+    if (this.mode !== 'sqlite') return;
+    let cols = null;
+    try {
+      cols = this.all('PRAGMA table_info(pubs)');
+    } catch (e) {
+      // 查列失败 = 数据库不可读 → 不静默，向上抛（让初始化进入 mode='error'）
+      throw e;
+    }
+    if (!cols || !cols.length) return;   // 表还没建（全新库）→ 交给迁移
+    const have = new Set((cols || []).map(function (c) { return c.name; }));
+    const want = [
+      ['batch_id', "ALTER TABLE pubs ADD COLUMN batch_id TEXT DEFAULT ''"],
+      ['publish_mode', "ALTER TABLE pubs ADD COLUMN publish_mode TEXT DEFAULT ''"],
+      ['publish_account', "ALTER TABLE pubs ADD COLUMN publish_account TEXT DEFAULT ''"]
+    ];
+    for (const w of want) {
+      if (have.has(w[0])) continue;
+      try {
+        this.exec(w[1]);
+      } catch (e) {
+        // 只有「这一列已经存在」（并发补列）才可安全忽略；其余一律上抛。
+        if (isDuplicateColumnError(e, w[0])) continue;
+        throw e;
+      }
     }
   }
 
@@ -1205,13 +1376,24 @@ class Store {
           status: r.status || exist.status || 'unknown',
           url: r.url || exist.url || '',
           error: r.error || exist.error || '',
-          video_id: r.video_id || exist.video_id || ''
+          video_id: r.video_id || exist.video_id || '',
+          // v12 三字段：batch_id / publish_mode / publish_account
+          //   · 语义 = **既有值优先**（stable identity）：
+          //     同一个 pub_key 描述的是**同一次发布操作**，
+          //     它的批次 ID / 发布方式 / 发布账号是这次操作的**稳定身份**，
+          //     在「pending → ok / failed」这类状态更新里**绝不允许改变**。
+          //   · 既有值为空（历史行未标注）时才采用传入值；传入也为空 → 保持空。
+          //   · 因此：状态更新绝不会把已落库的批次信息洗成空。
+          batch_id: exist.batch_id || r.batch_id || '',
+          publish_mode: exist.publish_mode || r.publish_mode || '',
+          publish_account: exist.publish_account || r.publish_account || ''
         };
         if (this.mode === 'sqlite') {
           this.run(
-            'UPDATE pubs SET work_id=?, platform=?, title=?, body=?, tags=?, time=?, platform_id=?, status=?, url=?, error=?, video_id=? WHERE pub_key=?',
+            'UPDATE pubs SET work_id=?, platform=?, title=?, body=?, tags=?, time=?, platform_id=?, status=?, url=?, error=?, video_id=?, batch_id=?, publish_mode=?, publish_account=? WHERE pub_key=?',
             [upd.work_id, upd.platform, upd.title, upd.body, upd.tags, upd.time,
-              upd.platform_id, upd.status, upd.url, upd.error, upd.video_id, key]
+              upd.platform_id, upd.status, upd.url, upd.error, upd.video_id,
+              upd.batch_id, upd.publish_mode, upd.publish_account, key]
           );
           // 写入已落库 → 通知（失败不会走到这里）
           notifyPubsChanged();
@@ -1233,16 +1415,21 @@ class Store {
       url: r.url || '',
       error: r.error || '',
       video_id: r.video_id || '',
+      // v12 三字段：批次 ID / 发布方式 / 发布账号（确定不了就留空）
+      batch_id: r.batch_id || '',
+      publish_mode: r.publish_mode || '',
+      publish_account: r.publish_account || '',
       pub_key: key,
       created_at: new Date().toISOString()
     };
     if (this.mode === 'sqlite') {
       try {
         this.run(
-          'INSERT INTO pubs (work_id, platform, title, body, tags, time, platform_id, status, url, error, video_id, pub_key, created_at)'
-          + ' VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          'INSERT INTO pubs (work_id, platform, title, body, tags, time, platform_id, status, url, error, video_id, batch_id, publish_mode, publish_account, pub_key, created_at)'
+          + ' VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
           [row.work_id, row.platform, row.title, row.body, row.tags, row.time,
-            row.platform_id, row.status, row.url, row.error, row.video_id, row.pub_key, row.created_at]
+            row.platform_id, row.status, row.url, row.error, row.video_id,
+            row.batch_id, row.publish_mode, row.publish_account, row.pub_key, row.created_at]
         );
       } catch (e) {
         // 并发重复提交：唯一索引（idx_pubs_pub_key）报冲突，说明**同一个 pub_key**
@@ -2387,12 +2574,21 @@ class Store {
       set('work_id', p.work_id);
       set('platform', p.platform);
       set('platform_id', p.platform_id);
+      // v12 三字段：批次 ID / 发布方式 / 发布账号
+      //   · 语义与 addPub 一致：**既有值优先**（stable identity）——
+      //     同一个 pub_key = 同一次发布操作，它的批次 ID / 发布方式 / 发布账号
+      //     是这次操作的稳定身份，状态更新**绝不允许**改变。
+      //   · 既有值为空（历史行未标注）时才采用传入值；都没传 → 保持空。
+      set('batch_id', exist.batch_id || p.batch_id);
+      set('publish_mode', exist.publish_mode || p.publish_mode);
+      set('publish_account', exist.publish_account || p.publish_account);
       if (this.mode === 'sqlite') {
         this.run(
-          'UPDATE pubs SET work_id=?, platform=?, platform_id=?, status=?, url=?, error=?, video_id=?, time=? WHERE pub_key=?',
+          'UPDATE pubs SET work_id=?, platform=?, platform_id=?, status=?, url=?, error=?, video_id=?, time=?, batch_id=?, publish_mode=?, publish_account=? WHERE pub_key=?',
           [exist.work_id || '', exist.platform || '', exist.platform_id || '',
             exist.status || 'unknown', exist.url || '', exist.error || '',
-            exist.video_id || '', exist.time || '', key]
+            exist.video_id || '', exist.time || '',
+            exist.batch_id || '', exist.publish_mode || '', exist.publish_account || '', key]
         );
       }
       // JSON 分支：只改内存（exist 已是 this.data.pubs 里的同一对象），不落盘
@@ -2405,16 +2601,21 @@ class Store {
       time: p.time || '', platform_id: p.platform_id || '',
       status: p.status || 'unknown',
       url: p.url || '', error: p.error || '', video_id: p.video_id || '',
+      // v12 三字段：批次 ID / 发布方式 / 发布账号（确定不了就留空）
+      batch_id: p.batch_id || '',
+      publish_mode: p.publish_mode || '',
+      publish_account: p.publish_account || '',
       pub_key: key,
       created_at: new Date().toISOString()
     };
     if (this.mode === 'sqlite') {
       try {
         this.run(
-          'INSERT INTO pubs (work_id, platform, title, body, tags, time, platform_id, status, url, error, video_id, pub_key, created_at)'
-          + ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+          'INSERT INTO pubs (work_id, platform, title, body, tags, time, platform_id, status, url, error, video_id, batch_id, publish_mode, publish_account, pub_key, created_at)'
+          + ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
           [row.work_id, row.platform, row.title, row.body, row.tags, row.time,
-            row.platform_id, row.status, row.url, row.error, row.video_id, row.pub_key, row.created_at]
+            row.platform_id, row.status, row.url, row.error, row.video_id,
+            row.batch_id, row.publish_mode, row.publish_account, row.pub_key, row.created_at]
         );
       } catch (e) {
         // 并发重复提交同一 pub_key → 唯一索引报冲突。

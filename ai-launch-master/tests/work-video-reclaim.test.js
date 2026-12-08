@@ -94,7 +94,7 @@ function loadMainFns(opts) {
   ].join('\n');
 
   const factory = new Function(
-    'app', 'fs', 'path', 'store', 'crypto',
+    'app', 'fs', 'path', 'store', 'crypto', 'paths',
     src + '\nreturn { list: listWorkVideoReferences, reclaim: deleteWorkAndReclaimVideo, unlink: _safeUnlinkManagedArchive, archive: archiveFinalVideoForWork };'
   );
   return factory(
@@ -102,7 +102,8 @@ function loadMainFns(opts) {
     o.fs || fs,
     path,
     o.store,
-    require('crypto')
+    require('crypto'),
+    require(path.join(ROOT, 'electron', 'paths.js'))
   );
 }
 

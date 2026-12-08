@@ -51,8 +51,9 @@ function makeResolveFinalVideoFile(userDataDir) {
     + '\n'
     + extractFn(MAIN_SRC, 'function isInsideManagedFinalDir(resolvedPath, roots)');
   const text = helpers + '\n' + extractFn(MAIN_SRC, 'function resolveFinalVideoFile(filePath)');
-  const factory = new Function('path', 'fs', 'app', text + '\nreturn resolveFinalVideoFile;');
-  return factory(path, fs, { getPath: function () { return userDataDir; } });
+  const factory = new Function('path', 'fs', 'app', 'paths', text + '\nreturn resolveFinalVideoFile;');
+  return factory(path, fs, { getPath: function () { return userDataDir; } },
+    require(path.join(ROOT, 'electron', 'paths.js')));
 }
 
 // ---- 生产实现：pubExecYouTube（只上传最终成品，没有任何原始资产回退）

@@ -59,6 +59,19 @@
 //   - 不实现正式发表、不实现群发、不做浏览器模拟点击
 'use strict';
 
+// ---------- v12 · 发布批次 / 发布方式 / 发布账号 ----------
+//
+// ★ 批次：**一个 plan_tasks.id = 一个独立发布批次**。
+//   · 同一任务的重试 / 状态更新 / 记录 upsert 全部复用同一个批次 ID；
+//   · 同一 stage 下的**不同任务绝不共享批次**；
+//   · 绝不使用 stage_id 合并，也绝不使用时间相近等方式推测批次；
+//   · 任务 ID 为空 → 返回空串（绝不猜测、绝不伪造批次）。
+function planPubBatchId(taskId) {
+  const id = String(taskId == null ? '' : taskId).trim();
+  if (!id) return '';
+  return 'pb_' + id;
+}
+
 function createWechatPlanExecutor(deps) {
   deps = deps || {};
   const getStore = deps.getStore;
@@ -137,6 +150,12 @@ function createWechatPlanExecutor(deps) {
     const workId = String(task.work_id || '');
     const stageId = String(task.stage_id || '');
     const pubKey = String(task.pub_key || ('plan|' + workId + '|' + stageId + '|wechat'));
+    // ★ v12：本次任务的批次 ID（一个 plan_tasks.id = 一个独立批次）
+    const batchId = planPubBatchId(task.id);
+    // 微信公众号计划发布走 **官方 API**（只创建草稿）→ publish_mode='api'
+    const publishMode = 'api';
+    // 发布账号：公众号当前没有可可靠取到的账号标识（AppID 属配置而非账号）→ 留空
+    const publishAccount = '';
 
     // ---------- 2. 定位作品（必须属于该任务） ----------
     const work = (listWorks(store) || []).filter(function (w) {
@@ -182,7 +201,7 @@ function createWechatPlanExecutor(deps) {
       work_id: workId, platform: '微信公众号', platform_id: 'wechat',
       status: 'pending', title: title, body: body,
       tags: Array.isArray(copy && copy.tags) ? copy.tags.join(' ') : '',
-      time: '', url: '', error: '', video_id: '', pub_key: pubKey
+      time: '', url: '', error: '', video_id: '', batch_id: batchId, publish_mode: publishMode, publish_account: publishAccount, pub_key: pubKey
     });
     if (!pendingWritten) {
       return fail('pubs-write-failed',
@@ -226,7 +245,7 @@ function createWechatPlanExecutor(deps) {
           work_id: workId, platform: '微信公众号', platform_id: 'wechat',
           status: 'pending', title: title, body: body,
           tags: Array.isArray(copy && copy.tags) ? copy.tags.join(' ') : '',
-          time: '', url: '', error: code + (note ? ('：' + note) : ''), video_id: '', pub_key: pubKey
+          time: '', url: '', error: code + (note ? ('：' + note) : ''), video_id: '', batch_id: batchId, publish_mode: publishMode, publish_account: publishAccount, pub_key: pubKey
         });
         return needReview(code, note,
           '创建草稿过程中网络 / 服务端结果不确定，公众号侧可能已经创建了草稿；系统不会自动重试（重复创建会产生重复草稿）。请人工到公众号后台草稿箱核实后再处理。');
@@ -236,7 +255,7 @@ function createWechatPlanExecutor(deps) {
         work_id: workId, platform: '微信公众号', platform_id: 'wechat',
         status: 'failed', title: title, body: body,
         tags: Array.isArray(copy && copy.tags) ? copy.tags.join(' ') : '',
-        time: '', url: '', error: code + (note ? ('：' + note) : ''), video_id: '', pub_key: pubKey
+        time: '', url: '', error: code + (note ? ('：' + note) : ''), video_id: '', batch_id: batchId, publish_mode: publishMode, publish_account: publishAccount, pub_key: pubKey
       });
       const extra = PERMISSION_CODES.indexOf(code.toUpperCase()) >= 0
         ? '请检查公众号后台「开发 → 接口权限」是否已开通草稿箱（draft）相关接口，以及设置里的 AppID / AppSecret / 封面素材 ID。'
@@ -256,7 +275,7 @@ function createWechatPlanExecutor(deps) {
       status: 'pending', title: title, body: body,
       tags: Array.isArray(copy && copy.tags) ? copy.tags.join(' ') : '',
       time: new Date().toISOString(),
-      url: '', error: '', video_id: mediaId, pub_key: pubKey
+      url: '', error: '', video_id: mediaId, batch_id: batchId, publish_mode: publishMode, publish_account: publishAccount, pub_key: pubKey
     });
     if (!recordWritten) {
       // ★ 草稿已创建成功，但本地记录写失败：

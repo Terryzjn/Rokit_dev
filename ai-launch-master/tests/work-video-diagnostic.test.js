@@ -244,6 +244,8 @@ describe('D · 诊断日志不改变业务结果', () => {
       extractFn(HTML_SRC, 'function _curVideoOwnerKey(){'),
       extractFn(HTML_SRC, 'function _workVideoDiag(stage, data){'),
       extractFn(HTML_SRC, 'function _persistFinalVideoForWork(videoPath){'),
+      // ★ G1 批次 5 · 批次 E：归档归属解析（再次发布用上下文的明确作品 ID）
+      extractFn(HTML_SRC, 'function _videoArchiveOwner(explicitOwner){'),
       extractFn(HTML_SRC, 'function _archiveFinalVideoAfterPublish(videoPath, ownerKey){'),
       extractFn(HTML_SRC, 'function _restoreFinalVideoForWork(workId){')
     ].join('\n');
@@ -400,11 +402,12 @@ describe('E · 主进程归档行为不变', () => {
       extractFn(MAIN_SRC, 'function _uniqueArchivePath(dir, fileName)'),
       extractFn(MAIN_SRC, 'function archiveFinalVideoForWork(workId, videoPath)')
     ].join('\n');
-    const factory = new Function('app', 'fs', 'path', 'store', 'crypto',
+    const factory = new Function('app', 'fs', 'path', 'store', 'crypto', 'paths',
       src + '\nreturn { archive: archiveFinalVideoForWork, diag: function(){ return __diag; } };');
     return factory(
       { getPath: function () { return ud; } },
-      fsMock || fs, path, store, require('crypto')
+      fsMock || fs, path, store, require('crypto'),
+      require(path.join(ROOT, 'electron', 'paths.js'))
     );
   }
 

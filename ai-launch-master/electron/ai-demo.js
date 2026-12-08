@@ -17,6 +17,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const paths = require('./paths');
 
 let _app = null;
 let _ipcMain = null;
@@ -31,7 +32,7 @@ function safeDir(p) {
 }
 
 function videosDir(app) {
-  try { return path.join(app.getPath('userData'), 'videos'); }
+  try { return paths.getDataPathUnder(paths.getUserDataRoot(app), paths.RELATIVE_DIRS.videos); }
   catch (_e) { return path.join(__dirname, '_fallback_videos'); }
 }
 
@@ -39,7 +40,7 @@ function videosDir(app) {
 //   停止录屏后自动写入这里（临时保存）；只有用户主动点「保留录屏」才移动到 videos/。
 //   非 Electron 环境（单元测试）也保持独立目录，不与 videos/ 混用。
 function recorderTempDir(app) {
-  try { return path.join(app.getPath('userData'), 'temp', 'videos', 'recorder'); }
+  try { return paths.getDataPathUnder(paths.getUserDataRoot(app), paths.RELATIVE_DIRS.tempRecorderVideos); }
   catch (_e) { return path.join(__dirname, '_fallback_videos', 'temp', 'recorder'); }
 }
 
@@ -269,7 +270,7 @@ async function retainRecording(opts) {
 //     （与 video.js outputDir() 的 fallback 完全一致）。
 function _transcodeMp4Dir(app) {
   try {
-    return path.join(app.getPath('userData'), 'temp', 'videos', 'work');
+    return paths.getDataPathUnder(paths.getUserDataRoot(app), paths.RELATIVE_DIRS.tempWorkVideos);
   } catch (_e) {
     return path.join(require('os').tmpdir(), 'rokit-temp', 'videos', 'work');
   }

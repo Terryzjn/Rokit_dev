@@ -50,6 +50,8 @@ function extractFn(src, header) {
 const RENDER_SRC = [
   extractFn(HTML_SRC, 'function _curVideoOwnerKey(){'),
   extractFn(HTML_SRC, 'function _workVideoDiag(stage, data){'),
+  // ★ G1 批次 5 · 批次 E：归档归属解析（再次发布用上下文的明确作品 ID）
+  extractFn(HTML_SRC, 'function _videoArchiveOwner(explicitOwner){'),
   extractFn(HTML_SRC, 'function _archiveFinalVideoAfterPublish(videoPath, ownerKey){'),
   extractFn(HTML_SRC, 'function _resolveFinalVideoForManualArchive(){'),
   extractFn(HTML_SRC, 'function _archiveFinalVideoOnManualSuccess(){'),
@@ -404,12 +406,13 @@ describe('M8 · 重复归档不产生重复文件（主进程真实源码）', (
       extractFn(MAIN_SRC, 'function archiveFinalVideoForWork(workId, videoPath)')
     ].join('\n');
     const factory = new Function(
-      'app', 'fs', 'path', 'store', 'crypto',
+      'app', 'fs', 'path', 'store', 'crypto', 'paths',
       src + '\nreturn { archiveFinalVideoForWork: archiveFinalVideoForWork };'
     );
     return factory(
       { getPath: function () { return ud; } },
-      fs, path, store, crypto
+      fs, path, store, crypto,
+      require(path.join(ROOT, 'electron', 'paths.js'))
     );
   }
 

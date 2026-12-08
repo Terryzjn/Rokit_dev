@@ -89,7 +89,7 @@ function loadArchiveFns(opts) {
   ].join('\n');
 
   const factory = new Function(
-    'app', 'fs', 'path', 'store', 'crypto',
+    'app', 'fs', 'path', 'store', 'crypto', 'paths',
     src + '\nreturn { archiveFinalVideoForWork: archiveFinalVideoForWork, releaseDraftFinalVideoMapping: releaseDraftFinalVideoMapping, _fileSha256: _fileSha256 };'
   );
   return factory(
@@ -97,7 +97,8 @@ function loadArchiveFns(opts) {
     o.fs || fs,
     path,
     o.store,
-    o.crypto || crypto
+    o.crypto || crypto,
+    require(path.join(ROOT, 'electron', 'paths.js'))
   );
 }
 
@@ -586,6 +587,8 @@ function loadRendererFns() {
     extractFn(HTML_SRC, 'function _curVideoOwnerKey(){'),
     // v1.22.7：诊断日志助手（被上面的函数调用；不改变任何业务行为）
     extractFn(HTML_SRC, 'function _workVideoDiag(stage, data){'),
+    // ★ G1 批次 5 · 批次 E：归档归属解析（再次发布用上下文的明确作品 ID）
+    extractFn(HTML_SRC, 'function _videoArchiveOwner(explicitOwner){'),
     extractFn(HTML_SRC, 'function _archiveFinalVideoAfterPublish(videoPath, ownerKey){'),
     extractFn(HTML_SRC, 'function _rebindArchiveToSettledWork(workId, fromOwner){'),
     extractFn(HTML_SRC, 'function _releaseDraftMappingAfterRebind(draftOwner, workId, expectedPath, archiveResult){'),

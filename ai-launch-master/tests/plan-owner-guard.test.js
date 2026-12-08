@@ -61,6 +61,13 @@ const OPEN_WORK_SRC = extractBlock(HTML, 'window.openWork=function(id){');
 const DEL_WORK_SRC = extractBlock(HTML, 'window.delWork=function(id){');
 // 第五批最后：直接调用 launch() 的入口的清理兜底包装
 const LAUNCH_WRAP_SRC = extractBlock(HTML, 'window._launchWithTempVideoCleanup=function(){');
+// G1 批次 5 · 批次 D：addWork 会开启新的向导会话 + 统一清理临时状态
+const WIZARD_SESSION_SRC = [
+  extractBlock(HTML, 'function _wizardSession(){'),
+  extractBlock(HTML, 'function _wizardSessionBegin(){'),
+  extractBlock(HTML, 'function _wizardSessionAlive(session){')
+].join('\n');
+const WIZARD_RESET_SRC = extractBlock(HTML, 'function _wizardResetTempState(){');
 // 切出来的 planStagePayload 可直接调用（savePlan 依赖它把阶段转成保存载荷）
 const PLAN_STAGE_PAYLOAD_FN = new Function(STAGE_PAYLOAD_SRC + '\nreturn planStagePayload;')();
 
@@ -896,7 +903,11 @@ describe('G10 · addWork() 正常路径不受影响', () => {
     };
     const fn = new Function(
       'state', 'window', 'stopDemo', 'go', 'renderWorks',
-      NEW_STAGE_ID_SRC + '\n' + NEW_DRAFT_ID_SRC + '\n' + DEFAULT_PLAN_SRC + '\n' + ADD_WORK_SRC + '\nreturn window.addWork;'
+      NEW_STAGE_ID_SRC + '\n' + NEW_DRAFT_ID_SRC + '\n' + DEFAULT_PLAN_SRC + '\n'
+      // ★ G1 批次 5 · 批次 D：addWork 会开启新的向导会话并调用统一清理
+      //   （_wizardSessionBegin / _wizardResetTempState）→ 必须一并切出，否则沙箱里未定义。
+      + WIZARD_SESSION_SRC + '\n' + WIZARD_RESET_SRC + '\n'
+      + ADD_WORK_SRC + '\nreturn window.addWork;'
     );
     const addWork = fn(state, {}, function () {}, function () {}, function () {});
     addWork();   // 真实执行一次 addWork()

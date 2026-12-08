@@ -59,14 +59,15 @@ function loadMainFns() {
   const block3 = MAIN_SRC.slice(s3, e3);
 
   const factory = new Function(
-    'app', 'fs', 'path',
+    'app', 'fs', 'path', 'paths',
     block + '\n' + block3 + '\n' + block2 +
     '\nreturn { resolveFinalVideoFile: resolveFinalVideoFile, isInsideFinalVideoDir: isInsideFinalVideoDir, managedFinalVideoRoots: managedFinalVideoRoots };'
   );
   return factory(
     { getPath: function () { return ud; } },
     fs,
-    path
+    path,
+    require(path.join(ROOT, 'electron', 'paths.js'))
   );
 }
 
@@ -103,7 +104,7 @@ function loadVideoSourceHandlers() {
   const saveBody = 'var captionSaveFinal = ' + pickAnonymousFn(VS_SRC, saveIdx) + ';';
 
   const factory = new Function(
-    'app', 'fs', 'path', 'logger',
+    'app', 'fs', 'path', 'logger', 'paths',
     helpers + '\n' + readBody + '\n' + saveBody +
     '\nreturn { read: captionReadFinal, save: captionSaveFinal };'
   );
@@ -111,7 +112,8 @@ function loadVideoSourceHandlers() {
     { getPath: function () { return ud; } },
     fs,
     path,
-    { info: function () {}, warn: function () {}, error: function () {} }
+    { info: function () {}, warn: function () {}, error: function () {} },
+    require(path.join(ROOT, 'electron', 'paths.js'))
   );
 }
 
@@ -356,10 +358,15 @@ describe('5 · caption:save-final 接受新目录作为源', function () {
    ================================================================== */
 describe('6 · 源码约束', function () {
   it('6a. 两个生产文件都包含受管目录列表（temp/videos/final + work-videos）', function () {
-    expect(MAIN_SRC).toMatch(/'temp',\s*'videos',\s*'final'/);
-    expect(MAIN_SRC).toMatch(/'work-videos'/);
-    expect(VS_SRC).toMatch(/'temp',\s*'videos',\s*'final'/);
-    expect(VS_SRC).toMatch(/'work-videos'/);
+    // 目录名在 electron/paths.js 唯一定义；两个生产文件必须**引用**这两个受管目录常量
+    expect(MAIN_SRC).toMatch(/paths\.RELATIVE_DIRS\.tempFinalVideos/);
+    expect(MAIN_SRC).toMatch(/paths\.RELATIVE_DIRS\.workVideos/);
+    expect(VS_SRC).toMatch(/paths\.RELATIVE_DIRS\.tempFinalVideos/);
+    expect(VS_SRC).toMatch(/paths\.RELATIVE_DIRS\.workVideos/);
+    // 目录名字面量本身只在统一路径模块里出现
+    const pathsSrc = fs.readFileSync(path.join(ROOT, 'electron', 'paths.js'), 'utf8');
+    expect(pathsSrc).toMatch(/'temp',\s*'videos',\s*'final'/);
+    expect(pathsSrc).toMatch(/'work-videos'/);
   });
 
   it('6b. 路径穿越防护在两处都保留', function () {
@@ -369,11 +376,11 @@ describe('6 · 源码约束', function () {
 
   it('6c. 本批没有实现复制 / 归档 / 删除逻辑', function () {
     // work-videos 目录只出现在白名单计算里，不得出现 copyFileSync / unlinkSync 等写操作
-    const wvLines = MAIN_SRC.split('\n').filter(function (l) { return l.indexOf('work-videos') >= 0; });
+    const wvLines = MAIN_SRC.split('\n').filter(function (l) { return l.indexOf('RELATIVE_DIRS.workVideos') >= 0; });
     wvLines.forEach(function (l) {
       expect(l).not.toMatch(/copyFileSync|unlinkSync|rmSync|rmdirSync|writeFileSync/);
     });
-    const vsLines = VS_SRC.split('\n').filter(function (l) { return l.indexOf('work-videos') >= 0; });
+    const vsLines = VS_SRC.split('\n').filter(function (l) { return l.indexOf('RELATIVE_DIRS.workVideos') >= 0; });
     vsLines.forEach(function (l) {
       expect(l).not.toMatch(/copyFileSync|unlinkSync|rmSync|rmdirSync|writeFileSync/);
     });

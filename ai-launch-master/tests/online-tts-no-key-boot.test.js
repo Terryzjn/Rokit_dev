@@ -85,7 +85,7 @@ describe('依赖与打包', () => {
     const mods = requires.map(r => r.replace(/^require\(['"]/, '').replace(/['"]\)$/, ''));
     const allowed = new Set([
       'http', 'https', 'url', 'os', 'fs', 'path', 'child_process', 'electron',
-      './secrets', './ffmpeg-resolver'
+      './secrets', './ffmpeg-resolver', './paths' // 项目内统一路径模块
     ]);
     const unexpected = mods.filter(m => !allowed.has(m));
     expect({ unexpected }).toEqual({ unexpected: [] });

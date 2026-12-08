@@ -43,6 +43,8 @@ function loadProductionModule() {
     if (id === 'electron') return { dialog: fakeDialog, app: fakeApp };
     if (id === './logger') return fakeLogger;
     if (id === './video') return { getMetadata: async function () { return null; } };
+    // 统一路径模块（生产源码本体）：内部不 require('electron')，app 由调用方显式注入
+    if (id === './paths') return require(path.join(ROOT, 'electron', 'paths.js'));
     return require(id);
   };
   const sandbox = {

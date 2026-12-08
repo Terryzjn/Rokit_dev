@@ -528,7 +528,7 @@ describe('F7 · SQLite / JSON fallback 一致，迁移保留原数据', () => {
     expect(r.dueReal).toBe(1);
   });
 
-  it('迁移到 v11：既有工作 / 发布记录 / 计划数据全部保留', () => {
+  it('迁移到 v12：既有工作 / 发布记录 / 计划数据全部保留', () => {
     const store = newStore('sqlite');
     H.seedWork(store, 'w1', '作品一');
     store.addPub({ work_id: 'w1', platform: 'GitHub', platform_id: 'github', status: 'ok', pub_key: 'k1' });
@@ -540,7 +540,7 @@ describe('F7 · SQLite / JSON fallback 一致，迁移保留原数据', () => {
     store.run('PRAGMA user_version = 8');
 
     const upgraded = newStore('sqlite');
-    expect(upgraded.version).toBe(11);
+    expect(upgraded.version).toBe(12);
     expect(upgraded.listWorks()).toHaveLength(1);
     expect(upgraded.listPubs()).toHaveLength(1);
     expect(upgraded.listPlanStages('w1')).toHaveLength(1);

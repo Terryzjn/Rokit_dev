@@ -42,6 +42,19 @@
 // YouTube 隐私状态：固定 public（已确认的业务规则）。
 const FIXED_PRIVACY_STATUS = 'public';
 
+// ---------- v12 · 发布批次 / 发布方式 / 发布账号 ----------
+//
+// ★ 批次：**一个 plan_tasks.id = 一个独立发布批次**。
+//   · 同一任务的重试 / 状态更新 / 记录 upsert 全部复用同一个批次 ID；
+//   · 同一 stage 下的**不同任务绝不共享批次**；
+//   · 绝不使用 stage_id 合并，也绝不使用时间相近等方式推测批次；
+//   · 任务 ID 为空 → 返回空串（绝不猜测、绝不伪造批次）。
+function planPubBatchId(taskId) {
+  const id = String(taskId == null ? '' : taskId).trim();
+  if (!id) return '';
+  return 'pb_' + id;
+}
+
 function createYoutubePlanExecutor(deps) {
   deps = deps || {};
   const getStore = deps.getStore;
@@ -54,6 +67,10 @@ function createYoutubePlanExecutor(deps) {
   //   仅用于**提前判定是否已授权**：未授权时直接转人工处理，
   //   绝不在后台拉起 OAuth 窗口（后台没有可交互的渲染层）。
   const getToken = deps.getToken || null;
+  // OAuth 账号信息（可选注入）：main.js 注入 oauth.status('youtube') 的 Promise。
+  //   仅用于记录「本次实际发布账号」；取不到就留空（**绝不影响发布结果**）。
+  //   ★ 不为此引入新的 OAuth 架构：直接复用既有 oauth.status 接口。
+  const getAccount = deps.getAccount || null;
 
   // 失败结果统一格式：error = 机器可读码 + 人类可读说明（界面直接展示）
   function fail(code, message, hint) {
@@ -137,6 +154,12 @@ function createYoutubePlanExecutor(deps) {
     const workId = String(task.work_id || '');
     const stageId = String(task.stage_id || '');
     const pubKey = String(task.pub_key || ('plan|' + workId + '|' + stageId + '|youtube'));
+    // ★ v12：本次任务的批次 ID（一个 plan_tasks.id = 一个独立批次）
+    const batchId = planPubBatchId(task.id);
+    // YouTube 计划发布走 **Data API v3 直发** → publish_mode='api'
+    const publishMode = 'api';
+    // 发布账号：取不到可靠账号就留空（绝不猜、绝不用别的平台账号顶替）
+    let publishAccount = '';
 
     // ---------- 2. 定位作品（必须属于该任务） ----------
     const work = (listWorks(store) || []).filter(function (w) {
@@ -179,6 +202,22 @@ function createYoutubePlanExecutor(deps) {
           '尚未完成 YouTube 授权或授权已过期',
           '后台执行不会弹出 OAuth 授权窗口：请到「推广渠道 → YouTube」重新完成授权（需包含 youtube.upload 上传权限），再手动重新排队本计划。系统不会自动重试。'
         );
+      }
+    }
+
+    // ★ v12：发布账号 —— 有界等待地取本次真实使用的 YouTube 频道名；
+    //   取不到 / 出错 / 超时 → 留空（**绝不影响发布结果**）。
+    if (typeof getAccount === 'function') {
+      try {
+        const ar = await Promise.race([
+          Promise.resolve(getAccount()),
+          new Promise(function (resolve) { setTimeout(function () { resolve(null); }, 1500); })
+        ]);
+        if (ar && ar.connected && ar.account) {
+          publishAccount = String(ar.account.login || ar.account.name || '');
+        }
+      } catch (_e) {
+        publishAccount = '';
       }
     }
 
@@ -233,7 +272,7 @@ function createYoutubePlanExecutor(deps) {
       work_id: workId, platform: 'YouTube', platform_id: 'youtube',
       status: 'pending', title: title, body: description,
       tags: tags.join(' '),
-      time: '', url: '', error: '', video_id: '', pub_key: pubKey
+      time: '', url: '', error: '', video_id: '', batch_id: batchId, publish_mode: publishMode, publish_account: publishAccount, pub_key: pubKey
     });
     if (!pendingWritten) {
       return fail('pubs-write-failed',
@@ -281,7 +320,7 @@ function createYoutubePlanExecutor(deps) {
           work_id: workId, platform: 'YouTube', platform_id: 'youtube',
           status: 'pending', title: title, body: description,
           tags: tags.join(' '),
-          time: '', url: '', error: code + (note ? ('：' + note) : ''), video_id: '', pub_key: pubKey
+          time: '', url: '', error: code + (note ? ('：' + note) : ''), video_id: '', batch_id: batchId, publish_mode: publishMode, publish_account: publishAccount, pub_key: pubKey
         });
         return needReview(code, note,
           '上传过程中网络/服务端结果不确定，YouTube 侧可能已经收到视频；系统不会自动重传（YouTube 上传不可撤销，重复上传会产生重复视频）。请人工到 YouTube 后台核实后再处理。');
@@ -292,7 +331,7 @@ function createYoutubePlanExecutor(deps) {
           work_id: workId, platform: 'YouTube', platform_id: 'youtube',
           status: 'pending', title: title, body: description,
           tags: tags.join(' '),
-          time: '', url: '', error: code + (note ? ('：' + note) : ''), video_id: '', pub_key: pubKey
+          time: '', url: '', error: code + (note ? ('：' + note) : ''), video_id: '', batch_id: batchId, publish_mode: publishMode, publish_account: publishAccount, pub_key: pubKey
         });
         return needReview(code, note,
           '后台执行不会弹出 OAuth 授权窗口：请到「推广渠道 → YouTube」重新完成授权（需包含 youtube.upload 上传权限），再手动重新排队。系统不会自动重试。');
@@ -302,7 +341,7 @@ function createYoutubePlanExecutor(deps) {
         work_id: workId, platform: 'YouTube', platform_id: 'youtube',
         status: 'failed', title: title, body: description,
         tags: tags.join(' '),
-        time: '', url: '', error: code + (note ? ('：' + note) : ''), video_id: '', pub_key: pubKey
+        time: '', url: '', error: code + (note ? ('：' + note) : ''), video_id: '', batch_id: batchId, publish_mode: publishMode, publish_account: publishAccount, pub_key: pubKey
       });
       return fail(code, note, '上传失败，系统不会自动重试；修复后请手动重新排队本计划。');
     }
@@ -321,7 +360,7 @@ function createYoutubePlanExecutor(deps) {
         work_id: workId, platform: 'YouTube', platform_id: 'youtube',
         status: 'pending', title: title, body: description,
         tags: tags.join(' '),
-        time: '', url: '', error: 'no-video-id', video_id: '', pub_key: pubKey
+        time: '', url: '', error: 'no-video-id', video_id: '', batch_id: batchId, publish_mode: publishMode, publish_account: publishAccount, pub_key: pubKey
       });
       return needReview('no-video-id', '上传接口返回成功但未取得 videoId',
         '上传接口报告成功但没有返回 videoId，YouTube 侧可能已经创建了视频。系统不会自动重传（YouTube 上传不可撤销，重复上传会产生重复视频），也不会伪造 videoId 或视频链接。请人工前往 YouTube 后台核实该视频是否已发布后再处理。');
@@ -335,7 +374,7 @@ function createYoutubePlanExecutor(deps) {
       status: 'ok', title: title, body: description,
       tags: tags.join(' '),
       time: new Date().toISOString(),
-      url: videoUrl, error: '', video_id: videoId, pub_key: pubKey
+      url: videoUrl, error: '', video_id: videoId, batch_id: batchId, publish_mode: publishMode, publish_account: publishAccount, pub_key: pubKey
     });
     if (!okWritten) {
       // ★ 视频已上传成功，但本地记录写失败：

@@ -30,6 +30,7 @@ const { dialog, app } = require('electron');
 const crypto = require('crypto');
 
 const logger = require('./logger');
+const paths = require('./paths');
 
 // ---------- 受管成品视频目录（v1.22.3） ----------
 //
@@ -45,10 +46,10 @@ const logger = require('./logger');
 function managedFinalVideoRoots() {
   const roots = [];
   try {
-    const ud = app.getPath('userData');
+    const ud = paths.getUserDataRoot(app);
     if (ud) {
-      roots.push(path.resolve(path.join(ud, 'temp', 'videos', 'final')));
-      roots.push(path.resolve(path.join(ud, 'work-videos')));
+      roots.push(path.resolve(paths.getDataPathUnder(ud, paths.RELATIVE_DIRS.tempFinalVideos)));
+      roots.push(path.resolve(paths.getDataPathUnder(ud, paths.RELATIVE_DIRS.workVideos)));
     }
   } catch (_e) { /* 非 Electron 环境 / app 未就绪 → 无根 */ }
   return roots;
@@ -159,7 +160,7 @@ function buildAsset(filePath, sourceType) {
 //   stashInternalAsset）不受影响，仍直接使用它们自己的落盘路径。
 function _sourceWorkingCopyDir() {
   try {
-    const dir = path.join(app.getPath('userData'), 'temp', 'videos', 'source');
+    const dir = paths.getDataPathUnder(paths.getUserDataRoot(app), paths.RELATIVE_DIRS.tempSourceVideos);
     try { fs.mkdirSync(dir, { recursive: true }); } catch (_e) {}
     return dir;
   } catch (_e) {
@@ -317,6 +318,51 @@ function getInternalAsset(assetId) {
 }
 function clearInternalAsset(assetId) {
   if (assetId) _internalStore.delete(assetId);
+}
+
+/**
+ * 列出当前主进程内部暂存的**全部活动资产**（只读快照）。
+ *
+ * 用途：
+ *   供「视频缓存管理」识别「当前会话仍在使用」的录屏文件，
+ *   避免把仍被发布链路引用的录屏临时文件当成垃圾清掉。
+ *
+ * 安全约束：
+ *   1. **纯只读**：不新增 / 不修改 / 不删除 _internalStore 里的任何条目。
+ *      stashInternalAsset / getInternalAsset / clearInternalAsset 的语义完全不变。
+ *   2. 返回**副本数组**，每个元素都是**新建的普通对象**：
+ *      只拷贝 id / filePath / sourceType / fileSize 四个原始类型字段，
+ *      既不暴露 _internalStore 这个 Map，也不暴露内部 asset 对象引用；
+ *      调用方随意修改返回值也绝不会影响内部状态。
+ *   3. **枚举失败必须明确失败**：内部资产结构异常（条目不是对象、字段读取抛错）时
+ *      直接抛错，**绝不 catch 之后返回空数组** ——
+ *      「空列表」与「枚举失败」语义完全不同，调用方必须能区分：
+ *      枚举失败 ⇒ 活动状态无法确认 ⇒ 一律不删除。
+ *
+ * @returns {Array<{id:string, filePath:string, sourceType:string, fileSize:number}>} 活动资产副本快照
+ * @throws {Error} code='ROKIT_LIST_INTERNAL_ASSETS_FAILED'（枚举异常时）
+ */
+function listInternalAssets() {
+  const out = [];
+  try {
+    _internalStore.forEach(function (asset) {
+      if (!asset || typeof asset !== 'object') {
+        throw new Error('invalid-asset-entry');
+      }
+      const size = Number(asset.fileSize);
+      out.push({
+        id: asset.id === undefined || asset.id === null ? '' : String(asset.id),
+        filePath: asset.filePath === undefined || asset.filePath === null ? '' : String(asset.filePath),
+        sourceType: asset.sourceType === undefined || asset.sourceType === null ? '' : String(asset.sourceType),
+        fileSize: (typeof size === 'number' && isFinite(size)) ? size : 0
+      });
+    });
+  } catch (err) {
+    const e = new Error('list-internal-assets-failed: ' + String((err && err.message) || err));
+    e.code = 'ROKIT_LIST_INTERNAL_ASSETS_FAILED';
+    throw e;
+  }
+  return out;
 }
 
 /**
@@ -506,7 +552,7 @@ function registerVideoSourceIpc(ipcMain) {
 
       // 目标目录固定：<userData>/saved-videos/（不存在则自动创建）
       let savedDir = '';
-      try { savedDir = path.join(app.getPath('userData'), 'saved-videos'); } catch (_e) {}
+      try { savedDir = paths.getDataPathUnder(paths.getUserDataRoot(app), paths.RELATIVE_DIRS.savedVideos); } catch (_e) {}
       if (!savedDir) return { ok: false, error: 'no-saved-dir:无法确定保存目录' };
       try { fs.mkdirSync(savedDir, { recursive: true }); } catch (e) {
         return { ok: false, error: '保存目录创建失败：' + String((e && e.message) || e) };
@@ -594,5 +640,7 @@ module.exports = {
   // 暴露给未来模块（如 YouTube uploader）使用
   getInternalAsset,
   clearInternalAsset,
-  stashInternalAsset
+  stashInternalAsset,
+  // 只读枚举内部活动资产（副本快照）；枚举失败抛错，绝不返回空数组
+  listInternalAssets
 };

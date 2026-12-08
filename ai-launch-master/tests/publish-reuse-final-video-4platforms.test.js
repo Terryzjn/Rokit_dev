@@ -88,7 +88,7 @@ describe('A · work-video:asset · 虚拟资产登记', () => {
       extractFn(MAIN_SRC, 'function registerWorkFinalVideoAsset(workId) {')
     ].join('\n');
     const factory = new Function(
-      'app', 'fs', 'path', 'store', 'videoSource', 'shell',
+      'app', 'fs', 'path', 'store', 'videoSource', 'shell', 'paths',
       src + '\nreturn { register: registerWorkFinalVideoAsset, get: getWorkFinalVideo };'
     );
     const store = {
@@ -104,7 +104,8 @@ describe('A · work-video:asset · 虚拟资产登记', () => {
     const shell = { showItemInFolder: function (p) { shell.revealed = p; } };
     const api = factory(
       { getPath: function () { return ud; } },
-      fs, path, store, videoSource, shell
+      fs, path, store, videoSource, shell,
+      require(path.join(ROOT, 'electron', 'paths.js'))
     );
     return { api: api, stashed: stashed, store: store, shell: shell };
   }

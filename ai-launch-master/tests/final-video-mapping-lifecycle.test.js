@@ -327,7 +327,10 @@ describe('3 · 安全约束（源码断言）', function () {
     expect(storeSrc).not.toMatch(/work-videos/);
     // 第二批已在 main.js / video-source.js 加入 work-videos 受管目录支持 → 正向断言
     const mainSrc = MAIN_SRC;
-    expect(mainSrc).toMatch(/'work-videos'/);
+    // 目录名在 electron/paths.js 唯一定义，main.js 只引用常量
+    expect(mainSrc).toMatch(/paths\.RELATIVE_DIRS\.workVideos/);
+    const pathsSrc = fs.readFileSync(path.join(ROOT, 'electron', 'paths.js'), 'utf8');
+    expect(pathsSrc).toMatch(/'work-videos'/);
     expect(mainSrc).toMatch(/function managedFinalVideoRoots\(\)/);
   });
 });

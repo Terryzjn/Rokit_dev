@@ -156,8 +156,11 @@ describe('AI 生成语音自动清除', function () {
 
   it('4c. caption-burn 的 voice-*.wav 写入 temp/voices/（源码锁定）', function () {
     const src = fs.readFileSync(path.join(ROOT, 'electron', 'caption-burn.js'), 'utf8');
+    const pathsSrc = fs.readFileSync(path.join(ROOT, 'electron', 'paths.js'), 'utf8');
     // 配音段落盘用的目录函数必须指向 temp/voices
-    expect(src).toMatch(/function\s+voiceInputDir\s*\(\s*\)\s*\{[\s\S]*?'temp',\s*'voices'/);
+    //   （目录名在 electron/paths.js 唯一定义，caption-burn.js 只引用常量）
+    expect(src).toMatch(/function\s+voiceInputDir\s*\(\s*\)\s*\{[\s\S]*?paths\.RELATIVE_DIRS\.tempVoices/);
+    expect(pathsSrc).toMatch(/tempVoices:\s*Object\.freeze\(\[\s*'temp',\s*'voices'\s*\]\)/);
     // voice-*.wav 的落盘必须走 voiceInputDir()，而不是 workDir（temp/videos/final）
     expect(src).toMatch(/path\.join\(voiceDir,\s*'voice-'\s*\+\s*stamp/);
     // 视频目录（workDir）不得再出现 voice- 前缀的落盘

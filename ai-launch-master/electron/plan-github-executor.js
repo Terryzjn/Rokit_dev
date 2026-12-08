@@ -44,6 +44,33 @@ function pad2(n) {
   return n < 10 ? ('0' + n) : String(n);
 }
 
+// ---------- v12 · 发布批次 / 发布方式 / 发布账号 ----------
+//
+// ★ 批次：**一个 plan_tasks.id = 一个独立发布批次**。
+//   · 同一任务的重试 / 状态更新 / 记录 upsert 全部复用同一个批次 ID；
+//   · 同一 stage 下的**不同任务绝不共享批次**（各任务到期时间不同，属不同发布操作）；
+//   · 绝不使用 stage_id 合并，也绝不使用时间相近等方式推测批次；
+//   · 任务 ID 为空 → 返回空串（绝不猜测、绝不伪造批次）。
+function planPubBatchId(taskId) {
+  const id = String(taskId == null ? '' : taskId).trim();
+  if (!id) return '';
+  return 'pb_' + id;
+}
+
+// 计划发布的实际账号：能从**本次真实使用的凭据记录**里确定时记录，确定不了就留空。
+//   · GitHub：OAuth 凭据记录里的 account.login（就是本次真正发布所用的账号）
+//   · 其它平台：当前拿不到可靠账号信息 → 留空
+//   ★ 绝不使用当前登录用户、应用账户或其它平台的账号进行猜测。
+function planPubAccount(tokenRec) {
+  try {
+    const acc = tokenRec && tokenRec.account;
+    if (!acc) return '';
+    return String(acc.login || acc.name || '');
+  } catch (_e) {
+    return '';
+  }
+}
+
 // 文章 slug：与普通发布同源的清洗规则（ASCII、小写、40 字符以内）。
 //   注意：这里**不**直接复用普通发布的 articleBaseName —— 中文标题清洗后可能为空，
 //   本适配器在 slug 为空时会回退到作品 ID，避免不同作品全部退化成 'project'。
@@ -197,6 +224,13 @@ function createGithubPlanExecutor(deps) {
     const store = getStore();
     const workId = String(task.work_id || '');
     const stageId = String(task.stage_id || '');
+    // ★ v12：本次任务的批次 ID（一个 plan_tasks.id = 一个独立批次）
+    const batchId = planPubBatchId(task.id);
+    // GitHub 计划发布走 **Contents API 直发** → publish_mode='api'
+    //   （不因它属于「计划任务」就推断成别的方式）
+    const publishMode = 'api';
+    // 发布账号：先留空，等拿到本次真实使用的凭据记录后再填
+    let publishAccount = '';
 
     // ---------- 2. 定位作品（必须属于该任务） ----------
     const work = (listWorks(store) || []).filter(function (w) {
@@ -241,6 +275,8 @@ function createGithubPlanExecutor(deps) {
     }
     const owner = String(publishRepo.owner);
     const repoName = String(publishRepo.repo);
+    // ★ v12：发布账号 = 本次真实使用的这份 GitHub 凭据里的账号（取不到就留空）
+    publishAccount = planPubAccount(tokenRec);
 
     // ---------- 6. 稳定路径（同一任务重试完全相同） ----------
     const targetPath = buildPlanArticlePath({
@@ -292,7 +328,7 @@ function createGithubPlanExecutor(deps) {
         work_id: workId, platform: 'GitHub', platform_id: 'github',
         status: 'pending', title: title, body: body,
         tags: (copy && copy.tags && Array.isArray(copy.tags)) ? copy.tags.join(' ') : '',
-        time: '', url: existingUrl, error: 'file-exists', video_id: '', pub_key: pubKey
+        time: '', url: existingUrl, error: 'file-exists', video_id: '', batch_id: batchId, publish_mode: publishMode, publish_account: publishAccount, pub_key: pubKey
       });
       return {
         ok: true, status: 'needs_review', simulated: false,
@@ -311,7 +347,7 @@ function createGithubPlanExecutor(deps) {
         writePub(store, {
           work_id: workId, platform: 'GitHub', platform_id: 'github',
           status: 'pending', title: title, body: body, error: code,
-          url: '', pub_key: pubKey
+          url: '', batch_id: batchId, publish_mode: publishMode, publish_account: publishAccount, pub_key: pubKey
         });
         return {
           ok: true, status: 'needs_review', simulated: false,
@@ -329,7 +365,7 @@ function createGithubPlanExecutor(deps) {
         work_id: workId, platform: 'GitHub', platform_id: 'github',
         status: 'pending', title: title, body: body,
         tags: (copy && copy.tags && Array.isArray(copy.tags)) ? copy.tags.join(' ') : '',
-        time: '', url: '', error: '', video_id: '', pub_key: pubKey
+        time: '', url: '', error: '', video_id: '', batch_id: batchId, publish_mode: publishMode, publish_account: publishAccount, pub_key: pubKey
       });
     } catch (e) {
       // 本地记录写不进去：继续发布是不行的（丢了幂等凭据），直接判失败
@@ -372,7 +408,7 @@ function createGithubPlanExecutor(deps) {
           store.addPub({
             work_id: workId, platform: 'GitHub', platform_id: 'github',
             status: 'failed', title: title, body: body,
-            error: detail || code, url: '', pub_key: pubKey
+            error: detail || code, url: '', batch_id: batchId, publish_mode: publishMode, publish_account: publishAccount, pub_key: pubKey
           });
         } catch (_e) { /* 记录失败不影响任务状态回写 */ }
         return fail(code, detail || '作品最新成品视频不可用',
@@ -409,7 +445,7 @@ function createGithubPlanExecutor(deps) {
             store.addPub({
               work_id: workId, platform: 'GitHub', platform_id: 'github',
               status: 'pending', title: title, body: body,
-              error: detail || code, url: '', pub_key: pubKey
+              error: detail || code, url: '', batch_id: batchId, publish_mode: publishMode, publish_account: publishAccount, pub_key: pubKey
             });
           } catch (_e) { /* 记录失败不影响任务状态回写 */ }
           return {
@@ -423,7 +459,7 @@ function createGithubPlanExecutor(deps) {
           store.addPub({
             work_id: workId, platform: 'GitHub', platform_id: 'github',
             status: 'failed', title: title, body: body,
-            error: detail || code, url: '', pub_key: pubKey
+            error: detail || code, url: '', batch_id: batchId, publish_mode: publishMode, publish_account: publishAccount, pub_key: pubKey
           });
         } catch (_e) { /* 记录失败不影响任务状态回写 */ }
         return fail(code, detail || 'GitHub 视频上传失败', '视频未上传成功，文章也未发布；修复后可重新排队');
@@ -490,7 +526,7 @@ function createGithubPlanExecutor(deps) {
             status: 'pending', title: title, body: body,
             error: detail || code,
             url: String(existing.html_url || ''),
-            pub_key: pubKey
+            batch_id: batchId, publish_mode: publishMode, publish_account: publishAccount, pub_key: pubKey
           });
         } catch (_e) { /* 记录失败不影响任务状态回写 */ }
         return {
@@ -508,7 +544,7 @@ function createGithubPlanExecutor(deps) {
         store.addPub({
           work_id: workId, platform: 'GitHub', platform_id: 'github',
           status: 'failed', title: title, body: body,
-          error: detail || code, url: '', pub_key: pubKey
+          error: detail || code, url: '', batch_id: batchId, publish_mode: publishMode, publish_account: publishAccount, pub_key: pubKey
         });
       } catch (_e) { /* 记录失败不影响任务状态回写 */ }
       return {
@@ -528,7 +564,7 @@ function createGithubPlanExecutor(deps) {
         store.addPub({
           work_id: workId, platform: 'GitHub', platform_id: 'github',
           status: 'pending', title: title, body: body,
-          error: 'GitHub 未返回可核实文件链接', url: '', pub_key: pubKey
+          error: 'GitHub 未返回可核实文件链接', url: '', batch_id: batchId, publish_mode: publishMode, publish_account: publishAccount, pub_key: pubKey
         });
       } catch (_e) {}
       return {
@@ -545,7 +581,7 @@ function createGithubPlanExecutor(deps) {
         status: 'ok', title: title, body: body,
         tags: (copy && copy.tags && Array.isArray(copy.tags)) ? copy.tags.join(' ') : '',
         time: new Date().toISOString(),
-        url: platformUrl, error: '', video_id: '', pub_key: pubKey
+        url: platformUrl, error: '', video_id: '', batch_id: batchId, publish_mode: publishMode, publish_account: publishAccount, pub_key: pubKey
       });
     } catch (e) {
       // ★ 文件已写入，但本地记录写失败：

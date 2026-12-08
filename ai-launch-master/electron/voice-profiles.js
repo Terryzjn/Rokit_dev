@@ -22,6 +22,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const paths = require('./paths');
 
 let _app = null;
 let _appReady = false;
@@ -41,7 +42,7 @@ function _safeName(v) {
 }
 function _root() {
   if (!_app) throw new Error('voice-profiles not initialized');
-  return path.join(_app.getPath('userData'), 'voice-profiles');
+  return paths.getDataPathUnder(paths.getUserDataRoot(_app), paths.RELATIVE_DIRS.voiceProfiles);
 }
 
 function _readJSON(p) {
