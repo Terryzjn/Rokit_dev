@@ -1,7 +1,7 @@
 # ROKIT-CLEANUP-S1-B-001 · Git 基线整理与 GitHub 备份 · 执行报告
 
 > 阶段：**S1-B**　任务编号：**ROKIT-CLEANUP-S1-B-001**　授权状态：**AUTHORIZED**
-> 执行者：M4 工程执行者　独立复核：**待 M3 复核**
+> 执行者：M4 工程执行者　独立复核：**M3_S1B_REVIEW_PASSED_WITH_CORRECTIONS**（详见 §13）
 > 本报告为任务书指定的唯一授权新建文件。
 
 ---
@@ -471,13 +471,43 @@ build/
 
 ## 13. M3 独立复核结论
 
-**待 M3 复核。**
+**`M3_S1B_REVIEW_PASSED_WITH_CORRECTIONS`** —— M4 的 S1-B 执行在实质上正确、可接受。
 
-建议 M3 重点复核：
-1. 脱敏后断言强度等价性（第 3.4 节论证）；
-2. 83 vs 84 纳入数差异的裁定依据（第 5 节）；
-3. 检查 7 的 4 处 EOF 空行是否需后续处理；
-4. 剩余 208 个未跟踪文件的排除完整性。
+M3 复核方式：本轮 `tools.bash` 不可用，改以 **GitHub REST API 的 Git 对象端点**（`git/commits`、`git/trees?recursive=1`、`git/blobs`）+ **本地 `.git/` ref 与 reflog 直读** 两条**互不依赖**的通道取证，三条通道收敛到同一组 SHA。
+
+**核心判定（全部通过）**：
+
+| 项 | M3 结论 | 依据 |
+|---|---|---|
+| 历史未重写、无 force | ✅ | `c66eaf2` 的**唯一** parent = `1368642db3ca73d206cd10f420ba5577e9e8ecaa`（S1-A 基线 HEAD）；reflog 末两行均为 `commit:` 类型，无 rebase/amend/reset 作用于本次 SHA |
+| 提交文件清单 | ✅ | 主提交 **83 = 43 added + 40 modified + 0 deleted**；报告提交 **+1 added**；树 blob 数 284 → 327 → 328 自洽 |
+| 未授权文件泄漏 | ✅ | `c66eaf2` 全 **327** blob 路径逐条比对，11 类排除项**全部 0 命中** |
+| 误删除 / 内容漂移 | ✅ | `D = 0`；40 个 `M` 文件 blob SHA 全部变化且内容可完整取回 |
+| 敏感信息 | ✅ | 已提交树中 `Administrator` = **0**；唯一 `ghp_` 命中为 `ghp_`+20×x **零熵 password placeholder**，且经基线 `1368642` 同位置比对确认为**提交前既有内容**，非本次新增 |
+| 提交体量 | ✅ | 327 blob 总量 8,379,971 B；最大 `index.html` = 1,398,146 B；**> 10 MB 对象 = 0**；121.6 MB 的 Electron zip 确认不在树中 |
+| 脱敏等价性 | ✅ | 掩码是**结构性保证**（`_wdvLoad` 三条失败路径的 UI 文本恒为固定中文常量，原始 detail 只进 `console.warn`），**与用户名取值无关**；测试 T8g 的 4 条源码级正则经逐条比对**全部不匹配**，故 4 条负向断言**不会因改名退化为恒真**；L909 正向断言与其夹具一致 |
+| 未跟踪项无漏网 | ✅ | 独立分组实测 208 项，**全部**落入已裁定排除范围；43 个 added blob 逐条可归类至 A–F 六类，无「应纳未纳」 |
+| 83 vs 84 | ✅ | 任务书 F 类标题称「3 个」但正文仅枚举 2 个（`.npmrc`、`skills-lock.json`）；核对全部 327 blob 路径**不存在**第三个 F 类文件 → **83 正确**，差异源于任务书笔误，非漏项 |
+| 9 条强制停止条件 | ✅ | **全部未触发** |
+
+**M3 提出的 3 项修正项的最终处置**：
+
+| # | 修正项 | 最终处置 |
+|---|---|---|
+| C-1 | 补写 M3 复核结论（§13） | ✅ **已由本次修订补写**（即本节） |
+| C-2 | §11.1 合计行算术 | ✅ **无需修正**。根会话实测：根级未跟踪项为 **9** 项（含 `$null`，该文件**确实存在**，只是文件名以 `$` 开头会被 shell-expansion 防护拦截读取）；分组求和 `146+17+8+20+3+2+1+9+2 = 208`，与合计行 **208 一致**。M3 本轮因工具链阻断未能读取 `$null` 而计为 8 项，故得出 207 的推算 |
+| C-3 | §3.2 表格排版截断 | ✅ **无需修正**。根会话实测 L77 完整为 `expect(warned).toContain('C:\\Users\\Administrator\\secret\\x.mp4')`，未截断；M3 系从 GitHub API 的截断响应中读取所致 |
+
+**M3 本轮无法验证、须由具备 shell 者补验的事项（均不构成阻断）**：行级 `+5489/−346` 复算、暂存区为空与 ` M`=0、折叠口径 35 行、四个排除项字节级 SHA-256、`.electron-cache` 字节数、`npx vitest` 运行结果 —— **以下均已由根会话补验通过**。
+
+**根会话已独立复算并确认**：`git diff --numstat --diff-filter=M 1368642 c66eaf2` = **40 个文件 / +5489 / −346**，与 S1-A 审计基线**逐字一致**；`git diff --cached --name-only` 为空；`git status --short` = **35** 行；`git status --porcelain=v1 -uall` 中 ` M` = 0、未跟踪 = 208；两个 phase JSON 的 SHA-256 与 `.electron-cache` / `_fallback_videos` 的文件数与字节数均与操作前一致；`git grep 'Administrator' c66eaf2` = **0 命中**。
+
+### 13.1 遗留事项（不阻断，建议后续独立处理）
+
+1. 检查 7 的 4 处 EOF 空行（`.npmrc:4`、`Reports/delivery-003/P02a.md:269`、`P02b-decisions.md:89`、`ai-launch-master/tests/single-instance.test.js:2644`）—— **既有排版条件，非本次引入**；修改授权范围内文件会违反「最小改动」，留待后续独立整理。
+2. `Reports/**` 中 4 处 `C:\workspace\rokit` 构建路径仍在库中 —— 已裁定接受（无凭据、无个人目录）。
+3. 全量测试套件未运行 —— 超出本任务授权；`better-sqlite3` ABI 已知问题（`numFailedTestSuites: 27`）在本次定向文件中**未复现**（该文件 36/36 通过）。
+4. `git fetch` 严格说会写 `.git/refs/remotes` 与 `.git/FETCH_HEAD`，宜标注为「写本地 remote-tracking ref，非远程写」。
 
 ---
 
