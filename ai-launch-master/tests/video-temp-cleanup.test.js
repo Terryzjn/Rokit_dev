@@ -105,6 +105,14 @@ function makeStore(verdictFn) {
 }
 const ELIGIBLE = { ok: true, eligible: true, managed: true, latestWorkIds: [], references: [], reason: 'ok' };
 
+// ★ P0-3：「已确认无引用」形态 —— 显式带上 referenceSourcesComplete:true。
+//   只有这种 verdict 才允许自动清理链路真正删除文件。
+//   · ELIGIBLE（不带标志位）⇒ 闸门按「来源不完整」处理 ⇒ 保留（fail-closed）。
+//   · COMPLETE（带标志位）⇒ 允许删除，用于验证删除机制本身的用例。
+//   ⚠️ 真实生产 Store 在 P1-1/P1-2/P1-4 完成前**永不**返回 referenceSourcesComplete:true
+//      ⇒ COMPLETE 只用于本文件验证「闸门放行后删除机制正确」，不代表生产可达。
+const COMPLETE = Object.assign({}, ELIGIBLE, { referenceSourcesComplete: true });
+
 /* ==================================================================
    V1 · 作品流程最终完成后自动清理
    ================================================================== */
@@ -116,7 +124,10 @@ describe('V1 · 临时成品视频自动清理', () => {
     const f = path.join(d.final, 'final-123-abc.mp4');
     fs.writeFileSync(f, 'x');
 
-    const r = cleanup.cleanupTempFinalVideos(makeStore(() => ELIGIBLE), { root: d.final });
+    // ★ P0-3：闸门放行（referenceSourcesComplete:true）后才允许删除。
+    //   COMPLETE 形态用于验证「删除机制本身正确」；生产侧在 P1-1/P1-2/P1-4
+    //   完成前不会产生该标志位（见 P0-3 专项用例）。
+    const r = cleanup.cleanupTempFinalVideos(makeStore(() => COMPLETE), { root: d.final });
 
     expect(r.removedCount).toBe(1);
     expect(fs.existsSync(f)).toBe(false);
@@ -215,7 +226,7 @@ describe('V2 · 避开仍在使用的文件', () => {
     fs.writeFileSync(keep, 'x');
     fs.writeFileSync(other, 'x');
 
-    const r = cleanup.cleanupTempFinalVideos(makeStore(() => ELIGIBLE), {
+    const r = cleanup.cleanupTempFinalVideos(makeStore(() => COMPLETE), {
       root: d.final,
       protectPaths: [keep]
     });
@@ -279,7 +290,7 @@ describe('V9 · 空路径规范化', () => {
     fs.writeFileSync(f, 'x');
 
     // protectPaths 含空串 → 空串必须被忽略，不能当成 cwd 去保护
-    const r = cleanup.cleanupTempFinalVideos(makeStore(() => ELIGIBLE), {
+    const r = cleanup.cleanupTempFinalVideos(makeStore(() => COMPLETE), {
       root: d.final,
       protectPaths: ['', null, undefined]
     });
@@ -294,7 +305,7 @@ describe('V9 · 空路径规范化', () => {
     const f = path.join(d.final, 'final-all-empty.mp4');
     fs.writeFileSync(f, 'x');
 
-    const r = cleanup.cleanupTempFinalVideos(makeStore(() => ELIGIBLE), {
+    const r = cleanup.cleanupTempFinalVideos(makeStore(() => COMPLETE), {
       root: d.final,
       protectPaths: []
     });
@@ -339,7 +350,7 @@ describe('V9 · 空路径规范化', () => {
     fs.writeFileSync(f, 'x');
 
     // 相对路径 'final-rel.mp4' 解析到 cwd 下（不是 final 目录）→ 不保护目标文件
-    const r = cleanup.cleanupTempFinalVideos(makeStore(() => ELIGIBLE), {
+    const r = cleanup.cleanupTempFinalVideos(makeStore(() => COMPLETE), {
       root: d.final,
       protectPaths: ['final-rel.mp4']
     });

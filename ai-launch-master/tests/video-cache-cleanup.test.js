@@ -91,7 +91,12 @@ function makeSvc(o) {
 
 /** 默认「一切正常」的 final 判定 */
 function eligibleVerdict() {
-  return { ok: true, eligible: true, managed: true, latestWorkIds: [], references: [], reason: '' };
+  // ★ L2-1：eligible 放行需要 referenceSourcesComplete === true（引用来源完整确认）。
+  //   缺失该字段 => fail-closed => 保留文件（§4.5.10 / §7 L2-1）。
+  return {
+    ok: true, eligible: true, managed: true,
+    latestWorkIds: [], references: [], referenceSourcesComplete: true, reason: ''
+  };
 }
 
 /** 在真实 fs 之上替换 unlinkSync 的注入 fs（用于模拟 EPERM/EBUSY） */
@@ -2407,4 +2412,78 @@ describe('J · Q-02 扫描请求合并补偿 与 Q-03 打开目录后旧状态�
     gate2.resolve();
     await p;
   });
+});
+
+/* ==================================================================
+   S3 · L2 引用来源完整性闸门（L2-T9 ～ L2-T11）
+   ================================================================== */
+
+describe('S3 · L2 引用来源完整性闸门', () => {
+
+  // L2-T10 · 引用来源完整 => 正常放行（扫描发 token，purge 可删除）
+  it('L2-T10 referenceSourcesComplete=true => eligible 放行，扫描发 token，purge 可删除', () => {
+    const roots = { recorder: path.join(newCaseDir('l2t10-rec'), 'recorder'), final: path.join(newCaseDir('l2t10-fin'), 'final') };
+    fs.mkdirSync(roots.final, { recursive: true });
+    const file = oldFile(roots.final, 'final-ok.mp4', 'BYTES');
+    const svc = makeSvc({ roots: roots, assessFinalVideo: function () {
+      return { ok: true, eligible: true, managed: true, latestWorkIds: [], references: [], referenceSourcesComplete: true, reason: '' };
+    } });
+
+    const scan = svc.scan('final');
+    const item = (scan.groups.final.items || []).filter(function (x) { return x.name === 'final-ok.mp4'; })[0];
+    expect(item).toBeTruthy();
+    expect(item.protected).toBe(false);
+    expect(String(item.token || '')).not.toBe('');
+
+    const purge = svc.purge({ tokens: [item.token] });
+    expect(purge.removedCount).toBe(1);
+    expect(fs.existsSync(file)).toBe(false);
+  });
+
+  // L2-T11 · referenceSourcesComplete 缺失（undefined）=> fail-closed
+  it('L2-T11 referenceSourcesComplete 缺失（undefined）=> 按不完整处理，code=reference-sources-incomplete，不发 token', () => {
+    const roots = { recorder: path.join(newCaseDir('l2t11-rec'), 'recorder'), final: path.join(newCaseDir('l2t11-fin'), 'final') };
+    fs.mkdirSync(roots.final, { recursive: true });
+    const file = oldFile(roots.final, 'final-undef.mp4', 'BYTES');
+    const svc = makeSvc({ roots: roots, assessFinalVideo: function () {
+      // ★ 该字段**缺失**（不是 false）=> 必须按不完整处理（与 L1 同构，fail-closed）
+      return { ok: true, eligible: true, managed: true, latestWorkIds: [], references: [], reason: '' };
+    } });
+
+    const scan = svc.scan('final');
+    const item = (scan.groups.final.items || []).filter(function (x) { return x.name === 'final-undef.mp4'; })[0];
+    expect(item).toBeTruthy();
+    expect(item.protected).toBe(true);
+    expect(String(item.token || '')).toBe('');
+    expect(String(item.reason || '')).toContain('reference-sources-incomplete');
+    // 文件保留
+    expect(fs.existsSync(file)).toBe(true);
+  });
+
+  // L2-T9 的一半：referenceSourcesComplete=false => 拒绝放行，不发 token
+  it('L2-T9b referenceSourcesComplete=false => eligible 也不放行，扫描不发 token', () => {
+    const roots = { recorder: path.join(newCaseDir('l2t9b-rec'), 'recorder'), final: path.join(newCaseDir('l2t9b-fin'), 'final') };
+    fs.mkdirSync(roots.final, { recursive: true });
+    const file = oldFile(roots.final, 'final-incomplete.mp4', 'BYTES');
+    const svc = makeSvc({ roots: roots, assessFinalVideo: function () {
+      return { ok: true, eligible: true, managed: true, latestWorkIds: [], references: [], referenceSourcesComplete: false, reason: '' };
+    } });
+
+    const scan = svc.scan('final');
+    const item = (scan.groups.final.items || []).filter(function (x) { return x.name === 'final-incomplete.mp4'; })[0];
+    expect(item).toBeTruthy();
+    expect(item.protected).toBe(true);
+    expect(String(item.token || '')).toBe('');
+    expect(String(item.reason || '')).toContain('reference-sources-incomplete');
+    expect(fs.existsSync(file)).toBe(true);
+  });
+
+  // L2-G：UI 文案映射表存在新 code 的中文（U-1）
+  it('L2-G __cfgCacheReasonLabels 含 reference-sources-incomplete 的中文文案', () => {
+    expect(HTML_SRC).toMatch(/'reference-sources-incomplete'\s*:\s*'[^']+'/);
+    const m = HTML_SRC.match(/'reference-sources-incomplete'\s*:\s*'([^']+)'/);
+    expect(m).toBeTruthy();
+    expect(String(m[1]).length).toBeGreaterThan(0);
+  });
+
 });

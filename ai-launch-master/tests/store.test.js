@@ -129,7 +129,9 @@ describe('Store · Works', () => {
     expect(store.listWorks()).toHaveLength(0);
   });
 
-  it('删除作品应级联清除 pubs', () => {
+  // P0-2（U-A 裁定 U-1 / Q1）：删除作品**不得**级联删除历史发布记录。
+  //   发布历史独立于作品生命周期 —— 作品删了，记录仍在，work_id 原值不动。
+  it('删除作品不得级联清除 pubs（历史发布记录必须保留）', () => {
     const { Store } = require('../electron/store');
     const store = new Store(dbPath);
     store.saveWork({ id: 'w1', name: 'A' });
@@ -140,10 +142,17 @@ describe('Store · Works', () => {
 
     store.deleteWork('w1');
 
+    // 作品本身照常删除
     expect(store.listWorks()).toHaveLength(1);
+    expect(store.listWorks()[0].id).toBe('w2');
+
+    // ★ 历史发布记录**全部保留**（w1 的 2 条 + w2 的 1 条 = 3 条）
     const pubs = store.listPubs();
-    expect(pubs).toHaveLength(1);
-    expect(pubs[0].work_id).toBe('w2');
+    expect(pubs).toHaveLength(3);
+    // w1 的记录 work_id 原值保留（只是指向一个已不存在的作品）
+    expect(pubs.filter((p) => p.work_id === 'w1')).toHaveLength(2);
+    // 其它作品的记录完全不受影响
+    expect(pubs.filter((p) => p.work_id === 'w2')).toHaveLength(1);
   });
 });
 

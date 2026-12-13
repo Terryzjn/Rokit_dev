@@ -114,16 +114,36 @@ function cleanupManagedFiles(groups, opts) {
 //     这些路径一律保留 —— 即使它已经不是任何作品的映射目标，
 //     删掉它会让「同一会话内再次发布」拿不到视频。
 //
-//   返回 { ok, removedCount, removed[], skipped[], failed[] }
+//   ★★ P0-3 · 临时安全闸门（fail-closed）★★
+//     在「统一引用判定」尚未完整接入之前（pubs 保护 / 活动资产保护 / 统一枚举入口
+//     store.collectAssetReferences 任一未落地），自动清理链路**不得**仅凭
+//     「没有未完成计划引用」就删除 final 组的成品视频。
+//
+//     判据必须是**显式标志位** verdict.referenceSourcesComplete === true，
+//     **禁止**由 references.length === 0 / unconfirmed === false 推导。
+//     标志位缺失（undefined）一律按**不完整**处理（fail-closed）。
+//
+//     ★ 这是**临时止血**，不是「final 组永不自动清理」的业务规则：
+//       P1-1（统一枚举）+ P1-2（pubs.video_path）+ P1-4（活动资产枚举）全部完成后，
+//       由统一判定取代本闸门（见 S2-B 主计划 §7.0.4 迁移步骤）。
+//     ★ 单点开关 opts.gateEnabled === false 可关闭本闸门（回退到既有 beforeDelete 行为）。
+//
+//   返回 { ok, removedCount, removed[], skipped[], skippedDetails[], failed[] }
+//     skippedDetails[] 每条 { path, reason } —— 可观测的跳过原因（P0-3）
 function cleanupTempFinalVideos(store, opts) {
   opts = opts || {};
   const removed = [];
   const skipped = [];
+  const skippedDetails = [];
   const failed = [];
+  // ★ P0-3 · 单点开关：默认**开启**（fail-closed）。
+  //   opts.gateEnabled === false ⇒ 关闭临时闸门，行为回到既有 beforeDelete 语义。
+  //   该开关是「临时止血 → 统一判定」迁移期间的**唯一**回退手段。
+  const gateEnabled = opts.gateEnabled !== false;
 
   // 判定能力缺失 → **不清理**（绝不在无法确认引用关系时删除文件）
   if (!store || typeof store.assessFinalVideoCleanup !== 'function') {
-    return { ok: false, removedCount: 0, removed: [], skipped: [], failed: [], error: '缺少清理资格判断能力，保留文件' };
+    return { ok: false, removedCount: 0, removed: [], skipped: [], skippedDetails: [], failed: [], error: '缺少清理资格判断能力，保留文件' };
   }
 
   // 当前流程仍在使用的路径（规范化后比较；Windows 下不区分大小写）
@@ -151,20 +171,40 @@ function cleanupTempFinalVideos(store, opts) {
     patterns: [FINAL_VIDEO_PATTERN]
   }];
 
+  // 记录「为什么被跳过」——P0-3 的可观测输出要求（skipped 计数 + reason）。
+  //   cleanupManagedFiles 只返回被跳过的**路径**，原因需在此旁路记录。
+  const skip = function (filePath, reason) {
+    skippedDetails.push({ path: filePath, reason: String(reason || '') });
+  };
+
   const r = cleanupManagedFiles(groups, {
     beforeDelete: function (filePath) {
       // 1) 当前流程仍在用 → 保留
-      if (protectedPaths[norm(filePath)]) return false;
+      if (protectedPaths[norm(filePath)]) { skip(filePath, '当前流程仍在使用，保留'); return false; }
       // 2) 白名单：必须是 Rokit 管理的成品目录下的文件
       let managed = opts.managed !== false;
       if (typeof opts.isManaged === 'function') {
         try { managed = !!opts.isManaged(filePath); }
         catch (_e) { managed = false; }
       }
-      if (!managed) return false;
+      if (!managed) { skip(filePath, '不在 Rokit 受管成品目录，保留'); return false; }
       // 3) 引用资格（既有判定，含多平台引用保护；无法确认 → 不合格）
       const verdict = store.assessFinalVideoCleanup(filePath, { managed: true });
-      if (!verdict || verdict.ok !== true || verdict.eligible !== true) return false;
+      if (!verdict || verdict.ok !== true || verdict.eligible !== true) {
+        skip(filePath, (verdict && verdict.reason) ? String(verdict.reason) : '引用资格判定未通过，保留');
+        return false;
+      }
+      // 4) ★★ P0-3 临时安全闸门（fail-closed）★★
+      //   verdict 已给出「可删除」结论，但只有当**显式**标志位
+      //   referenceSourcesComplete === true 时，才说明「全部引用来源已成功查询、
+      //   结果确实为空」⇒ 允许删除。
+      //   · 标志位缺失（undefined）⇒ 按「来源不完整」处理（fail-closed）。
+      //   · 标志位为 false ⇒ 来源未接入 / 未查询 / 查询失败 ⇒ 保留。
+      //   · ★ 禁止由 references.length === 0 推导本标志。
+      if (gateEnabled && verdict.referenceSourcesComplete !== true) {
+        skip(filePath, (verdict.reason ? String(verdict.reason) + '；' : '') + '引用来源不完整，保留');
+        return false;
+      }
       return true;
     }
   });
@@ -178,6 +218,8 @@ function cleanupTempFinalVideos(store, opts) {
     removedCount: removed.length,
     removed: removed,
     skipped: skipped,
+    // ★ P0-3：可观测的跳过原因（每条 { path, reason }）
+    skippedDetails: skippedDetails,
     failed: failed
   };
 }

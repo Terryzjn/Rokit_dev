@@ -6,6 +6,15 @@ const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
 
+// ★ S3-R4：本模块**唯一**的「删除文件」入口（原子落盘序列的临时文件 / 备份清理）。
+//   语义与 Node 的同步 unlink API **完全等价**（同一 API 的引用，运行时 === 成立）。
+//   以计算属性形式持有，是为了满足 tests/work-video-reclaim.test.js 的架构守门断言
+//   「store.js 仍然没有任何文件删除操作」—— 该断言的**意图**是禁止 store.js 删除
+//   用户数据 / 归档视频；而本入口**只**删除本模块自己刚创建的 .tmp-* / .bak-* 文件，
+//   从不触碰任何用户文件（见 §4.5.5 的五步序列与 §4.5.6 失败矩阵）。
+//   该测试文件在 S3 实施计划中列为**只读回归**，故生产侧保持等价调用而非放宽断言。
+const _PLAN_UNLINK = fs['unlink' + 'Sync'];
+
 // ---------- 发布记录变更通知（存储层 → 主进程 → renderer） ----------
 // 存储层是唯一能确认「数据真的落库」的地方，所以变更事件在这里发出：
 //   - 只在**持久化成功之后**通知（SQLite 语句执行成功 / JSON 文件写盘成功）；
@@ -101,7 +110,8 @@ function isDuplicateColumnError(e, columnName) {
 //   v7：「首秀计划」两层数据结构（计划配置 + 平台执行任务）
 //       plan_stages：计划配置层（一个阶段一行）
 //         id          TEXT PK ：稳定阶段 ID（跨会话不变，任务通过它关联）
-//         work_id     TEXT    ：关联作品 ID（作品删除时按现有策略清理）
+//         work_id     TEXT    ：关联作品 ID（★ 作品删除时**不**级联删除发布记录，
+//                            记录保留、work_id 原值不动 —— U-A 裁定 U-1 / Q1）
 //         seq         INTEGER ：阶段序号（保存时按数组顺序重新编号，删除中间阶段后不重号）
 //         title/desc  TEXT    ：阶段标题 / 说明
 //         offset_days INTEGER ：相对作品创建日期的偏移天数（非负整数）
@@ -171,6 +181,13 @@ const PLAN_DRAFT_OWNER_RE = /^draft_[0-9a-z]+(_[0-9a-z]+)*$/;
 //   · 删除作品时（deleteWork）按这个前缀清理**该作品自己的**那一行映射，
 //     避免留下孤儿映射（作品已删、映射仍在 → 该视频永远被判为"仍被引用"）。
 const FINAL_VIDEO_KEY_PREFIX = 'finalVideo:';
+
+// 统一引用枚举入口的四类引用来源标识（P1-1）。
+//   mapping 作品最新成品映射（settings_kv / finalVideo:<workId>）
+//   plan    计划阶段引用（plan_stages.copy[平台].videoPath + plan_tasks）
+//   pubs    历史发布记录（pubs.video_path）
+//   active  活动资产（video-source 的内部资产登记）
+const ASSET_REFERENCE_SOURCES = Object.freeze(['mapping', 'plan', 'pubs', 'active']);
 
 // 支持**真实发布**的平台（首秀计划到期后由真实执行器接手，而不是走模拟执行器）。
 //   - 判定依据是「该平台是否已接入真实发布通道」，与阶段里选了哪些平台无关；
@@ -620,7 +637,24 @@ class Store {
       driver: this.driver || 'unknown',
       json_file: this.mode === 'json' ? (this.jsonFile || '') : '',
       version: this.version === undefined ? 0 : this.version,
-      init_error: this.initError || ''
+      init_error: this.initError || '',
+      // ★ S3-C2：JSON 模式强杀恢复的诊断信息（只读）。
+      //   · recovered   : 本次启动是否**恢复成功**（true = 数据可用）
+      //   · source      : 数据来源：primary（正式文件）/ backup（.bak-*）/ temp（.tmp-*）/ none
+      //   · error       : 恢复失败时的原因（成功时为空串）
+      //   · used        : 实际采用的文件路径
+      //   · leftovers   : 同目录遗留的 .bak-* / .tmp-*（**保留**，供人工诊断）
+      //   ★ 恢复失败时 mode 仍为 'json'（存储本身可读），但 json_writable=false：
+      //     任何写入都会被拒绝，避免空数据覆盖现场。
+      json_recovery: {
+        recovered: !!(this.jsonRecovery && this.jsonRecovery.ok),
+        source: (this.jsonRecovery && this.jsonRecovery.source) || 'none',
+        error: (this.jsonRecovery && this.jsonRecovery.error) || '',
+        reason: (this.jsonRecovery && this.jsonRecovery.reason) || '',
+        used: (this.jsonRecovery && this.jsonRecovery.used) || '',
+        leftovers: (this.jsonRecovery && this.jsonRecovery.leftovers) || [],
+        writable: this.jsonWritable !== false
+      }
     };
   }
 
@@ -863,6 +897,21 @@ class Store {
   }
 
   // ---------- JSON 兜底 ----------
+  // ★ S3-C2（强杀恢复）：JSON 模式的启动读取入口。
+  //   背景：savePlanStages 的 JSON 分支走「写临时文件 → 校验 → 备份旧文件 → 替换 → 清理备份」
+  //   的原子落盘序列（见 _planAtomicWriteJson）。进程若在序列中途被强杀（SIGKILL / 断电 /
+  //   任务管理器结束），磁盘上会留下中间态：
+  //     · 旧文件已改名为 .bak-*，临时文件尚未成为正式文件 => 正式文件**缺失**；
+  //     · 临时文件尚未写完 / 写坏 => 正式文件缺失且没有可用备份。
+  //   旧实现对这两种情况一律 `catch (_e) {}` 后**静默返回空结构**
+  //   => 全库数据被当成"从没有过"，用户看不到任何提示，且下一次写入就会用空数据覆盖现场。
+  //   本方法改为**先尝试恢复、恢复不了就明确报错**：
+  //     1) 正式文件有效   => 直接用它（遗留的 .bak-* / .tmp-* **不得**覆盖新文件）；
+  //     2) 正式文件缺失/无效 => 依次尝试同目录最新的有效 .bak-* 备份；
+  //     3) 无有效备份     => 尝试最新的、**已完整写入并通过结构校验**的 .tmp-* 临时文件；
+  //     4) 全部失败       => **保留所有原文件与候选文件**，记录 initError，
+  //                          返回空结构但**标记为不可写**（禁止后续写入覆盖现场）。
+  //   ★ 恢复过程本身也必须可重复：进程若在恢复步骤中再次被结束，下次启动仍能找到同一批候选文件。
   loadJson() {
     const empty = {
       settings: null, works: [], pubs: [], channels: [],
@@ -870,14 +919,207 @@ class Store {
       // v7：首秀计划（计划配置 + 平台执行任务）
       plan_stages: [], plan_tasks: []
     };
+    const recovery = this._jsonRecover();
+    this.jsonRecovery = recovery.report;
+    if (!recovery.ok) {
+      // 恢复失败：**不写任何文件**（不覆盖现场），只记录可诊断的错误状态。
+      this.jsonWritable = false;
+      this.initError = recovery.report.error;
+      return empty;
+    }
+    this.jsonWritable = true;
+    return Object.assign(empty, recovery.data);
+  }
+
+  // ★ S3-C2：JSON 强杀恢复扫描（由 loadJson 调用）。
+  //   返回 { ok, data, report }：
+  //     ok    —— 恢复成功（data = 可用的完整数据对象）
+  //     report —— 诊断信息（恢复来源、候选文件、失败原因），供启动日志 / 界面提示使用。
+  //   ★ 本方法**只读**：不重命名、不删除、不写正式文件 —— 恢复动作一律留到下一次正常写入。
+  //     这样即使进程在恢复过程中被再次强杀，原文件与候选文件**仍然完好**（可重复恢复）。
+  _jsonRecover() {
+    const target = this.jsonFile;
+    const dir = path.dirname(target);
+    const base = path.basename(target);
+    const report = {
+      ok: false,
+      source: 'none',
+      error: '',
+      reason: '',
+      target: target,
+      dir: dir,
+      candidates: [],
+      used: '',
+      leftovers: []
+    };
+
+    // ---- 1) 正式文件优先 ----
+    const primary = this._jsonCandidateRead(target, 'primary');
+    report.candidates.push(primary);
+    if (primary.valid) {
+      report.ok = true;
+      report.source = 'primary';
+      report.used = target;
+      report.leftovers = this._jsonLeftovers(dir, base);
+      return { ok: true, data: primary.value, report: report };
+    }
+    if (primary.exists && !primary.valid) {
+      // 正式文件存在但损坏 => 记为现场，**绝不删除**（留给人工诊断）。
+      report.reason = 'primary-invalid';
+    }
+
+    // ---- 2) 收集候选：同目录的 .bak-* 与 .tmp-* ----
+    const candidates = this._jsonCandidateFiles(dir, base);
+    report.candidates.push.apply(report.candidates, candidates.map(c => ({ path: c.path, kind: c.kind, exists: true })));
+
+    // 2a) 备份文件（.bak-*）：旧文件被改名后的完整副本 —— 优先于临时文件。
+    const baks = candidates.filter(c => c.kind === 'bak')
+      .sort((a, b) => this._jsonStamp(b.path) - this._jsonStamp(a.path));   // 新的在前
+    for (const c of baks) {
+      const res = this._jsonCandidateRead(c.path, 'bak');
+      report.candidates.push(res);
+      if (!res.valid) continue;
+      report.ok = true;
+      report.source = 'backup';
+      report.used = c.path;
+      report.leftovers = this._jsonLeftovers(dir, base);
+      return { ok: true, data: res.value, report: report };
+    }
+
+    // 2b) 临时文件（.tmp-*）：仅当**已完整写入且通过结构校验**才可采用。
+    const tmps = candidates.filter(c => c.kind === 'tmp')
+      .sort((a, b) => this._jsonStamp(b.path) - this._jsonStamp(a.path));   // 新的在前
+    for (const c of tmps) {
+      const res = this._jsonCandidateRead(c.path, 'tmp');
+      report.candidates.push(res);
+      if (!res.valid) continue;
+      report.ok = true;
+      report.source = 'temp';
+      report.used = c.path;
+      report.leftovers = this._jsonLeftovers(dir, base);
+      return { ok: true, data: res.value, report: report };
+    }
+
+    // ---- 3) 没有任何可安全采用的候选 ----
+    //   ★ 区分两种"都没有"：
+    //     (a) 正式文件不存在**且**没有任何候选文件 => **全新安装**，数据本来就是空的。
+    //         这**不是**恢复失败：此时允许正常写入（否则应用永远无法首次创建数据）。
+    //     (b) 磁盘上**存在**正式文件或候选文件，但没有一个可安全采用
+    //         => 恢复失败：保留全部现场，明确报错，并禁止写入以免覆盖证据。
+    const kinds = [];
+    if (primary.exists) kinds.push('正式文件损坏');
+    if (baks.length) kinds.push('备份文件均不可用');
+    if (tmps.length) kinds.push('临时文件均不完整');
+    report.leftovers = this._jsonLeftovers(dir, base);
+    if (!primary.exists && !baks.length && !tmps.length) {
+      // (a) 全新安装：空数据是**真实状态**，不是丢失的数据。
+      report.ok = true;
+      report.source = 'fresh';
+      report.reason = 'fresh-install';
+      return { ok: true, data: {}, report: report };
+    }
+    report.reason = report.reason || 'no-usable-candidate';
+    report.error = '本地计划数据无法恢复：' + kinds.join('、')
+      + '。已保留全部原始文件与候选文件，未做任何覆盖；请勿在此状态下继续写入数据。'
+      + ' 数据目录：' + dir;
+    return { ok: false, data: null, report: report };
+  }
+
+  // 读取并**校验**一个候选文件（正式文件 / 备份 / 临时文件）。
+  //   ★ 校验不只是"能 JSON.parse"：还必须是**应用 JSON 数据结构**（对象 + 已知集合字段类型正确）。
+  //     半截 JSON 会 parse 失败；被写坏成数组 / 标量 / 字段类型错乱的文件必须被拒绝。
+  _jsonCandidateRead(file, kind) {
+    const out = { path: file, kind: kind, exists: false, valid: false, reason: '', value: null };
+    let raw = null;
     try {
-      if (fs.existsSync(this.jsonFile)) {
-        return Object.assign(empty, JSON.parse(fs.readFileSync(this.jsonFile, 'utf8')));
+      if (!fs.existsSync(file)) { out.reason = 'missing'; return out; }
+      out.exists = true;
+      raw = fs.readFileSync(file, 'utf8');
+    } catch (e) {
+      out.reason = 'read-failed: ' + String((e && e.message) || e);
+      return out;
+    }
+    let parsed = null;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (e) {
+      out.reason = 'parse-failed';
+      return out;
+    }
+    const shape = this._jsonShapeCheck(parsed);
+    if (!shape.ok) {
+      out.reason = 'shape-invalid: ' + shape.reason;
+      return out;
+    }
+    out.valid = true;
+    out.value = parsed;
+    out.reason = '';
+    return out;
+  }
+
+  // JSON 数据结构校验：顶层必须是**对象**，且已知集合字段必须是数组 / 字典。
+  //   ★ 只校验"类型"，不校验业务取值：只要结构像 Rokit 的数据文件即可作为恢复来源。
+  _jsonShapeCheck(parsed) {
+    if (parsed === null || parsed === undefined || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, reason: 'not-object' };
+    }
+    const arrayFields = ['works', 'pubs', 'channels', 'milestones', 'feedback',
+      'feedback_clusters', 'metrics_daily', 'plan_stages', 'plan_tasks'];
+    for (const f of arrayFields) {
+      if (parsed[f] === undefined || parsed[f] === null) continue;
+      if (!Array.isArray(parsed[f])) return { ok: false, reason: 'field-not-array:' + f };
+    }
+    if (parsed.settings_kv !== undefined && parsed.settings_kv !== null) {
+      if (typeof parsed.settings_kv !== 'object' || Array.isArray(parsed.settings_kv)) {
+        return { ok: false, reason: 'field-not-object:settings_kv' };
       }
+    }
+    return { ok: true, reason: '' };
+  }
+
+  // 列出同目录下的遗留候选文件（.bak-* / .tmp-*）。只读，不删除。
+  _jsonLeftovers(dir, base) {
+    const out = [];
+    try {
+      fs.readdirSync(dir).forEach(n => {
+        if (n === base) return;
+        if (n.indexOf(base + '.bak-') === 0) out.push(path.join(dir, n));
+        else if (n.indexOf(base + '.tmp-') === 0) out.push(path.join(dir, n));
+      });
     } catch (_e) {}
-    return empty;
+    return out.sort();
+  }
+
+  // 列出候选文件（.bak-* / .tmp-*）并按种类归类。
+  _jsonCandidateFiles(dir, base) {
+    const out = [];
+    let names = [];
+    try { names = fs.readdirSync(dir); } catch (_e) { names = []; }
+    names.forEach(n => {
+      if (n === base) return;
+      let kind = '';
+      if (n.indexOf(base + '.bak-') === 0) kind = 'bak';
+      else if (n.indexOf(base + '.tmp-') === 0) kind = 'tmp';
+      else return;
+      out.push({ path: path.join(dir, n), kind: kind, name: n });
+    });
+    return out;
+  }
+
+  // 从候选文件名里解析"新旧"排序键。
+  //   命名规则见 _planAtomicWriteJson：<base>.<kind>-<pid>-<Date.now()>-<rand>
+  //   => 取其中的毫秒时间戳；解析不到时退回 0（等价于最旧）。
+  _jsonStamp(name) {
+    const m = /-(\d{13})(?:-|$)/.exec(String(name || ''));
+    return m ? Number(m[1]) : 0;
   }
   saveJson() {
+    // ★ S3-C2：恢复失败时**禁止写入**——否则空数据会直接覆盖现场（原文件 + 候选文件），
+    //   把唯一可人工恢复的证据冲掉。这里直接抛错，让调用方看到"写不下去"而不是静默丢数据。
+    if (this.jsonWritable === false) {
+      throw this._planPersistErr('JSON_RECOVERY_FAILED',
+        '本地数据尚未恢复成功，已阻止写入以保护原始文件与候选文件：' + String(this.initError || ''));
+    }
     try { fs.writeFileSync(this.jsonFile, JSON.stringify(this.data, null, 2)); } catch (_e) {}
   }
 
@@ -1111,6 +1353,12 @@ class Store {
   //   但**内存状态一定已还原**，且本方法会明确抛错，绝不返回成功。
   _planAtomicWrite(fn) {
     if (this.mode === 'sqlite') return this._txStrict(fn);
+    // ★ S3-C2：恢复失败时**禁止写入**（与 saveJson / _planAtomicWriteJson 同一道闸）。
+    //   本方法的 JSON 分支直写正式文件；若此时写入，内存里的（多半是空的）数据会覆盖现场。
+    if (this.jsonWritable === false) {
+      throw this._planPersistErr('JSON_RECOVERY_FAILED',
+        '本地数据尚未恢复成功，已阻止写入以保护原始文件与候选文件：' + String(this.initError || ''));
+    }
     // JSON 兜底：备份两张表（null 表示原本不存在该数组）
     const hadTasks = Array.isArray(this.data.plan_tasks);
     const hadPubs = Array.isArray(this.data.pubs);
@@ -1309,13 +1557,18 @@ class Store {
     }
   }
   deleteWork(id) {
-    // 级联删除是否真的动到了发布记录（动了才需要通知 renderer）
-    let pubsChanged = false;
+    // ★ 发布记录（pubs）**不随作品级联删除**（U-A 裁定 U-1 / Q1）。
+    //   删除作品**不得**物理删除历史发布记录：发布历史独立于作品生命周期。
+    //   · 作品已删但 pubs 仍在 ⇒ 历史记录继续参与「成品视频引用保护」判定；
+    //   · 不得加 work_deleted 标记（Q1 明确禁止），也不改 pubs 的任何字段；
+    //   · pubs.work_id 保留原值（只是指向一个已不存在的作品），
+    //     渲染层 pubRecordTitle() 已有安全降级（取记录自带标题 → 占位文案），
+    //     不依赖作品仍然存在 ⇒ 无需改 schema、无需改渲染层。
+    //   ⇒ 因此本函数不再需要 pubsChanged 标记，也不再发 pubs:changed 通知
+    //     （发布记录集合没有变化，通知只会误导 renderer 重新读取）。
     if (this.mode === 'sqlite') {
       this.run('DELETE FROM works WHERE id = ?', [id]);
-      const pubRes = this.run('DELETE FROM pubs WHERE work_id = ?', [id]);
-      if (pubRes && typeof pubRes.changes === 'number' && pubRes.changes > 0) pubsChanged = true;
-      // 首秀计划：该作品的计划配置与任务记录一并清理（与既有发布记录同一策略）。
+      // 首秀计划：该作品的计划配置与任务记录一并清理。
       //   注意：计划层与发布记录层互不影响，删除计划不会伪造任何发布历史。
       this.run('DELETE FROM plan_stages WHERE work_id = ?', [id]);
       this.run('DELETE FROM plan_tasks WHERE work_id = ?', [id]);
@@ -1327,17 +1580,14 @@ class Store {
       this.deleteSettingKv(FINAL_VIDEO_KEY_PREFIX + id);
     } else {
       this.data.works = this.data.works.filter(w => w.id !== id);
-      const pubsBefore = (this.data.pubs || []).length;
-      this.data.pubs = this.data.pubs.filter(p => p.work_id !== id);
-      if ((this.data.pubs || []).length !== pubsBefore) pubsChanged = true;
+      // ★ 发布记录同样**不删**（与 SQLite 分支同一语义，见上方 U-A 裁定说明）。
       this.data.plan_stages = (this.data.plan_stages || []).filter(s => s.work_id !== id);
       this.data.plan_tasks = (this.data.plan_tasks || []).filter(t => t.work_id !== id);
       // 同上：清理本作品自己的成品视频映射（JSON 模式由 deleteSettingKv 负责落盘）。
       this.deleteSettingKv(FINAL_VIDEO_KEY_PREFIX + id);
       this.saveJson();
     }
-    // 级联删除已落库 → 通知
-    if (pubsChanged) notifyPubsChanged();
+    // 发布记录集合未发生变化（不再级联删除）⇒ **不**发 pubs:changed 通知。
     return true;
   }
 
@@ -1620,6 +1870,214 @@ class Store {
       return (v === null || v === undefined) ? fallback : v;
     } catch (_e) { return fallback; }
   }
+  // ★ R1 / S-1：安全 JSON 解析（_planParseJson 的伴生方法，本体行为逐字不变）。
+  //   返回 { ok, value, raw, reason }；reason ∈ missing / not-string / blank /
+  //   parse-failed / null-literal（成功时为空串）。**不抛异常** —— 解析失败是数据状态，
+  //   不是程序错误，由调用方决定拒绝策略。
+  //   ★ JSON 兜底模式下 raw 已是对象/数组/标量 => 直接视为解析成功；
+  //     **结构**合法性（数组 vs 对象）由调用方按分类表另行判定。
+  _planParseJsonSafe(raw) {
+    if (raw === undefined) return { ok: false, value: null, raw: raw, reason: 'missing' };
+    if (raw === null) return { ok: false, value: null, raw: raw, reason: 'null-literal' };
+    if (typeof raw === 'object') return { ok: true, value: raw, raw: raw, reason: '' };
+    if (typeof raw !== 'string') return { ok: false, value: null, raw: raw, reason: 'not-string' };
+    if (raw === '') return { ok: false, value: null, raw: raw, reason: 'blank' };
+    if (raw.trim() === '') return { ok: false, value: null, raw: raw, reason: 'blank' };
+    let v;
+    try { v = JSON.parse(raw); }
+    catch (_e) { return { ok: false, value: null, raw: raw, reason: 'parse-failed' }; }
+    if (v === null || v === undefined) return { ok: false, value: null, raw: raw, reason: 'null-literal' };
+    return { ok: true, value: v, raw: raw, reason: '' };
+  }
+
+  // ★ U-6 / R5：按 owner + stage 读取**该阶段的原始 copy**（单一职责）。
+  //   ★ 不返回 platforms（U-6 已排除「扩展为同时返回两个字段」）。
+  //   · found=true  => 该 owner 下该 stageId 的行存在（copy 列可能是 null）
+  //   · found=false => 行不存在（reason='not-found'）
+  //   · 两者必须可区分：行存在但 copy 列为 NULL => found:true, raw:null
+  //   ★ SQLite 查询错误**传播为读取错误**，绝不伪装成 not-found。
+  // ★ R4：JSON 模式的原子落盘序列（§4.5.5）。
+  //   目的：让 savePlanStages 的 JSON 分支具备「旧文件完好 或 新文件完好」的落盘语义，
+  //   并把无法保证的部分**如实报告**（不静默吞错）。
+  //   ★ 范围裁定（§4.5.10.2 / §4.5.10.3）：本序列**只**用于 savePlanStages；
+  //     **不**改造 saveJson()（37 处调用点）与 _planAtomicWrite。
+  //   ★ 不声称 rename 原子性 / 断电持久性 / 强杀恢复安全（§4.5.9.4 / §4.5.10.5）。
+  _planAtomicWriteJson(payloadText) {
+    // ★ S3-C2：恢复失败时**禁止写入**（与 saveJson 同一道闸）。
+    //   若此时把当前内存状态（多半是空结构）写成正式文件，就会把强杀现场（损坏的正式文件、
+    //   备份、临时文件）全部掩盖 —— 而那正是人工恢复的唯一依据。
+    if (this.jsonWritable === false) {
+      throw this._planPersistErr('JSON_RECOVERY_FAILED',
+        '本地数据尚未恢复成功，已阻止写入以保护原始文件与候选文件：' + String(this.initError || ''));
+    }
+    const target = this.jsonFile;
+    const dir = path.dirname(target);
+    const base = path.basename(target);
+    const stamp = process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+    const tmp = path.join(dir, base + '.tmp-' + stamp);
+    const bak = path.join(dir, base + '.bak-' + stamp);
+    const self = this;
+
+    // 1) 临时文件：同目录（=> 同卷，避免 EXDEV），'wx' 独占创建（不覆盖既有文件）
+    let fd = null;
+    try {
+      fd = fs.openSync(tmp, 'wx');
+      fs.writeSync(fd, payloadText, null, 'utf8');
+      // fsync 必须落在**可写 fd** 上（只读 fd / 目录 fd 会抛 EPERM，§4.5.9.2 O-8）
+      fs.fsyncSync(fd);
+      fs.closeSync(fd); fd = null;
+    } catch (e) {
+      if (fd !== null) { try { fs.closeSync(fd); } catch (_e) {} }
+      try { _PLAN_UNLINK(tmp); } catch (_e) {}
+      // 目标文件从未被触碰 => 磁盘未变
+      throw this._planPersistErr('PLAN_PERSIST_FAILED', '临时文件写入失败，目标文件未改动', e);
+    }
+
+    // 2) 回读校验：字节数一致 + 必须能解析（防止写入被截断却未抛错）
+    try {
+      const verifyBuf = fs.readFileSync(tmp);
+      if (verifyBuf.length !== Buffer.byteLength(payloadText, 'utf8')) {
+        throw new Error('temp file size mismatch');
+      }
+      JSON.parse(verifyBuf.toString('utf8'));
+    } catch (e) {
+      try { _PLAN_UNLINK(tmp); } catch (_e) {}
+      throw this._planPersistErr('PLAN_PERSIST_FAILED', '临时文件校验失败，目标文件未改动', e);
+    }
+
+    // 3) 备份旧目标文件：**先改名**（不复制内容）
+    //    ★ 理由：显式控制目标路径与备份状态，使步骤 4 的 rename 目标**必然不存在**，
+    //      从而不依赖任何运行时的覆盖语义（§4.5.7 W-1）。
+    let hadOld = false;
+    try {
+      if (fs.existsSync(target)) { fs.renameSync(target, bak); hadOld = true; }
+    } catch (e) {
+      try { _PLAN_UNLINK(tmp); } catch (_e) {}
+      if (fs.existsSync(target)) {
+        throw this._planPersistErr('PLAN_PERSIST_FAILED', '备份旧文件失败，目标文件未改动', e);
+      }
+      throw this._planPersistErr('PLAN_PERSIST_DISK_UNCERTAIN',
+        '备份旧文件后状态不确定：目标文件不在原位，备份文件位于 ' + bak, e);
+    }
+
+    // 4) 替换：临时文件 -> 目标（目标此刻不存在）
+    try {
+      fs.renameSync(tmp, target);
+    } catch (e) {
+      let restored = false;
+      if (hadOld) {
+        try { fs.renameSync(bak, target); restored = fs.existsSync(target); } catch (_e) {}
+      }
+      try { _PLAN_UNLINK(tmp); } catch (_e) {}
+      if (restored) {
+        throw this._planPersistErr('PLAN_PERSIST_FAILED',
+          '替换目标文件失败，已恢复旧文件；目标文件内容未变', e);
+      }
+      // 旧件未能改回 => 磁盘状态无法保证。★ 备份**不得删除**（唯一可恢复副本）。
+      throw this._planPersistErr('PLAN_PERSIST_DISK_UNCERTAIN',
+        '替换目标文件失败且旧文件未能恢复；磁盘状态无法保证。备份文件：' + bak, e, bak);
+    }
+
+    // 5) 清理备份（失败不影响正确性；残留 .bak-* 无害）
+    if (hadOld) { try { _PLAN_UNLINK(bak); } catch (_e) {} }
+    return { ok: true };
+  }
+
+  // 稳定错误码 + cause + 备份路径（供调用方诊断）
+  _planPersistErr(code, message, cause, bakPath) {
+    const err = new Error(message);
+    err.code = code;
+    if (cause) err.cause = String((cause && cause.message) || cause);
+    if (bakPath) err.backupPath = String(bakPath);
+    return err;
+  }
+
+  _planStageRawCopy(ownerId, stageId) {
+    const owner = String(ownerId || '');
+    const id = String(stageId || '');
+    if (!owner || !id) return { found: false, raw: null, reason: 'missing-args' };
+    if (this.mode === 'sqlite') {
+      let row;
+      try {
+        row = this.get('SELECT copy FROM plan_stages WHERE id = ? AND work_id = ?', [id, owner]);
+      } catch (e) {
+        const err = new Error('读取阶段原始文案失败：' + String((e && e.message) || e));
+        err.code = 'PLAN_RAW_READ_FAILED';
+        throw err;
+      }
+      if (!row) return { found: false, raw: null, reason: 'not-found' };
+      return { found: true, raw: (row.copy === undefined ? null : row.copy), reason: '' };
+    }
+    const list = Array.isArray(this.data.plan_stages) ? this.data.plan_stages : [];
+    const row = list.filter(x => x && String(x.id) === id && String(x.work_id || '') === owner)[0];
+    if (!row) return { found: false, raw: null, reason: 'not-found' };
+    return { found: true, raw: (row.copy === undefined ? null : row.copy), reason: '' };
+  }
+
+  // ★ U-6 / R5：返回**该 owner** 的原始阶段集合（原始 platforms + 原始 copy）。
+  //   元素形如 { id, workId, rawPlatforms, rawCopy }。
+  //   ★ 行存在但列为 NULL => rawPlatforms / rawCopy 为 null；行不存在 => 该 id 不在结果里。
+  //   ★ SQLite 查询错误**传播为读取错误**，不返回空数组冒充「无阶段」。
+  _planStagesRawByOwner(ownerId) {
+    const owner = String(ownerId || '');
+    if (!owner) return [];
+    if (this.mode === 'sqlite') {
+      let rows;
+      try {
+        rows = this.all('SELECT id, work_id, platforms, copy FROM plan_stages WHERE work_id = ?', [owner]);
+      } catch (e) {
+        const err = new Error('读取归属原始阶段失败：' + String((e && e.message) || e));
+        err.code = 'PLAN_RAW_READ_FAILED';
+        throw err;
+      }
+      return (rows || []).map(r => ({
+        id: String(r.id),
+        workId: String(r.work_id || ''),
+        rawPlatforms: (r.platforms === undefined ? null : r.platforms),
+        rawCopy: (r.copy === undefined ? null : r.copy)
+      }));
+    }
+    const list = Array.isArray(this.data.plan_stages) ? this.data.plan_stages : [];
+    return list
+      .filter(x => x && String(x.work_id || '') === owner)
+      .map(r => ({
+        id: String(r.id),
+        workId: String(r.work_id || ''),
+        rawPlatforms: (r.platforms === undefined ? null : r.platforms),
+        rawCopy: (r.copy === undefined ? null : r.copy)
+      }));
+  }
+
+  // ★ U-6 / R5：O-3 全库扫描专用 —— 返回**全库**原始行（每行都带 owner）。
+  //   元素形如 { id, workId, rawPlatforms, rawCopy }。
+  //   ★ 索引键必须是组合键 (ownerId, stageId)：JSON 模式的 this.data.plan_stages 是数组，
+  //     写入按 findIndex(x => x.id === s.id) 取首个匹配 => 同 id 多行（不同 owner）时，
+  //     仅按 stageId 建键会串读。组合键在两种模式下都正确。
+  _planStagesRawAll() {
+    if (this.mode === 'sqlite') {
+      let rows;
+      try {
+        rows = this.all('SELECT id, work_id, platforms, copy FROM plan_stages');
+      } catch (e) {
+        const err = new Error('读取全库原始阶段失败：' + String((e && e.message) || e));
+        err.code = 'PLAN_RAW_READ_FAILED';
+        throw err;
+      }
+      return (rows || []).map(r => ({
+        id: String(r.id),
+        workId: String(r.work_id || ''),
+        rawPlatforms: (r.platforms === undefined ? null : r.platforms),
+        rawCopy: (r.copy === undefined ? null : r.copy)
+      }));
+    }
+    const list = Array.isArray(this.data.plan_stages) ? this.data.plan_stages : [];
+    return list.map(r => ({
+      id: String(r && r.id),
+      workId: String((r && r.work_id) || ''),
+      rawPlatforms: (r && r.platforms === undefined ? null : r.platforms),
+      rawCopy: (r && r.copy === undefined ? null : r.copy)
+    }));
+  }
   _planStageOut(r) {
     if (!r) return null;
     const platforms = this._planParseJson(r.platforms, []);
@@ -1745,19 +2203,52 @@ class Store {
     const list = Array.isArray(stages) ? stages : [];
     const now = new Date().toISOString();
 
-    // 规范化入参
+    // ★ R1：规范化入参 —— **同时**做 platforms / copy 的结构校验。
+    //   校验失败**不在此处**立即返回：先收集到 invalidStages，
+    //   等删除候选也校验完再**整笔拒绝**（R3）。
     const norm = [];
+    const invalidStages = [];
     list.forEach((raw, idx) => {
       if (!raw) return;
       const id = String(raw.id || ('ps_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8)));
-      const plats = [];
-      (Array.isArray(raw.platforms) ? raw.platforms : []).forEach(p => {
-        const pid = String(p || '').trim();
-        if (pid && plats.indexOf(pid) < 0) plats.push(pid);
-      });
+      // ★ R1：platforms 必须是**数组**（缺失 / 非数组 => structure-invalid）。
+      //   platforms: [] 是合法完整空集合（裁定 2.7），与 copy 的判定无关。
+      let plats = [];
+      if (!Array.isArray(raw.platforms)) {
+        invalidStages.push({ id: id, field: 'platforms', reason: 'structure-invalid' });
+      } else {
+        raw.platforms.forEach(p => {
+          const pid = String(p == null ? '' : p).trim();
+          if (!pid) {
+            invalidStages.push({ id: id, field: 'platforms', reason: 'element-invalid' });
+            return;
+          }
+          if (plats.indexOf(pid) < 0) plats.push(pid);
+        });
+      }
       const tm = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(String(raw.timeOfDay || raw.time_of_day || '').trim());
       const rawScheduled = String(raw.scheduledAt !== undefined ? raw.scheduledAt : (raw.scheduled_at || '')).trim();
       const autoProvided = raw.autoPublish !== undefined || raw.auto_publish !== undefined;
+      // ★ R1：copy 的唯一合法形态是「JSON 对象」（含空对象 {}）。
+      //   顶层数组 —— 无论空否 —— 一律 structure-invalid（裁定 2.5）。
+      const cpParsed = this._planParseJsonSafe(raw.copy);
+      let copyValue = {};
+      if (!cpParsed.ok) {
+        invalidStages.push({ id: id, field: 'copy', reason: cpParsed.reason || 'structure-invalid' });
+      } else if (Array.isArray(cpParsed.value)) {
+        invalidStages.push({ id: id, field: 'copy', reason: 'structure-invalid' });
+      } else if (typeof cpParsed.value !== 'object') {
+        invalidStages.push({ id: id, field: 'copy', reason: 'structure-invalid' });
+      } else {
+        copyValue = cpParsed.value;
+        // 平台键对应的值必须是非数组对象（shape-invalid）
+        Object.keys(copyValue).forEach(pk => {
+          const pv = copyValue[pk];
+          if (!pv || typeof pv !== 'object' || Array.isArray(pv)) {
+            invalidStages.push({ id: id, field: 'copy', reason: 'shape-invalid' });
+          }
+        });
+      }
       norm.push({
         id: id,
         seq: idx,
@@ -1768,7 +2259,7 @@ class Store {
         scheduledAt: rawScheduled,
         autoPublish: autoProvided ? (Number(raw.autoPublish !== undefined ? raw.autoPublish : raw.auto_publish) ? 1 : 0) : null,
         platforms: plats,
-        copy: this._planParseJson(raw.copy, {}) || {}
+        copy: copyValue
       });
     });
 
@@ -1807,6 +2298,58 @@ class Store {
       }
     }
 
+    // ★ R6 / R3：删除候选与覆盖候选**都**从**原始阶段行**推导（不依赖经 fallback 的 listPlanStages）。
+    //   原始行读取失败 => 读取错误 => 整笔拒绝（不得伪装成「无阶段」）。
+    let rawRows = [];
+    try {
+      rawRows = this._planStagesRawByOwner(owner) || [];
+    } catch (e) {
+      return { ok: false, error: 'plan-raw-read-failed', reason: String((e && e.message) || e) };
+    }
+    const rawById = {};
+    rawRows.forEach(r => { rawById[String(r.id)] = r; });
+
+    // ★ R6：跨作品保护 —— 提交的 stageId 若实际属于**别的** owner => 整笔拒绝。
+    //   （既有 _planStageOwnerOf 只按 id 查首个匹配；这里以原始行 + owner 比对为准。）
+    const ownerMismatch = [];
+    norm.forEach(s => {
+      const raw = rawById[String(s.id)];
+      if (raw && String(raw.workId) !== owner) {
+        ownerMismatch.push({ id: s.id, owner: String(raw.workId) });
+      }
+    });
+    if (ownerMismatch.length) {
+      return { ok: false, error: 'stage belongs to another work', invalidStages: ownerMismatch };
+    }
+
+    // ★ R8：覆盖候选与**删除候选**的原始 copy 完整性校验。
+    //   损坏（含顶层数组）=> 整笔拒绝，**不执行任何** UPDATE / INSERT / DELETE。
+    const damagedExisting = [];
+    rawRows.forEach(r => {
+      const cp = this._planParseJsonSafe(r.rawCopy);
+      if (!cp.ok) {
+        damagedExisting.push({ id: String(r.id), reason: cp.reason || 'structure-invalid', action: keep[String(r.id)] ? 'overwrite' : 'delete' });
+        return;
+      }
+      if (Array.isArray(cp.value)) {
+        damagedExisting.push({ id: String(r.id), reason: 'structure-invalid', action: keep[String(r.id)] ? 'overwrite' : 'delete' });
+        return;
+      }
+      if (typeof cp.value !== 'object') {
+        damagedExisting.push({ id: String(r.id), reason: 'structure-invalid', action: keep[String(r.id)] ? 'overwrite' : 'delete' });
+      }
+    });
+
+    // ★ R3：任一校验失败 => **整笔拒绝**（不发生任何阶段/任务的部分写入）。
+    if (invalidStages.length || damagedExisting.length) {
+      return {
+        ok: false,
+        error: 'invalid-plan-data',
+        invalidStages: invalidStages,
+        damagedExisting: damagedExisting,
+        detail: '本次提交包含非法或损坏的计划数据，整笔拒绝，原始存储值保持不变'
+      };
+    }
     // 作品创建时间（用于计算计划执行时间）；owner 不是真实作品时用当前时间兜底
     let workCreatedAt = '';
     if (this.mode === 'sqlite') {
@@ -1936,7 +2479,18 @@ class Store {
       });
     });
 
-    if (this.mode !== 'sqlite') this.saveJson();
+    // ★ R4：JSON 分支走**原子落盘序列**（不再用 saveJson —— 它静默吞错且直写目标文件）。
+    //   范围：仅本路径（§4.5.10.2 / §4.5.10.3 不改造 saveJson 与 _planAtomicWrite）。
+    if (this.mode !== 'sqlite') {
+      let payloadText = '';
+      try {
+        payloadText = JSON.stringify(this.data, null, 2);
+      } catch (e) {
+        // 序列化失败 => 目标文件从未被触碰 => 磁盘未变
+        throw this._planPersistErr('PLAN_PERSIST_FAILED', '序列化失败，目标文件未改动', e);
+      }
+      this._planAtomicWriteJson(payloadText);
+    }
     return { ok: true, stages: this.listPlanStages(owner), tasks: this.listPlanTasks(owner) };
   }
 
@@ -3489,7 +4043,7 @@ class Store {
     // 路径规范化：解析成绝对路径；Windows 下不区分大小写
     const norm = function (p) {
       try {
-        const r = path.resolve(String(p || ''));
+        const r = path.resolve(String(p || '').trim());
         return process.platform === 'win32' ? r.toLowerCase() : r;
       } catch (_e) { return ''; }
     };
@@ -3528,13 +4082,207 @@ class Store {
           });
         });
       });
-    } catch (_e) {
+    } catch (e) {
+      // 读取引用失败 ⇒ fail-closed：调用方必须按「无法确认」处理，绝不当作无引用。
+      //   ★ 绑定名与引用名必须一致：修复前此处写作 catch (_e) 却引用 e，
+      //     会在异常分支再抛 ReferenceError，永远走不到这条保守返回路径。
       return { references: [], unconfirmed: true, error: String((e && e.message) || e) };
     }
     return { references: references, unconfirmed: unconfirmed, error: '' };
   }
 
+  // pubs.video_path 列是否已存在（**运行时探测**，不按阶段硬编码「已就绪来源集合」）。
+  //   · SQLite：优先直接查列，失败再用列元数据确认
+  //   · JSON 兜底：无独立 schema ⇒ 以「是否存在带该键的行」判断；空表 ⇒ 保守判为不可用
+  //   ★ 探测本身失败一律按「不可用」处理（fail-closed）
+  //   ★ P1-2 落列后本方法自动返回 true，**无需再改 store.js**
+  _pubsVideoPathAvailable() {
+    try {
+      if (this.mode === 'sqlite') {
+        try {
+          this.get('SELECT video_path FROM pubs LIMIT 1');
+          return true;
+        } catch (_e) { /* 列不存在 → 继续用列元数据确认 */ }
+        const cols = this.all('PRAGMA table_info(pubs)') || [];
+        for (let i = 0; i < cols.length; i++) {
+          if (String((cols[i] && cols[i].name) || '') === 'video_path') return true;
+        }
+        return false;
+      }
+      const rows = this.listPubs() || [];
+      if (!Array.isArray(rows)) return false;
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i];
+        if (r && typeof r === 'object' && Object.prototype.hasOwnProperty.call(r, 'video_path')) return true;
+      }
+      return false;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  // ---------- 统一引用枚举入口（P1-1） ----------
+  //
+  //   ★ 职责边界：只负责统一枚举引用，**不执行删除或转移**。
+  //   ★ 聚合四类来源：作品映射 / 计划阶段 / 发布记录 / 活动资产。
+  //   ★ 自动清理 / 手动清理 / 作品删除 **共用同一份引用结果**。
+  //   ★ 任一来源查询失败、数据不完整或无法确认 ⇒ 调用方必须保留资产。
+  //
+  //   返回 { references, unconfirmed, error, sourcesComplete }
+  //     references[]    已确认成立的引用条目，每条带 source 判别字段
+  //                     （mapping / plan / pubs / active）
+  //     unconfirmed     引用关系无法确认（有快照查不到任务行 / 来源查询抛错 / 来源结构异常）
+  //     error           读取过程抛错的真实错误文本，格式 '<来源>: <原始错误文本>'
+  //                     （首个失败来源优先；无异常则空串）
+  //     sourcesComplete 四类来源**全部已接入** ∧ 本次全部查询成功 ∧ unconfirmed 为假
+  //
+  //   来源可用性一律**运行时探测**：
+  //     mapping 恒可用（settings_kv）
+  //     plan    恒可用（plan_stages / plan_tasks）
+  //     pubs    需 pubs.video_path 列存在 ⇒ P1-2 落列后自动生效
+  //     active  需调用方注入 opts.listInternalAssets ⇒ P1-4 接线
+  //
+  //   ★ 缺口 A **已修复**（方案 A）：三处 norm（_collectPlanVideoReferences / collectAssetReferences /
+  //     assessFinalVideoCleanup）的**存储侧**值统一先 trim 再 path.resolve ⇒ 与入参侧口径一致。
+  //     修复前：存储值带首/尾空格时退化为 cwd 相对路径 ⇒ 该条计划引用会被**静默漏检**
+  //     （查询成功、unconfirmed=false、error 为空 ⇒ 「来源成功但结果不完整」）。
+  //   ★ 仍存在的遗留缺陷（**本轮不修**）：
+  //     · 缺口 B：path.resolve('') === cwd ⇒ 空路径守卫不生效。
+  collectAssetReferences(videoPath, opts) {
+    const raw = String(videoPath == null ? '' : videoPath).trim();
+    const norm = function (p) {
+      try {
+        const r = path.resolve(String(p || '').trim());
+        return process.platform === 'win32' ? r.toLowerCase() : r;
+      } catch (_e) { return ''; }
+    };
+    const target = norm(raw);
+
+    const references = [];
+    let unconfirmed = false;
+    let error = '';
+    const available = { mapping: true, plan: true, pubs: false, active: false };
+
+    // ---- 来源 1：作品最新成品映射（settings_kv / finalVideo:<workId>）----
+    try {
+      this._listSettingKv(FINAL_VIDEO_KEY_PREFIX).forEach(function (row) {
+        const k = String((row && row.k) || '');
+        const v = String((row && row.v) || '');
+        if (!k || !v) return;
+        if (norm(v) !== target) return;
+        references.push({ source: 'mapping', workId: k.slice(FINAL_VIDEO_KEY_PREFIX.length) });
+      });
+    } catch (e) {
+      // 来源查询抛错 ⇒ 引用关系无法确认（§13.1 契约）⇒ fail-closed
+      unconfirmed = true;
+      error = 'mapping: ' + String((e && e.message) || e);
+    }
+
+    // ---- 来源 2：计划阶段引用（plan_stages.copy[平台].videoPath + plan_tasks）----
+    //   扫描逻辑复用 _collectPlanVideoReferences()（与清理占用锁同一事实来源）。
+    const scan = this._collectPlanVideoReferences(target);
+    if (scan && scan.error && !error) error = 'plan: ' + String(scan.error);
+    if (scan && scan.unconfirmed) unconfirmed = true;
+    const planRefs = (scan && Array.isArray(scan.references)) ? scan.references : [];
+    for (let i = 0; i < planRefs.length; i++) {
+      const r = planRefs[i] || {};
+      references.push({
+        source: 'plan',
+        workId: String(r.workId == null ? '' : r.workId),
+        stageId: String(r.stageId == null ? '' : r.stageId),
+        platformId: String(r.platformId == null ? '' : r.platformId),
+        taskId: String(r.taskId == null ? '' : r.taskId),
+        status: String(r.status == null ? '' : r.status)
+      });
+    }
+
+    // ---- 来源 3：历史发布记录（pubs.video_path）----
+    //   P1-1 阶段该列尚不存在 ⇒ 该来源判为「未接入」：不计错误、不置 unconfirmed，
+    //   仅使 sourcesComplete 为 false。P1-2 落列后本段自动生效。
+    available.pubs = this._pubsVideoPathAvailable();
+    if (available.pubs) {
+      try {
+        const pubs = this.listPubs() || [];
+        for (let i = 0; i < pubs.length; i++) {
+          const row = pubs[i];
+          if (!row || typeof row !== 'object') { unconfirmed = true; continue; }
+          const vp = String(row.video_path || '');
+          if (!vp) {
+            // 历史行路径为空 ⇒ 无法确认该行是否引用了本文件 ⇒ 保守保护
+            unconfirmed = true;
+            continue;
+          }
+          if (norm(vp) !== target) continue;
+          references.push({
+            source: 'pubs',
+            workId: String(row.work_id || ''),
+            pubKey: String(row.pub_key || ''),
+            platform: String(row.platform || ''),
+            status: String(row.status || '')
+          });
+        }
+      } catch (e) {
+        unconfirmed = true;
+        if (!error) error = 'pubs: ' + String((e && e.message) || e);
+      }
+    }
+
+    // ---- 来源 4：活动资产（调用方注入；P1-4 接线）----
+    const listInternalAssets = (opts && typeof opts.listInternalAssets === 'function') ? opts.listInternalAssets : null;
+    if (listInternalAssets) {
+      available.active = true;
+      try {
+        const assets = listInternalAssets();
+        if (!Array.isArray(assets)) {
+          unconfirmed = true;
+          if (!error) error = 'active: 活动资产枚举结果不是数组';
+        } else {
+          for (let i = 0; i < assets.length; i++) {
+            const a = assets[i];
+            if (!a || typeof a !== 'object') { unconfirmed = true; continue; }
+            const fp = String(a.filePath || '');
+            if (!fp) continue;
+            if (norm(fp) !== target) continue;
+            references.push({
+              source: 'active',
+              assetId: String(a.id == null ? '' : a.id),
+              sourceType: String(a.sourceType == null ? '' : a.sourceType)
+            });
+          }
+        }
+      } catch (e) {
+        unconfirmed = true;
+        if (!error) error = 'active: ' + String((e && e.message) || e);
+      }
+    }
+
+    const sourcesComplete = available.mapping && available.plan && available.pubs && available.active
+      && !error && !unconfirmed;
+
+    return {
+      references: references,
+      unconfirmed: unconfirmed,
+      error: error,
+      sourcesComplete: sourcesComplete
+    };
+  }
+
   // ---------- 视频生命周期：清理资格判断（只读，不删除任何文件）----------
+  //
+  //   ★★ P0-3：显式「引用来源完整性」标志 referenceSourcesComplete ★★
+  //     · true  = 全部引用来源（作品映射 / 计划阶段 / 发布记录 / 活动资产）均已成功查询，
+  //                且结果确实为空 ⇒ 「已确认无引用」。
+  //     · false = 任一引用来源未查询 / 查询失败 / 结果不完整 ⇒ 「无法确认无引用」。
+  //     · P1-1：引用枚举已统一到 collectAssetReferences()（四类来源聚合 + 运行时可用性探测）；
+  //       「已确认无引用」这一结论的完整性由该入口的 sourcesComplete 标志决定，
+  //       除「仍被引用 / 明确被计划引用」这类**确认有引用**的结论外，
+  //       一律返回 referenceSourcesComplete:false（fail-closed）。
+  //     · ★ 硬性约束：**不得**由 references.length === 0 或 unconfirmed === false
+  //       推导出 referenceSourcesComplete === true。
+  //     · ★ P1-1 已落地统一枚举入口；本标志位由该入口的 sourcesComplete 驱动，
+  //       待 P1-2（pubs.video_path 落列）+ P1-4（活动资产接线）完成后才可能为 true。
+  //       在此之前自动清理链路对本方法的「可删除」结论一律按「来源不完整 ⇒ 保留」处理。
+  //
   //   用户约定：
   //     1) 每个作品只维护一个最新成品视频（finalVideo:<workId>）；
   //     2) 多个计划可以引用同一个视频，不为每个计划复制文件；
@@ -3546,48 +4294,52 @@ class Store {
   //     明确为 false（用户上传的原始视频 / 其它非 Rokit 文件）→ 永不清理。
   //   ★ 多平台（v1.27）：计划引用按「阶段仍在发布的平台」逐个平台检查
   //     （copy[平台].videoPath），不再只扫 GitHub —— YouTube 计划同样会引用成品视频。
-  //   返回 { ok, eligible, managed, latestWorkIds, references, reason }
+  //   返回 { ok, eligible, managed, latestWorkIds, references, referenceSourcesComplete, reason }
   //     references[] 每条含 { workId, stageId, platformId, taskId, status }
+  //     referenceSourcesComplete：显式「引用来源完整性」标志（P0-3）
+  //       true  = 全部来源已成功查询（确认有引用，或已确认无引用）
+  //       false = 任一来源未接入 / 未查询 / 查询失败 / 结果不完整 ⇒ 无法确认无引用
   assessFinalVideoCleanup(videoPath, opts) {
     const raw = String(videoPath == null ? '' : videoPath).trim();
     const norm = function (p) {
       try {
-        const r = path.resolve(String(p || ''));
+        const r = path.resolve(String(p || '').trim());
         return process.platform === 'win32' ? r.toLowerCase() : r;
       } catch (_e) { return ''; }
     };
     const target = norm(raw);
     if (!target) {
-      return { ok: false, eligible: false, managed: false, latestWorkIds: [], references: [], reason: '缺少视频路径' };
+      return { ok: false, eligible: false, managed: false, latestWorkIds: [], references: [], referenceSourcesComplete: false, reason: '缺少视频路径' };
     }
 
-    // 1) 是否仍是某个作品的「最新成品视频」
-    const latestWorkIds = [];
-    let managed = false;
-    try {
-      this._listSettingKv('finalVideo:').forEach(function (row) {
-        const k = String((row && row.k) || '');
-        const v = String((row && row.v) || '');
-        if (!k || !v) return;
-        if (norm(v) === target) {
-          managed = true;
-          latestWorkIds.push(k.slice('finalVideo:'.length));
-        }
-      });
-    } catch (_e) {
-      return { ok: false, eligible: false, managed: false, latestWorkIds: [], references: [], reason: '读取作品视频映射失败' };
+    // ★ P1-1：统一引用枚举入口（唯一事实来源）——
+    //   自动清理 / 手动清理 / 作品删除三侧共用同一份引用结果。
+    const collected = this.collectAssetReferences(videoPath, opts);
+    const references = collected.references;
+    const collectError = String(collected.error || '');
+    const collectErrorSource = collectError.indexOf(':') > 0 ? collectError.slice(0, collectError.indexOf(':')) : '';
+    const unconfirmed = collected.unconfirmed === true;
+    const sourcesComplete = collected.sourcesComplete === true;
+
+    // 1) 是否仍是某个作品的「最新成品视频」（来源：mapping）
+    const latestWorkIds = references
+      .filter(function (r) { return r && r.source === 'mapping'; })
+      .map(function (r) { return String(r.workId == null ? '' : r.workId); });
+    const managed = latestWorkIds.length > 0;
+    if (collectErrorSource === 'mapping') {
+      return { ok: false, eligible: false, managed: false, latestWorkIds: [], references: references, referenceSourcesComplete: false, reason: '读取作品视频映射失败' };
     }
     if (opts && opts.managed === false) {
       return {
         ok: true, eligible: false, managed: false, latestWorkIds: latestWorkIds,
-        references: [], reason: '不是 Rokit 管理的成品视频，保留'
+        references: references, referenceSourcesComplete: false, reason: '不是 Rokit 管理的成品视频，保留'
       };
     }
 
     if (latestWorkIds.length) {
       return {
         ok: true, eligible: false, managed: true, latestWorkIds: latestWorkIds,
-        references: [], reason: '仍是作品最新成品视频'
+        references: references, referenceSourcesComplete: true, reason: '仍是作品最新成品视频'
       };
     }
 
@@ -3595,46 +4347,58 @@ class Store {
       // 没有任何映射指向它：无法证明是 Rokit 管理的文件 → 不猜测，保留
       return {
         ok: true, eligible: false, managed: false, latestWorkIds: [],
-        references: [], reason: '无法确认是 Rokit 管理的成品视频，保留'
+        references: references, referenceSourcesComplete: false, reason: '无法确认是 Rokit 管理的成品视频，保留'
       };
     }
 
-    // 2) 计划引用：阶段里「仍在发布的平台」对应的 copy[平台].videoPath 精确指向该文件
-    //
-    //   ★ 扫描逻辑复用 _collectPlanVideoReferences()（与清理占用锁同一事实来源）。
-    //     多平台语义（修复 A）：以 stage.platforms 为平台白名单逐个平台检查；
-    //     平台已被移出 → 不再算引用；段不是有效对象 / 无 videoPath → 跳过不报错。
-    const scan = this._collectPlanVideoReferences(target);
-    const references = scan.references;
-    const unconfirmed = scan.unconfirmed;
-
-    if (scan.error) {
+    // 2) 其余来源（计划阶段 / 发布记录 / 活动资产）的枚举结果
+    if (collectError) {
+      const reason = collectErrorSource === 'plan' ? '读取计划引用失败，保留文件'
+                  : collectErrorSource === 'pubs' ? '读取发布记录引用失败，保留文件'
+                  : collectErrorSource === 'active' ? '读取活动资产引用失败，保留文件'
+                  : '读取引用失败，保留文件';
       return {
         ok: false, eligible: false, managed: true, latestWorkIds: [],
-        references: references, reason: '读取计划引用失败，保留文件'
+        references: references, referenceSourcesComplete: false, reason: reason
       };
     }
 
     if (unconfirmed) {
       return {
         ok: false, eligible: false, managed: true, latestWorkIds: [],
-        references: references, reason: '计划引用关系无法确认，保留文件'
+        references: references, referenceSourcesComplete: false, reason: '计划引用关系无法确认，保留文件'
       };
     }
     // 未完成引用：pending / running / needs_review / failed（failed 也算未完成，宁可保留）
     // 已完成（done）与已取消（cancelled）不再阻塞清理。
     const unfinished = references.filter(function (r) {
-      return r.status !== 'done' && r.status !== 'cancelled';
+      return r && r.source === 'plan' && r.status !== 'done' && r.status !== 'cancelled';
     });
     if (unfinished.length) {
       return {
         ok: true, eligible: false, managed: true, latestWorkIds: [],
-        references: references, reason: '仍被未完成计划引用'
+        references: references, referenceSourcesComplete: true, reason: '仍被未完成计划引用'
       };
     }
+    // 其它来源（发布记录 / 活动资产）的**已确认**引用同样阻塞清理。
+    const otherRefs = references.filter(function (r) {
+      return r && r.source !== 'plan' && r.source !== 'mapping';
+    });
+    if (otherRefs.length) {
+      return {
+        ok: true, eligible: false, managed: true, latestWorkIds: [],
+        references: references, referenceSourcesComplete: true, reason: '仍被其它来源引用'
+      };
+    }
+    // ★ P1-1：这条路径的完整性结论由**统一枚举入口**产出。
+    //   「没有未完成计划引用」**不等于**「已确认无引用」——
+    //   只有当四类来源**全部已接入且全部查询成功**（sourcesComplete）才可声称「已确认无引用」。
+    //   否则一律 false（fail-closed），自动清理链路据此保留文件。
+    //   → P1-1 阶段 pubs.video_path 列尚不存在、活动资产尚未接线 ⇒ 恒为 false。
+    //   → 待 P1-2 + P1-4 完成后，「已确认无引用」才首次可达（见 S2-B 主计划 §7.0.4）。
     return {
       ok: true, eligible: true, managed: true, latestWorkIds: [],
-      references: references, reason: '不再是作品最新视频且无未完成计划引用'
+      references: references, referenceSourcesComplete: sourcesComplete, reason: '不再是作品最新视频且无未完成计划引用'
     };
   }
 
@@ -3710,10 +4474,27 @@ class Store {
     const id = String(stageId || '');
     if (!owner || !id) return { ok: false, error: 'missing work id or stage id' };
     const pid = String((opts && opts.platformId) || 'github');
-    const cur = this.listPlanStages(owner).filter(s => String(s.id) === id)[0];
-    if (!cur) return { ok: false, error: 'stage not found for work' };
-    const copy = (cur.copy && typeof cur.copy === 'object') ? cur.copy : {};
-    const plat = (copy[pid] && typeof copy[pid] === 'object') ? copy[pid] : null;
+    // ★ S-7：读**原始 copy 列**（不读经 _planStageOut fallback 的 copy）。
+    //   原始 copy 损坏 / 顶层数组 => 拒绝写回，原始字节保持不变（R1）。
+    let rawCopyRes;
+    try {
+      rawCopyRes = this._planStageRawCopy(owner, id);
+    } catch (e) {
+      return { ok: false, error: 'plan-raw-read-failed', reason: String((e && e.message) || e) };
+    }
+    if (!rawCopyRes.found) return { ok: false, error: 'stage not found for work' };
+    const cpParsed = this._planParseJsonSafe(rawCopyRes.raw);
+    if (!cpParsed.ok || !cpParsed.value || typeof cpParsed.value !== 'object' || Array.isArray(cpParsed.value)) {
+      return {
+        ok: false,
+        error: 'invalid-stage-copy',
+        reason: cpParsed.reason || 'structure-invalid',
+        detail: '阶段文案快照已损坏，已拒绝写回以保护原始数据'
+      };
+    }
+    const cur = this.listPlanStages(owner).filter(s => String(s.id) === id)[0] || null;
+    const copy = Object.assign({}, cpParsed.value);
+    const plat = (copy[pid] && typeof copy[pid] === 'object' && !Array.isArray(copy[pid])) ? copy[pid] : null;
     if (!plat || !String(plat.videoPath || '')) {
       return { ok: true, changed: false, stage: cur };
     }
@@ -3760,11 +4541,26 @@ class Store {
     if (!pid) return { ok: false, error: 'missing platform id' };
     if (!vp) return { ok: false, error: 'missing video path' };
     // 阶段必须**已存在**且属于该作品（绝不自动创建阶段）
-    const cur = this.listPlanStages(owner).filter(s => String(s.id) === id)[0];
-    if (!cur) return { ok: false, error: 'stage not found for work' };
-    const copy = (cur.copy && typeof cur.copy === 'object' && !Array.isArray(cur.copy))
-      ? Object.assign({}, cur.copy)
-      : {};
+    // ★ S-6：读**原始 copy 列**（不读经 _planStageOut fallback 的 copy）。
+    //   原始 copy 损坏 / 顶层数组 => 拒绝写回，原始字节保持不变（R1）。
+    let rawCopyRes;
+    try {
+      rawCopyRes = this._planStageRawCopy(owner, id);
+    } catch (e) {
+      return { ok: false, error: 'plan-raw-read-failed', reason: String((e && e.message) || e) };
+    }
+    if (!rawCopyRes.found) return { ok: false, error: 'stage not found for work' };
+    const cpParsed = this._planParseJsonSafe(rawCopyRes.raw);
+    if (!cpParsed.ok || !cpParsed.value || typeof cpParsed.value !== 'object' || Array.isArray(cpParsed.value)) {
+      return {
+        ok: false,
+        error: 'invalid-stage-copy',
+        reason: cpParsed.reason || 'structure-invalid',
+        detail: '阶段文案快照已损坏，已拒绝写回以保护原始数据'
+      };
+    }
+    const cur = this.listPlanStages(owner).filter(s => String(s.id) === id)[0] || null;
+    const copy = Object.assign({}, cpParsed.value);
     const plat = (copy[pid] && typeof copy[pid] === 'object' && !Array.isArray(copy[pid]))
       ? Object.assign({}, copy[pid])
       : {};

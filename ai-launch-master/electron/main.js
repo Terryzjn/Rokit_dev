@@ -164,6 +164,15 @@ function _attachWorkVideoDiagForwarder(win) {
 
 let store = null;
 let mainWindow = null;
+// ★ S3-C2：启动中止标记。
+//   JSON 数据无法恢复时（json-recovery 失败）必须**中止启动**、不创建主窗口。
+//   该标记置位后：
+//     · createWindow() / ensureMainWindow() 一律拒绝创建主窗口（挡住 activate /
+//       second-instance 等**后续事件**可能触发的重建路径）；
+//     · 应用以 app.exit() 结束本次启动。
+//   ★ 用 app.exit()（**不是** app.quit()）：app.quit() 会触发 before-quit →
+//     cleanupAiVoiceFiles() → 误删语音文件（与单实例锁同款理由，见下方注释）。
+let bootAborted = false;
 // v1.27（批次 1c · Electron 单实例锁）：主窗口聚焦状态
 //   pendingMainWindowFocus：第二实例通知早于主窗口就绪时的待聚焦标记（最多消费一次）
 //   mainWindowCreating：createWindow() 执行期间为 true（窗口对象已建但尚未完成既有初始化）
@@ -298,6 +307,18 @@ function repairChromiumCacheDirs(userDataDir) {
 }
 
 function createWindow() {
+  // ★ S3-C2：启动已中止（JSON 数据无法恢复）⇒ **绝不**创建主窗口。
+  //   最内层防线：ensureMainWindow() 已挡住事件路径，这里再挡一次直调路径。
+  //   抛错而不是静默返回 null：让调用方（ensureMainWindow）明确知道"创建被拒绝"。
+  //   ★ 用 typeof 读取：createWindow() 会被仓库测试从源码切出后在 vm 沙箱里单独执行，
+  //     那个沙箱没有声明 bootAborted —— 直接引用会抛 ReferenceError。
+  //     typeof 对**未声明**的标识符安全，取值为 'undefined'（=> 不中止），
+  //     生产环境里 bootAborted 始终已声明，取值为 'boolean'。
+  if (typeof bootAborted !== 'undefined' && bootAborted) {
+    const _abortErr = new Error('启动已中止：本地数据无法恢复，已拒绝创建主窗口');
+    _abortErr.code = 'BOOT_ABORTED';
+    throw _abortErr;
+  }
   // v1.27（批次 1c）：标记主窗口正在创建 —— 期间到达的第二实例通知只挂起聚焦标记，
   // 不会重复创建窗口、不会重复注册 IPC、不会重复初始化 Store / scheduler。
   mainWindowCreating = true;
@@ -464,6 +485,14 @@ function consumePendingMainWindowFocus() {
 //   独立辅助窗口（pubWin 等）存活不应阻止主窗口恢复。
 //   source 仅用于日志前缀标识事件来源，缺省为 'main-window'。
 function ensureMainWindow(source) {
+  // ★ S3-C2：启动已中止（JSON 数据无法恢复）⇒ **绝不**创建主窗口。
+  //   否则 macOS activate / second-instance 等后续事件会把空数据界面拉起来。
+  //   ★ 用 typeof 读取：ensureMainWindow() 会被仓库测试从源码切出后在 vm 沙箱里
+  //     单独执行，那个沙箱没有声明 bootAborted（详见 createWindow 处的同款说明）。
+  if (typeof bootAborted !== 'undefined' && bootAborted) {
+    try { logger.warn('[' + (source || 'main-window') + '] 主窗口未创建：启动已中止（存储不可用）'); } catch (_e) {}
+    return false;
+  }
   if (mainWindowCreating) {
     try { requestMainWindowFocus(); } catch (_e) {}
     return false;
@@ -2159,6 +2188,23 @@ function saveWorkFinalVideo(workId, videoPath) {
     }
     _workVideoDiag('main.save-final-video.path-ok', { workId: own.id, resolvedPath: fin.filePath, size: fin.size });
     const prev = store.getSettingKv(FINAL_VIDEO_KEY_PREFIX + own.id);
+    // ★ S3-M1：写入前置断言 —— 值必须是非空字符串且 trim 后非空。
+    //   ★ 诚实性标注：全仓当前**没有任何代码以空串写入 `finalVideo:`**
+    //     ⇒ 本断言是**防御性加固**（防未来写入），**不是**修复现存 bug。
+    //   ★ 只约束 `finalVideo:` 这一**具体键**的写入点，不改 upsertSettingKv 本体；
+    //     `upsertSettingKv(k, null)` 仍是通用 KV 接口的合法用法。
+    //   ★ 不引入「空串代表清除」的语义；清除继续采用物理删除。
+    if (typeof fin.filePath !== 'string' || fin.filePath.trim() === '') {
+      _workVideoDiagError('main.save-final-video.map-value-rejected', {
+        workId: own.id, error: 'final-video-map-value-invalid',
+        detail: typeof fin.filePath !== 'string' ? '映射值必须是非空字符串' : '映射值不得为空或纯空白'
+      });
+      return {
+        ok: false, error: 'final-video-map-value-invalid',
+        detail: typeof fin.filePath !== 'string' ? '映射值必须是非空字符串' : '映射值不得为空或纯空白',
+        workId: own.id
+      };
+    }
     try {
       store.upsertSettingKv(FINAL_VIDEO_KEY_PREFIX + own.id, fin.filePath);
     } catch (e) {
@@ -2247,7 +2293,12 @@ function migrateWorkFinalVideo(fromOwner, toOwner) {
     const val = store.getSettingKv(FINAL_VIDEO_KEY_PREFIX + from);
     if (!val) return { ok: true, migrated: false };
     if (!store.getSettingKv(FINAL_VIDEO_KEY_PREFIX + to)) {
-      store.upsertSettingKv(FINAL_VIDEO_KEY_PREFIX + to, String(val));
+      // ★ S3-M1：写入前置断言 —— 值必须是非空字符串且 trim 后非空
+      const _mapVal = String(val);
+      if (typeof _mapVal !== 'string' || _mapVal.trim() === '') {
+        return { ok: false, error: 'final-video-map-value-invalid', detail: '映射值不得为空或纯空白' };
+      }
+      store.upsertSettingKv(FINAL_VIDEO_KEY_PREFIX + to, _mapVal);
       // 目标已成功写入 → 源草稿映射不再需要，安全清理（失败静默，不影响迁移结论）。
       if (typeof store.deleteSettingKv === 'function') {
         try { store.deleteSettingKv(FINAL_VIDEO_KEY_PREFIX + from); } catch (_e) {}
@@ -2489,6 +2540,18 @@ function archiveFinalVideoForWork(workId, videoPath) {
     }
 
     // 5) 校验通过后才写映射（失败则不建无效映射，源文件保持不动）
+    // ★ S3-M1：写入前置断言 —— 值必须是非空字符串且 trim 后非空
+    if (typeof finalPath !== 'string' || finalPath.trim() === '') {
+      _workVideoDiagError('main.archive.map-value-rejected', {
+        workId: own.id, error: 'final-video-map-value-invalid',
+        detail: typeof finalPath !== 'string' ? '映射值必须是非空字符串' : '映射值不得为空或纯空白'
+      });
+      return {
+        ok: false, error: 'archive-map-rejected',
+        detail: typeof finalPath !== 'string' ? '映射值必须是非空字符串' : '映射值不得为空或纯空白',
+        path: String(finalPath == null ? '' : finalPath)
+      };
+    }
     try {
       store.upsertSettingKv(FINAL_VIDEO_KEY_PREFIX + own.id, finalPath);
     } catch (e) {
@@ -2601,30 +2664,69 @@ function _isDraftOwnerKey(ownerId) {
 }
 
 // 列出全部 finalVideo: 映射里指向同一规范化路径的归属 ID（可排除某个作品）
-//   返回 { realWorkIds: [], draftOwnerIds: [] }
+//   返回 { references: [], unconfirmed: false, error: '', realWorkIds: [], draftOwnerIds: [] }
+//
+//   ★ P0-2：引用关系**无法确认**时（store 不可用 / 枚举抛错 / 路径无法规范化），
+//     必须置 unconfirmed=true 且 error 非空 —— 调用方据此**保留文件**，
+//     **绝不**把「读不到」当成「没有引用」。
+//   本函数**只覆盖映射一种来源**……「其它来源未接入」这一维度由 P1-1 的统一枚举入口负责，
+//   本函数不重复实现（P1-1 落地后由 P2-1 改调统一判定）。
 function _collectVideoMappingOwners(targetPath, excludeWorkId) {
-  const out = { realWorkIds: [], draftOwnerIds: [] };
+  const out = { references: [], unconfirmed: false, error: '', realWorkIds: [], draftOwnerIds: [] };
   const target = _normVideoPath(targetPath);
-  if (!target) return out;
-  if (!store || typeof store._listSettingKv !== 'function') return out;
+  // R1：路径无法规范化 ⇒ 无法确认引用关系
+  if (!target) { out.unconfirmed = true; out.error = 'path-unresolvable'; return out; }
+  // R2：store 不可用 / 缺少枚举接口 ⇒ 无法确认引用关系
+  if (!store || typeof store._listSettingKv !== 'function') { out.unconfirmed = true; out.error = 'store-unavailable'; return out; }
   let rows = [];
-  try { rows = store._listSettingKv(FINAL_VIDEO_KEY_PREFIX) || []; } catch (_e) { return out; }
+  try { rows = store._listSettingKv(FINAL_VIDEO_KEY_PREFIX) || []; }
+  catch (e) {
+    // R3：枚举抛错 ⇒ 无法确认引用关系（保留**原始错误文本**）
+    out.unconfirmed = true;
+    out.error = String((e && e.message) || e);
+    return out;
+  }
   const excl = String(excludeWorkId == null ? '' : excludeWorkId).trim();
+  // ★ S3-M2（裁定 1.7）：循环内**累计**无效行计数，循环**结束后**再抛 ——
+  //   一行坏记录**不阻止**后续合法记录继续处理（裁定 1.5）。
+  let invalidRows = 0;
   for (const row of rows) {
-    const k = String((row && row.k) || '');
-    const v = String((row && row.v) || '');
-    if (!k || !v) continue;
+    // 类型检查在 String() 之前 —— 一次性排除 null / undefined / 0 / false / [] / {} / 123
+    const rawK = row && row.k;
+    const rawV = row && row.v;
+    if (typeof rawK !== 'string' || typeof rawV !== 'string') { invalidRows += 1; continue; }
+    const k = rawK;
+    const v = rawV;
+    // 纯空白判定用 .trim()（非字符串已在上一步排除）
+    if (!k.trim() || !v.trim()) { invalidRows += 1; continue; }
     if (k.indexOf(FINAL_VIDEO_KEY_PREFIX) !== 0) continue;
     const ownerId = k.slice(FINAL_VIDEO_KEY_PREFIX.length);
     if (!ownerId) continue;
     if (excl && ownerId === excl) continue;              // 排除当前作品自身
     if (_normVideoPath(v) !== target) continue;          // 规范化后必须完全一致
-    if (_isDraftOwnerKey(ownerId)) out.draftOwnerIds.push(ownerId);
+    const isDraft = _isDraftOwnerKey(ownerId);
+    if (isDraft) out.draftOwnerIds.push(ownerId);
     else out.realWorkIds.push(ownerId);
+    out.references.push({ source: 'mapping', workId: ownerId, draft: isDraft });
   }
+  // ★ S3-M2：循环结束后若存在无效行 => 抛**稳定错误码**错误，
+  //   并携带本次已枚举到的合法引用（R2：**仅供诊断**）。
+  //   ★ R2 硬约束：err.references / err.realWorkIds / err.draftOwnerIds 只用于日志与诊断，
+  //     调用方**不得**用它们断言「引用枚举完整」；err.partial = true 是显式标记。
+  //   ★ 这些属性只存在于**内部错误对象**上，不进入任何公开返回结构。
+  if (invalidRows > 0) {
+    const err = new Error('invalid mapping row(s): ' + invalidRows);
+    err.code = 'INVALID_MAPPING_ROWS';
+    err.invalidRows = invalidRows;
+    err.references = out.references.slice();
+    err.realWorkIds = out.realWorkIds.slice();
+    err.draftOwnerIds = out.draftOwnerIds.slice();
+    err.partial = true;
+    throw err;
+  }
+  // R4：正常路径 —— 枚举成功且完成（无论是否为空，"确实无引用"是正确结论）
   return out;
 }
-
 // 只读查询：某个作品关联的成品视频及其引用情况（不修改任何数据或文件）
 //   返回 { hasVideo, sharedWith, count, videoPath, draftReferenced }
 //     hasVideo         该作品是否有 finalVideo: 映射
@@ -2638,20 +2740,52 @@ function listWorkVideoReferences(workId) {
     if (!store || typeof store.getSettingKv !== 'function') {
       return { ok: false, error: 'store-unavailable', hasVideo: false, sharedWith: [], count: 0, draftReferenced: false };
     }
-    const raw = store.getSettingKv(FINAL_VIDEO_KEY_PREFIX + id);
+    let raw = null;
+    let ownMapError = '';
+    try {
+      raw = store.getSettingKv(FINAL_VIDEO_KEY_PREFIX + id);
+    } catch (e) {
+      // ★ P0-2：读自身映射抛错 ⇒ **不得**当成「无视频」
+      ownMapError = String((e && e.message) || e);
+      raw = null;
+    }
+    if (ownMapError) {
+      return {
+        ok: false, workId: id, error: ownMapError, unconfirmed: true,
+        hasVideo: false, videoPath: '', sharedWith: [], count: 0, draftReferenced: false
+      };
+    }
     if (!raw) {
       return { ok: true, workId: id, hasVideo: false, sharedWith: [], count: 0, videoPath: '', draftReferenced: false };
     }
     const videoPath = String(raw);
-    const owners = _collectVideoMappingOwners(videoPath, id);
+    // ★ S3-M-2a：INVALID_MAPPING_ROWS 分支 —— 映射行存在非法记录 ⇒ 枚举结果不完整。
+    //   ⇒ 归入 unconfirmed，sharedWith / count / draftReferenced 保持保守值（[] / 0 / false）。
+    //   ★ err.references 等部分引用**只用于诊断**，不得当作完整清单。
+    let owners = { references: [], unconfirmed: false, error: '', realWorkIds: [], draftOwnerIds: [] };
+    try {
+      owners = _collectVideoMappingOwners(videoPath, id);
+    } catch (e) {
+      if (e && e.code === 'INVALID_MAPPING_ROWS') {
+        owners.unconfirmed = true;
+        owners.error = String((e && e.message) || e);
+      } else {
+        throw e;                       // 其它错误仍交由外层通用 catch
+      }
+    }
+    // ★★ P0-2：无法确认引用关系时，**不得**报告「无其它引用」
+    //   sharedWith / count 置空 + unconfirmed=true + error 非空 ⇒ 调用方可区分。
+    const unconfirmed = owners.unconfirmed === true || !!owners.error;
     return {
-      ok: true,
+      ok: !unconfirmed,
       workId: id,
       hasVideo: true,
       videoPath: videoPath,
-      sharedWith: owners.realWorkIds,
-      count: owners.realWorkIds.length,
-      draftReferenced: owners.draftOwnerIds.length > 0
+      sharedWith: unconfirmed ? [] : owners.realWorkIds,
+      count: unconfirmed ? 0 : owners.realWorkIds.length,
+      draftReferenced: unconfirmed ? false : owners.draftOwnerIds.length > 0,
+      unconfirmed: unconfirmed,
+      error: unconfirmed ? String(owners.error || '') : ''
     };
   } catch (e) {
     return {
@@ -2660,7 +2794,6 @@ function listWorkVideoReferences(workId) {
     };
   }
 }
-
 // 安全删除 <userData>/work-videos/ 内的**普通文件**
 //   1) 只接受 work-videos/ 内的路径（其它目录一律拒绝）
 //   2) path.resolve() + path.relative() 做边界校验（拒绝穿越、拒绝目录本身）
@@ -2735,11 +2868,32 @@ function deleteWorkAndReclaimVideo(workId) {
     }
     // 2) 读取当前作品的 finalVideo: 映射
     let raw = null;
+    let ownMapError = '';
     try {
       raw = (typeof store.getSettingKv === 'function')
         ? store.getSettingKv(FINAL_VIDEO_KEY_PREFIX + id)
         : null;
-    } catch (_e) { raw = null; }
+    } catch (e) {
+      // ★ P0-2：读自身映射抛错 ⇒ **不得**当成「无视频」
+      ownMapError = String((e && e.message) || e);
+      raw = null;
+    }
+    if (ownMapError) {
+      // 无法确认本作品是否关联视频 ⇒ 作品数据照常删除（用户明确要求删作品），
+      // 但**绝不**触碰任何视频文件（连「没有关联视频」这一结论都不能断言）
+      let delOkOwn = false;
+      try { delOkOwn = store.deleteWork(id) !== false; } catch (e) {
+        return {
+          ok: false, error: 'work-delete-failed', workId: id, workDeleted: false, videoDeleted: false,
+          detail: String((e && e.message) || e)
+        };
+      }
+      return {
+        ok: delOkOwn, workId: id, workDeleted: delOkOwn, videoDeleted: false, videoKept: true,
+        reason: 'video-reference-unconfirmed', error: ownMapError,
+        detail: '读取作品视频映射失败，无法确认引用关系，已保留视频文件'
+      };
+    }
     const videoPath = raw ? String(raw) : '';
     // 3) 只有映射路径位于 work-videos/ 内时，才列为候选删除文件
     //    （temp/videos/final/ 等其它目录的文件**永远不删**）
@@ -2754,8 +2908,23 @@ function deleteWorkAndReclaimVideo(workId) {
       }
     }
     // 4) + 5) 检查其它真实作品 / 草稿映射是否引用同一路径
-    let owners = { realWorkIds: [], draftOwnerIds: [] };
-    if (candidate) owners = _collectVideoMappingOwners(candidate, id);
+    //   ★ P0-2：三元组契约 —— references / unconfirmed / error
+    let owners = { references: [], unconfirmed: false, error: '', realWorkIds: [], draftOwnerIds: [] };
+    // ★ S3-M-2b：INVALID_MAPPING_ROWS 分支 —— 映射行存在非法记录 ⇒ 枚举结果不完整。
+    //   ⇒ 归入 unconfirmed ⇒ 走下方既有 unconfirmed 分支 ⇒ videoKept:true + 文件保留（R2 硬要求）。
+    //   ★ err.references 等部分引用**只用于诊断**，不得用于放行删除。
+    if (candidate) {
+      try {
+        owners = _collectVideoMappingOwners(candidate, id);
+      } catch (e) {
+        if (e && e.code === 'INVALID_MAPPING_ROWS') {
+          owners.unconfirmed = true;
+          owners.error = String((e && e.message) || e);
+        } else {
+          throw e;
+        }
+      }
+    }
     // 6) 删除作品数据（作品行 + 发布记录 + 计划 + 自己的映射）
     let delOk = false;
     try {
@@ -2781,7 +2950,16 @@ function deleteWorkAndReclaimVideo(workId) {
         videoPath: videoPath, reason: videoPath ? 'video-out-of-scope' : 'no-video'
       };
     }
-    // 8) 还有其它作品 / 草稿引用 → 保留文件
+    // 8) 引用关系无法确认 → 保留文件（fail-closed）
+    if (owners.unconfirmed === true || owners.error) {
+      return {
+        ok: true, workId: id, workDeleted: true, videoDeleted: false, videoKept: true,
+        videoPath: candidate, reason: 'video-reference-unconfirmed',
+        error: String(owners.error || ''),
+        detail: '无法确认其它引用关系，已保留视频文件'
+      };
+    }
+    // 8b) 还有其它作品 / 草稿引用 → 保留文件
     if (owners.realWorkIds.length > 0 || owners.draftOwnerIds.length > 0) {
       return {
         ok: true, workId: id, workDeleted: true, videoDeleted: false, videoKept: true,
@@ -6260,9 +6438,11 @@ app.whenReady().then(() => {
               ok: r.ok !== false,
               removedCount: r.removedCount,
               skippedCount: r.skipped.length,
-              failedCount: r.failed.length
-            });
-          } catch (e) {
+              failedCount: r.failed.length,
+              // ★ P0-3：跳过原因**可观测** —— 逐条透传 { path, reason }，
+              //   让用户侧能看到「为什么这个文件没被清理」（引用来源不完整 / 仍在使用…）。
+              skippedReasons: Array.isArray(r.skippedDetails) ? r.skippedDetails : []
+            });          } catch (e) {
             try { logger.warn('[video-temp] cleanup failed', { error: String((e && e.message) || e) }); } catch (__) {}
             resolve({ ok: false, error: String((e && e.message) || e) });
           }
@@ -6490,6 +6670,48 @@ app.whenReady().then(() => {
     } catch (_e) { /* 通知失败不影响写入结果 */ }
   });
 
+  // ★ S3-C2：判定本次启动的存储是否处于"不可用"状态，并给出**分类型**的失败说明。
+  //   两种失败必须**区别对待**（措辞与后果都不同）：
+  //     (1) 'sqlite-init'：mode === 'error'
+  //         数据库初始化失败（原生绑定 ABI 不匹配 / 文件损坏等）——
+  //         此时**不切换数据库、不切换数据目录、不退回 JSON**。
+  //     (2) 'json-recovery'：mode === 'json' 且 json_recovery.writable === false
+  //         JSON 模式强杀恢复失败（正式文件与备份都无法安全采用）——
+  //         **不是**数据库初始化失败：存储本身可读，只是数据暂时不可用。
+  //         原始文件与候选文件已保留，必须明确告知用户去看数据目录。
+  //   两种情况下都**不**以空数据界面继续作为正常应用运行。
+  //   ★ 纯函数：只读 storeInfo()，不触碰文件系统，便于直接测试。
+  function _storeBootState(info) {
+    var si = info || {};
+    var rec = si.json_recovery || {};
+    if (si.mode === 'error') {
+      return {
+        broken: true,
+        kind: 'sqlite-init',
+        title: 'Rokit · 数据库初始化失败',
+        message: '数据库初始化失败：' + (si.init_error || '未知原因')
+          + '\n\n文件：' + (si.file || '(未知)')
+          + '\n\n为避免数据错乱，Rokit 不会切换到其它数据库或数据目录，本次不会启动发布计划调度器。'
+      };
+    }
+    // JSON 恢复失败：mode 仍是 'json'，但写闸门已关闭（jsonWritable === false）。
+    if (si.mode === 'json' && rec.writable === false) {
+      var dir = si.dir || '';
+      return {
+        broken: true,
+        kind: 'json-recovery',
+        title: 'Rokit · 本地数据恢复失败',
+        message: '本地数据恢复失败：' + (rec.error || si.init_error || '未知原因')
+          + '\n\n原始文件和备份已保留，Rokit 不会删除、改名或覆盖它们。'
+          + '\n\n数据目录：' + (dir || '(未知)')
+          + '\n\n诊断方式：启动日志中的 [store] recovery 记录，'
+          + '或直接查看该目录下的 ai-launch-master-data.json 与同目录的 .bak-* / .tmp-* 文件。'
+          + '\n\n为避免用空数据覆盖现场，本次不会启动发布计划调度器，也不会清理计划数据。'
+      };
+    }
+    return { broken: false, kind: 'ok', title: '', message: '' };
+  }
+
   // v1.26：记录**实际**使用的存储信息（文件路径 / 数据目录 / 存储模式 / 驱动）。
   //   驱动无法确定时记为 'unknown'，绝不猜测。
   //   mode='error' 表示数据库初始化失败（例如原生绑定 ABI 不匹配、文件损坏）：
@@ -6505,16 +6727,64 @@ app.whenReady().then(() => {
       version: _storeInfo.version
     });
   } catch (_e) {}
-  var _storeBroken = (_storeInfo.mode === 'error');
+  // ★ S3-C2：_storeBroken 现在覆盖**两种**失败（SQLite 初始化失败 / JSON 恢复失败）。
+  //   两者都用**各自**的措辞报告（绝不把 JSON 恢复失败说成"数据库初始化失败"），
+  //   且**都**会阻断依赖数据的启动流程（计划清理 + 调度器）。
+  var _bootState = _storeBootState(_storeInfo);
+  var _storeBroken = _bootState.broken;
   if (_storeBroken) {
-    var _errMsg = '数据库初始化失败：' + (_storeInfo.init_error || '未知原因')
-      + '\n\n文件：' + (_storeInfo.file || '(未知)')
-      + '\n\n为避免数据错乱，Rokit 不会切换到其它数据库或数据目录，本次不会启动发布计划调度器。';
-    try { logger.error('[store] init failed', { file: _storeInfo.file || '', error: _storeInfo.init_error || '' }); } catch (_e) {}
+    var _errMsg = _bootState.message;
+    try {
+      logger.error('[store] ' + _bootState.kind, {
+        file: _storeInfo.file || '',
+        dir: _storeInfo.dir || '',
+        mode: _storeInfo.mode || '',
+        error: (_bootState.kind === 'json-recovery')
+          ? ((_storeInfo.json_recovery && _storeInfo.json_recovery.error) || _storeInfo.init_error || '')
+          : (_storeInfo.init_error || '')
+      });
+    } catch (_e) {}
+    // ★ S3-C2：JSON 恢复失败时**额外**记录恢复诊断（来源 / 原因 / 遗留文件），便于排查。
+    if (_bootState.kind === 'json-recovery') {
+      try {
+        logger.error('[store] recovery', {
+          source: (_storeInfo.json_recovery && _storeInfo.json_recovery.source) || '',
+          reason: (_storeInfo.json_recovery && _storeInfo.json_recovery.reason) || '',
+          used: (_storeInfo.json_recovery && _storeInfo.json_recovery.used) || '',
+          leftovers: (_storeInfo.json_recovery && _storeInfo.json_recovery.leftovers) || [],
+          writable: (_storeInfo.json_recovery && _storeInfo.json_recovery.writable)
+        });
+      } catch (_e) {}
+    }
     try {
       const { dialog: _dlg } = require('electron');
-      _dlg.showErrorBox('Rokit · 数据库初始化失败', _errMsg);
+      _dlg.showErrorBox(_bootState.title, _errMsg);
     } catch (_e) {}
+
+    // ★ S3-C2：JSON 数据无法恢复 ⇒ **中止本次启动**，不创建主窗口。
+    //   理由：此时内存里的数据是空结构，若继续走完启动流程，用户会进入一个
+    //   **空数据界面**并以为数据丢了 —— 这正是"不得以空数据界面继续作为
+    //   正常应用运行"要禁止的。
+    //   ★ 只针对 kind === 'json-recovery'：
+    //     - SQLite 初始化失败（sqlite-init）**保持既有行为不变**（仍按原样继续启动）；
+    //     - 恢复成功 / 全新安装（ok）根本不会进入本分支。
+    //   ★ 中止前**不做**任何清理 / 改名 / 覆盖：正式文件、.bak-*、.tmp-* 全部原样保留。
+    //   ★ 用 app.exit() 而**不是** app.quit()：
+    //     app.quit() 会触发 before-quit → cleanupAiVoiceFiles() → 误删语音文件
+    //     （与单实例锁同款理由，见文件头注释）；app.exit() 不触发 before-quit / will-quit。
+    if (_bootState.kind === 'json-recovery') {
+      bootAborted = true;
+      try {
+        logger.error('[store] 启动中止：本地数据无法恢复，不创建主窗口', {
+          dir: _storeInfo.dir || '',
+          kind: _bootState.kind
+        });
+      } catch (_e) {}
+      try { app.exit(1); } catch (_e) {}
+      // app.exit() 之后不再执行本函数后续语句（正常情况下进程即刻结束）；
+      // 这里用 return 明确终止 whenReady 回调，**绝不**走到 createWindow()。
+      return;
+    }
   }
   // 注册抖音开放平台 IPC（依赖 Store 已创建）
   try { require('./douyin-ipc').registerDouyinIpc(ipcMain, store); }
@@ -6599,9 +6869,13 @@ app.whenReady().then(() => {
   // v1.23：唯一主推自愈。旧版本主推只在界面内存里互斥，库里可能留下多条
   // queue='主推' 的脏数据；这里在启动时收敛为至多一条（保留最早登记的）。
   try {
-    var _mainFix = store.ensureSingleMain();
-    if (_mainFix && _mainFix.repaired && _mainFix.repaired.length) {
-      logger.warn('[works] 修复多条主推脏数据', { keep: _mainFix.main, repaired: _mainFix.repaired });
+    if (_storeBroken) {
+      logger.warn('[works] 未启动唯一主推自愈：存储不可用', { kind: _bootState.kind });
+    } else {
+      var _mainFix = store.ensureSingleMain();
+      if (_mainFix && _mainFix.repaired && _mainFix.repaired.length) {
+        logger.warn('[works] 修复多条主推脏数据', { keep: _mainFix.main, repaired: _mainFix.repaired });
+      }
     }
   } catch (_e) { logger.warn('[works] ensureSingleMain failed', { error: String((_e && _e.message) || _e) }); }
 
@@ -6615,6 +6889,9 @@ app.whenReady().then(() => {
       if (_planPurge && _planPurge.removed) {
         logger.warn('[plan] 清理孤儿计划配置', { removed: _planPurge.removed });
       }
+    } else {
+      // ★ S3-C2：存储不可用时**不**清理计划数据（清理会写盘，可能覆盖强杀现场）。
+      logger.warn('[plan] 未清理孤儿计划配置：存储不可用', { kind: _bootState.kind });
     }
   } catch (_e) { logger.warn('[plan] purgeOrphanPlans failed', { error: String(_e && _e.message || _e) }); }
 
@@ -6627,7 +6904,13 @@ app.whenReady().then(() => {
   //     绝不触碰 YouTube / 微信公众号的真实发布接口。
   try {
     if (_storeBroken) {
-      logger.warn('[plan-scheduler] 未启动：存储初始化失败', { error: _storeInfo.init_error || '' });
+      // ★ S3-C2：区分两种失败（JSON 恢复失败不是"存储初始化失败"）。
+      logger.warn('[plan-scheduler] 未启动：存储不可用', {
+        kind: _bootState.kind,
+        error: (_bootState.kind === 'json-recovery')
+          ? ((_storeInfo.json_recovery && _storeInfo.json_recovery.error) || _storeInfo.init_error || '')
+          : (_storeInfo.init_error || '')
+      });
     } else {
       const { createPlanScheduler } = require('./plan-scheduler');
       const { createGithubPlanExecutor } = require('./plan-github-executor');

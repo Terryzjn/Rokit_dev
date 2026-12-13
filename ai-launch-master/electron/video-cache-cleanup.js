@@ -396,7 +396,16 @@ function createVideoCacheCleanup(deps) {
       if (!verdict || verdict.ok !== true) {
         return { code: 'assessment-error', detail: (verdict && verdict.reason) ? String(verdict.reason) : '判定失败' };
       }
-      if (verdict.eligible === true) return { code: '', detail: '' };
+      // ★ L2-1：eligible 放行**之前**必须确认引用来源完整。
+      //   referenceSourcesComplete !== true => 「无法确认无引用」=> fail-closed，保留文件。
+      //   ★ 不得由 references.length === 0 推导完整（空引用也可能来自枚举失败）。
+      if (verdict.eligible === true) {
+        if (verdict.referenceSourcesComplete === true) return { code: '', detail: '' };
+        return {
+          code: 'reference-sources-incomplete',
+          detail: (verdict.reason ? String(verdict.reason) + '；' : '') + '引用来源无法完整确认（已保留）'
+        };
+      }
       if (Array.isArray(verdict.latestWorkIds) && verdict.latestWorkIds.length) {
         const ids = verdict.latestWorkIds.map((id) => String(id));
         // 公众号草稿的成品视频映射同样以 finalVideo:<owner> 形式登记（owner 以 draft_ 开头）

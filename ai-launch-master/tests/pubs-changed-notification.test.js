@@ -6,7 +6,7 @@
 //   N3  _planPubUpsert 所在事务**提交成功之后**才发通知
 //   N4  _planPubUpsert 所在事务**回滚**时不发通知
 //   N5  deletePubs() 成功后发出通知
-//   N6  deleteWork() 级联删除成功后发出通知
+//   N6  deleteWork() **不再级联删除**发布记录（U-A 裁定 U-1 / Q1）⇒ 记录保留、不发通知
 //   N7  renderer 收到通知后更新 state.pubLog（走 listPubs 重新读取）
 //   N8  连续通知不会被**旧查询**结果覆盖
 //   N9  手动标记写入失败时不保留虚假的内存记录，并向用户显示失败
@@ -203,18 +203,32 @@ describe('发布记录变更通知 · 存储层', () => {
     } finally { w.off(); }
   });
 
-  it('N6 deleteWork() 级联删除发布记录成功后发出通知', () => {
+  // P0-2（U-A 裁定 U-1 / Q1）：删除作品**不再级联删除**发布记录。
+  //   ⇒ 发布记录集合没有变化 ⇒ **不**发 pubs:changed 通知
+  //   （通知语义是「发布记录变了，请重新读取」；没变就不该打扰 renderer）。
+  it('N6 deleteWork() 不级联删除发布记录，因此不发通知且记录保留', () => {
     const { mod, store } = newStore();
     H.seedWork(store, 'w1', '作品一');
     store.addPub({
       work_id: 'w1', platform: 'GitHub', platform_id: 'github',
       status: 'ok', title: 'v1', pub_key: 'gh|w1|1'
     });
+    const before = store.listPubs().length;
+    expect(before).toBe(1);
     const w = watch(mod);
     try {
       store.deleteWork('w1');
-      expect(w.count()).toBe(1);
-      expect(store.listPubs().length).toBe(0);
+      // ★ 作品已删
+      expect(store.listWorks().length).toBe(0);
+      // ★ 历史发布记录仍在，且字段未变
+      expect(store.listPubs().length).toBe(1);
+      const row = store.listPubs()[0];
+      expect(row.work_id).toBe('w1');
+      expect(row.title).toBe('v1');
+      expect(row.pub_key).toBe('gh|w1|1');
+      expect(row.status).toBe('ok');
+      // ★ 发布记录集合未变化 ⇒ 不发通知
+      expect(w.count()).toBe(0);
     } finally { w.off(); }
   });
 

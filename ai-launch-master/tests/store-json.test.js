@@ -196,7 +196,9 @@ describe('Store JSON 兜底 · Pubs + 级联删除', () => {
     expect(titles).toContain('second');
   });
 
-  it('deleteWork 应级联清除 pubs（JSON 模式）', () => {
+  // P0-2（U-A 裁定 U-1 / Q1）：删除作品**不得**级联删除历史发布记录。
+  //   发布历史独立于作品生命周期 —— 作品删了，记录仍在，work_id 原值不动。
+  it('deleteWork 不得级联清除 pubs（JSON 模式）—— 历史发布记录必须保留', () => {
     const s = new Store(dbPath);
     s.saveWork({ id: 'w1', name: 'A' });
     s.addPub({ work_id: 'w1', platform: 'GitHub', title: 't1' });
@@ -206,14 +208,27 @@ describe('Store JSON 兜底 · Pubs + 级联删除', () => {
 
     s.deleteWork('w1');
 
+    // 作品本身照常删除
     expect(s.listWorks()).toHaveLength(1);
+    expect(s.listWorks()[0].id).toBe('w2');
+
+    // ★ 历史发布记录**全部保留**（w1 的 2 条 + w2 的 1 条 = 3 条）
     const pubs = s.listPubs();
-    expect(pubs).toHaveLength(1);
-    expect(pubs[0].work_id).toBe('w2');
-    // 持久化到 jsonFile 后也应体现级联
+    expect(pubs).toHaveLength(3);
+    const titles = pubs.map((p) => p.title).sort();
+    expect(titles).toContain('t1');
+    expect(titles).toContain('t2');
+    expect(titles).toContain('t3');
+    // w1 的记录 work_id 原值保留（只是指向一个已不存在的作品）
+    const w1pubs = pubs.filter((p) => p.work_id === 'w1');
+    expect(w1pubs).toHaveLength(2);
+    // 其它作品的记录完全不受影响
+    expect(pubs.filter((p) => p.work_id === 'w2')).toHaveLength(1);
+
+    // 持久化到 jsonFile 后同样体现「记录保留」
     const data = JSON.parse(fs.readFileSync(jsonFile, 'utf8'));
     expect(data.works).toHaveLength(1);
-    expect(data.pubs).toHaveLength(1);
+    expect(data.pubs).toHaveLength(3);
   });
 });
 
@@ -325,4 +340,438 @@ describe('Store JSON 兜底 · 持久化往返', () => {
     // 含换行和缩进（pretty-printed）
     expect(raw).toMatch(/\n\s{2}"settings"/);
   });
+});
+
+// ===========================================================================
+// S3-R4 · JSON 原子落盘故障注入测试（J-1 ～ J-6）
+//   规格来源：REVISION-GPT-RULINGS-005 §8.3.7。
+//   ★ 故障注入方式：在**测试内**替换 fs 模块对象的相关方法（store.js 顶层
+//     `const fs = require('fs')` 捕获的是**同一个模块对象引用**，
+//     因此对 fs.writeSync / fs.renameSync 等的替换会被 store.js 立即看到）。
+//   ★ 绝不依赖真实磁盘满 / 真实权限拒绝。
+//   ★ 本组验证的是**注入故障下的失败语义与磁盘未变保证**，
+//     **不覆盖** rename 原子性 / 断电持久性 / 强杀恢复。
+// ===========================================================================
+
+describe('Store JSON 兜底 · S3-R4 原子落盘故障注入（J-1 ～ J-6）', () => {
+
+  // 在真实 fs 方法之上做一次性替换，测试结束必还原。
+  //   ★ patch 函数内部需要调用**原始** fs 方法时，通过 this.orig 取回，避免自递归。
+  function withFsPatch(patch, fn) {
+    const saved = {};
+    Object.keys(patch).forEach((k) => {
+      saved[k] = fs[k];
+      const orig = fs[k];
+      fs[k] = function () {
+        const args = Array.prototype.slice.call(arguments);
+        return patch[k].apply({ orig: orig, fs: fs }, args);
+      };
+    });
+    try {
+      return fn();
+    } finally {
+      Object.keys(saved).forEach((k) => { fs[k] = saved[k]; });
+    }
+  }
+
+  // 列出目录下的临时/备份残留文件（.tmp-* / .bak-*）
+  function listResidue(dir) {
+    return fs.readdirSync(dir).filter(n => /\.tmp-|\.bak-/.test(n)).sort();
+  }
+
+  // 构造一个 JSON 模式 store + 一个合法草稿归属 + 一个合法阶段
+  function seedStage(s) {
+    return {
+      id: 'ps_j1',
+      title: 'J 组阶段',
+      desc: 'd',
+      scheduledAt: '2030-01-01T00:00:00.000Z',
+      autoPublish: false,
+      platforms: ['github'],
+      copy: {}
+    };
+  }
+
+  // J-1 · 临时文件写入失败（F-5 / F-6）=> 目标文件逐字节未变
+  it('J-1 临时文件写入失败 => 目标文件未改动，错误码 PLAN_PERSIST_FAILED，临时文件已清理', () => {
+    const s = new Store(dbPath);
+    const owner = 'draft_j1';
+    // 先成功落一次盘，得到一个已知内容的目标文件
+    s.savePlanStages(owner, [seedStage(s)]);
+    const before = fs.readFileSync(jsonFile);
+    expect(before.length).toBeGreaterThan(0);
+
+    let err = null;
+    withFsPatch({
+      writeSync: function () { const e = new Error('ENOSPC: no space left on device'); e.code = 'ENOSPC'; throw e; }
+    }, function () {
+      try {
+        s.savePlanStages(owner, [Object.assign({}, seedStage(s), { title: '改写标题' })]);
+      } catch (e) { err = e; }
+    });
+
+    expect(err).toBeTruthy();
+    expect(err.code).toBe('PLAN_PERSIST_FAILED');
+    // 目标文件逐字节未变
+    const after = fs.readFileSync(jsonFile);
+    expect(Buffer.compare(before, after)).toBe(0);
+    // 临时文件已清理（无 .tmp-* 残留）
+    expect(listResidue(tmpDir).filter(n => /\.tmp-/.test(n))).toEqual([]);
+  });
+
+  // J-2 · 临时文件回读校验失败（F-7）=> 目标文件未改动
+  it('J-2 临时文件回读校验失败 => 目标文件未改动，错误码 PLAN_PERSIST_FAILED', () => {
+    const s = new Store(dbPath);
+    const owner = 'draft_j2';
+    s.savePlanStages(owner, [seedStage(s)]);
+    const before = fs.readFileSync(jsonFile);
+
+    // 注入：写完后让回读拿到「半截内容」=> 字节数不符 => 校验失败
+    const origWrite = fs.writeSync;
+    let err = null;
+    withFsPatch({
+      writeSync: function (fd, data) {
+        // 只写一半字节到临时文件（其余字节留给回读校验发现不一致）
+        const buf = Buffer.from(String(data), 'utf8');
+        return origWrite.call(fs, fd, buf.slice(0, Math.max(1, Math.floor(buf.length / 2))), 0, undefined);
+      }
+    }, function () {
+      try {
+        s.savePlanStages(owner, [Object.assign({}, seedStage(s), { title: '半截' })]);
+      } catch (e) { err = e; }
+    });
+
+    expect(err).toBeTruthy();
+    expect(err.code).toBe('PLAN_PERSIST_FAILED');
+    expect(String(err.message)).toContain('校验失败');
+    const after = fs.readFileSync(jsonFile);
+    expect(Buffer.compare(before, after)).toBe(0);
+    expect(listResidue(tmpDir).filter(n => /\.tmp-/.test(n))).toEqual([]);
+  });
+
+  // J-3 · 替换失败且旧件成功改回（F-10）=> 内容逐字节一致，错误码 PLAN_PERSIST_FAILED
+  it('J-3 替换失败且旧件成功改回 => 目标文件内容逐字节未变，错误码 PLAN_PERSIST_FAILED（非 DISK_UNCERTAIN）', () => {
+    const s = new Store(dbPath);
+    const owner = 'draft_j3';
+    s.savePlanStages(owner, [seedStage(s)]);
+    const before = fs.readFileSync(jsonFile);
+
+    let err = null;
+    withFsPatch({
+      renameSync: function (a, b) {
+        const src = String(a);
+        const dst = String(b);
+        // 只让步骤 4 的第一次「临时文件 -> 目标」失败
+        // （回滚用的「备份 -> 目标」必须放行，否则旧件无法改回）
+        if (dst === jsonFile && /\.tmp-/.test(src)) {
+          const e = new Error('EPERM: operation not permitted, rename'); e.code = 'EPERM'; throw e;
+        }
+        return this.orig.call(fs, a, b);
+      }
+    }, function () {
+      try {
+        s.savePlanStages(owner, [Object.assign({}, seedStage(s), { title: '替换失败' })]);
+      } catch (e) { err = e; }
+    });
+
+    expect(err).toBeTruthy();
+    expect(err.code).toBe('PLAN_PERSIST_FAILED');
+    expect(err.code).not.toBe('PLAN_PERSIST_DISK_UNCERTAIN');
+    const after = fs.readFileSync(jsonFile);
+    expect(Buffer.compare(before, after)).toBe(0);
+    // 旧件已改回原位 => 无 .bak-* 残留
+    expect(listResidue(tmpDir).filter(n => /\.bak-/.test(n))).toEqual([]);
+  });
+
+  // J-4 · 替换失败且旧件未能改回（F-11）=> 必须报「磁盘状态无法保证」
+  it('J-4 替换失败且旧件未能改回 => 报 PLAN_PERSIST_DISK_UNCERTAIN，错误信息含备份绝对路径，备份仍存在', () => {
+    const s = new Store(dbPath);
+    const owner = 'draft_j4';
+    s.savePlanStages(owner, [seedStage(s)]);
+
+    let err = null;
+    withFsPatch({
+      renameSync: function (a, b) {
+        const src = String(a);
+        const dst = String(b);
+        // 步骤 4「临时文件 -> 目标」失败
+        if (dst === jsonFile && /\.tmp-/.test(src)) {
+          const e = new Error('EPERM: rename to target failed'); e.code = 'EPERM'; throw e;
+        }
+        // 步骤 4 的回滚「备份 -> 目标」也失败 => 旧件无法改回
+        if (dst === jsonFile && /\.bak-/.test(src)) {
+          const e = new Error('EPERM: restore backup failed'); e.code = 'EPERM'; throw e;
+        }
+        // 其余（步骤 3 备份：目标 -> .bak-*）放行 —— 必须调用**原始**方法，避免自递归
+        return this.orig.call(fs, a, b);
+      }
+    }, function () {
+      try {
+        s.savePlanStages(owner, [Object.assign({}, seedStage(s), { title: '无法恢复' })]);
+      } catch (e) { err = e; }
+    });
+
+    expect(err).toBeTruthy();
+    expect(err.code).toBe('PLAN_PERSIST_DISK_UNCERTAIN');
+    // 错误信息包含备份文件的**绝对路径**
+    expect(typeof err.backupPath).toBe('string');
+    expect(path.isAbsolute(err.backupPath)).toBe(true);
+    expect(String(err.message)).toContain(err.backupPath);
+    // ★ 备份文件**仍存在**（不得删除唯一可恢复副本）
+    expect(fs.existsSync(err.backupPath)).toBe(true);
+  });
+
+  // J-5 · 成功路径：落盘后目标文件可解析且等于新内容，无 .tmp-* 残留
+  it('J-5 成功路径 => 目标文件可解析、内容等于新提交、无 .tmp-* / .bak-* 残留', () => {
+    const s = new Store(dbPath);
+    const owner = 'draft_j5';
+    const res = s.savePlanStages(owner, [seedStage(s)]);
+    expect(res.ok).toBe(true);
+
+    const raw = fs.readFileSync(jsonFile, 'utf8');
+    const parsed = JSON.parse(raw);
+    expect(Array.isArray(parsed.plan_stages)).toBe(true);
+    const row = parsed.plan_stages.filter(x => x && String(x.work_id) === owner)[0];
+    expect(row).toBeTruthy();
+    expect(String(row.title)).toBe('J 组阶段');
+    // JSON 兜底模式下 copy 以**对象**形态落盘（store.js:2151 `copy: s.copy || {}`）
+    expect(row.copy).toEqual({});
+    // 读回接口（_planStageOut -> _planParseJson）也必须给出同一结果
+    expect(s.listPlanStages(owner)[0].copy).toEqual({});
+    // 无残留
+    expect(listResidue(tmpDir)).toEqual([]);
+  });
+
+  // J-6 · JSON 兜底模式的整体替换语义未回归
+  it('J-6 JSON 兜底模式整体替换语义未回归 => 阶段增/改/删与任务同步', () => {
+    const s = new Store(dbPath);
+    const owner = 'draft_j6';
+    // 初次提交：两个阶段
+    s.savePlanStages(owner, [
+      Object.assign({}, seedStage(s), { id: 'ps_a', title: 'A' }),
+      Object.assign({}, seedStage(s), { id: 'ps_b', title: 'B' })
+    ]);
+    let parsed = JSON.parse(fs.readFileSync(jsonFile, 'utf8'));
+    expect(parsed.plan_stages.filter(x => x && String(x.work_id) === owner)).toHaveLength(2);
+
+    // 改写：ps_a 改标题，ps_b 删除（未出现在入参 => 删除）
+    s.savePlanStages(owner, [
+      Object.assign({}, seedStage(s), { id: 'ps_a', title: 'A-改写' })
+    ]);
+    parsed = JSON.parse(fs.readFileSync(jsonFile, 'utf8'));
+    const rows = parsed.plan_stages.filter(x => x && String(x.work_id) === owner);
+    expect(rows).toHaveLength(1);
+    expect(String(rows[0].title)).toBe('A-改写');
+
+    // 再次构造 store（模拟重启）=> 落库结果一致
+    const s2 = new Store(dbPath);
+    const out = s2.listPlanStages(owner);
+    expect(out).toHaveLength(1);
+    expect(String(out[0].title)).toBe('A-改写');
+  });
+
+});
+
+// ===========================================================================
+// S3-C2 · JSON 模式强杀恢复（JSON 兜底模式 · plan_stages 保存路径）
+//   规格来源：本轮实施目标（JSON 模式下保存 plan_stages 时的强杀恢复问题）。
+//
+//   ★ 测试手法：**真实子进程**在精确的文件操作边界被 SIGKILL，
+//     再用**新的 store 实例**（父进程内）执行"重启读取"。
+//     子进程脚本见 tests/fixtures/json-kill-helper.js。
+//   ★ 专用临时目录：每个用例独立的 os.tmpdir() 子目录；
+//     **绝不**访问真实 userData / 生产数据库 / Keytar / OAuth / 用户文件。
+//   ★ 本组验证的是**进程级强杀后的恢复语义**，
+//     **不覆盖**断电持久性 / rename 原子性 / 硬件故障。
+// ===========================================================================
+
+describe('Store JSON 兜底 · S3-C2 强杀恢复（C2-1 ～ C2-6）', () => {
+
+  const HELPER = path.resolve(__dirname, 'fixtures', 'json-kill-helper.js');
+
+  // 在**专用临时目录**里跑子进程脚本，返回 { code, stdout, stderr }。
+  //   ★ 子进程只操作传入的临时目录，绝不触碰真实数据目录。
+  function runHelper(mode, dir) {
+    const res = require('child_process').spawnSync(
+      process.execPath, [HELPER, mode, dir],
+      { encoding: 'utf8', timeout: 20000 }
+    );
+    return { code: res.status, stdout: String(res.stdout || ''), stderr: String(res.stderr || '') };
+  }
+
+  // 列出目录下的临时/备份残留（.tmp-* / .bak-*）
+  function residue(dir) {
+    return fs.readdirSync(dir).filter(n => /\.tmp-|\.bak-/.test(n)).sort();
+  }
+
+  // 读取目录下的正式 JSON 文件
+  function readPrimary(dir) {
+    const f = path.join(dir, 'ai-launch-master-data.json');
+    if (!fs.existsSync(f)) return null;
+    return JSON.parse(fs.readFileSync(f, 'utf8'));
+  }
+
+  // 取某 owner 的阶段标题列表（按存储层读接口）
+  function titles(store, owner) {
+    return store.listPlanStages(owner).map(s => String(s.title));
+  }
+
+  // C2-1 · 强杀发生在"旧文件已改名为备份、临时文件尚未成为正式文件"之后
+  //        => 重启后**从备份恢复旧计划**（备份优先于临时文件）。
+  it('C2-1 旧文件已备份、新文件未上位时被杀 => 重启从 .bak-* 恢复旧计划', () => {
+    const dir = path.join(tmpDir, 'c2-1');
+    fs.mkdirSync(dir, { recursive: true });
+    const run = runHelper('kill-after-backup', dir);
+    // 子进程被 SIGKILL => 非 0 退出码（Windows 上为 1）
+    expect(run.code).not.toBe(0);
+    // 强杀现场：正式文件**缺失**，备份与临时文件都在
+    expect(fs.existsSync(path.join(dir, 'ai-launch-master-data.json'))).toBe(false);
+    expect(residue(dir).length).toBeGreaterThan(0);
+
+    // 重启读取（新 store 实例）
+    const s2 = new Store(path.join(dir, 'kill.db'));
+    expect(s2.mode).toBe('json');
+    expect(s2.jsonRecovery.ok).toBe(true);
+    expect(s2.jsonRecovery.source).toBe('backup');
+    // 恢复的是**旧计划**（备份里的内容），不是临时文件里的新计划
+    expect(titles(s2, 'draft_kill')).toEqual(['旧计划']);
+    // 恢复成功 => 允许继续写入
+    expect(s2.jsonWritable).toBe(true);
+    // ★ 保守起见：遗留的备份 / 临时文件**不被自动删除**（保留现场供诊断）
+    expect(residue(dir).length).toBeGreaterThan(0);
+  });
+
+  // C2-2 · 强杀发生在"新文件已成为正式文件、旧备份尚未清理"之后
+  //        => 重启后**保留新计划**，不被旧备份覆盖。
+  it('C2-2 新文件已上位、旧备份未清理时被杀 => 重启保留新计划（不被旧备份覆盖）', () => {
+    const dir = path.join(tmpDir, 'c2-2');
+    fs.mkdirSync(dir, { recursive: true });
+    const run = runHelper('kill-after-promote', dir);
+    expect(run.code).not.toBe(0);
+    // 强杀现场：正式文件已是**新内容**，旧备份仍在
+    expect(readPrimary(dir)).toBeTruthy();
+    expect(residue(dir).filter(n => /\.bak-/.test(n)).length).toBeGreaterThan(0);
+
+    const s2 = new Store(path.join(dir, 'kill.db'));
+    expect(s2.jsonRecovery.ok).toBe(true);
+    // ★ 正式文件有效 => **必须**优先使用正式文件（来源 = primary）
+    expect(s2.jsonRecovery.source).toBe('primary');
+    expect(titles(s2, 'draft_kill')).toEqual(['新计划']);
+  });
+
+  // C2-3 · 首次创建计划文件时强杀（临时文件已完整写入，正式文件尚未上位）
+  //        => 重启能从**完整临时文件**恢复。
+  it('C2-3 首次创建时被杀（仅有完整 .tmp-*）=> 重启从 .tmp-* 恢复计划', () => {
+    const dir = path.join(tmpDir, 'c2-3');
+    fs.mkdirSync(dir, { recursive: true });
+    const run = runHelper('kill-first-create-before-promote', dir);
+    expect(run.code).not.toBe(0);
+    expect(fs.existsSync(path.join(dir, 'ai-launch-master-data.json'))).toBe(false);
+    expect(residue(dir).filter(n => /\.tmp-/.test(n)).length).toBe(1);
+
+    const s2 = new Store(path.join(dir, 'kill.db'));
+    expect(s2.jsonRecovery.ok).toBe(true);
+    expect(s2.jsonRecovery.source).toBe('temp');
+    expect(titles(s2, 'draft_kill')).toEqual(['首次计划']);
+  });
+
+  // C2-4 · 不完整 / 无效的临时文件**不得**被采用
+  //        => 恢复失败：明确报错，保留现场，禁止写入。
+  it('C2-4 不完整临时文件不得被采用 => 明确报错、保留现场、禁止写入', () => {
+    const dir = path.join(tmpDir, 'c2-4');
+    fs.mkdirSync(dir, { recursive: true });
+    const run = runHelper('kill-first-create-partial', dir);
+    expect(run.code).not.toBe(0);
+    // 现场：只有一个半截的 .tmp-*，没有正式文件
+    expect(fs.existsSync(path.join(dir, 'ai-launch-master-data.json'))).toBe(false);
+    const before = fs.readdirSync(dir).sort();
+    expect(before.filter(n => /\.tmp-/.test(n)).length).toBe(1);
+
+    const s2 = new Store(path.join(dir, 'kill.db'));
+    // ★ 恢复失败：不得静默返回空结构后继续当空数据
+    expect(s2.jsonRecovery.ok).toBe(false);
+    expect(String(s2.jsonRecovery.error)).toMatch(/无法恢复/);
+    expect(String(s2.initError)).toMatch(/无法恢复/);
+    expect(s2.jsonWritable).toBe(false);
+    // ★ 不得返回空计划当作"正常"
+    expect(titles(s2, 'draft_kill')).toEqual([]);
+    // ★ 全部原文件与候选文件**保留**（现场未被覆盖）
+    expect(fs.readdirSync(dir).sort()).toEqual(before);
+    // ★ 后续写入必须被拒绝（否则空数据会覆盖现场）
+    let err = null;
+    try { s2.savePlanStages('draft_kill', [{ id: 'ps_x', title: 'X', desc: '', scheduledAt: '2030-01-01T00:00:00.000Z', autoPublish: false, platforms: ['github'], copy: {} }]); }
+    catch (e) { err = e; }
+    expect(err).toBeTruthy();
+    expect(err.code).toBe('JSON_RECOVERY_FAILED');
+    // 现场仍未被覆盖
+    expect(fs.readdirSync(dir).sort()).toEqual(before);
+  });
+
+  // C2-5 · 正式文件损坏但备份有效 => 恢复备份，且**保留损坏文件**以便诊断。
+  it('C2-5 正式文件损坏 + 备份有效 => 恢复备份，损坏文件保留', () => {
+    const dir = path.join(tmpDir, 'c2-5');
+    fs.mkdirSync(dir, { recursive: true });
+    const run = runHelper('kill-after-backup', dir);
+    expect(run.code).not.toBe(0);
+    const primary = path.join(dir, 'ai-launch-master-data.json');
+    const bak = residue(dir).filter(n => /\.bak-/.test(n)).map(n => path.join(dir, n))[0];
+    expect(bak).toBeTruthy();
+    // 制造"正式文件损坏"现场（模拟正式文件被写坏）
+    fs.writeFileSync(primary, '{ this is not valid json ');
+    const corruptBytes = fs.readFileSync(primary);
+
+    const s2 = new Store(path.join(dir, 'kill.db'));
+    expect(s2.jsonRecovery.ok).toBe(true);
+    expect(s2.jsonRecovery.source).toBe('backup');
+    expect(titles(s2, 'draft_kill')).toEqual(['旧计划']);
+    // ★ 损坏的正式文件**逐字节保留**（便于人工诊断）
+    expect(fs.existsSync(primary)).toBe(true);
+    expect(Buffer.compare(fs.readFileSync(primary), corruptBytes)).toBe(0);
+    // 备份同样保留（保守起见不自动清理）
+    expect(fs.existsSync(bak)).toBe(true);
+  });
+
+  // C2-6 · 恢复逻辑**重复运行安全**
+  //        · 已有有效正式文件时再次启动 => 结果不变（不被遗留备份覆盖）。
+  //        · 同一份现场反复重启 => 恢复结果一致。
+  it('C2-6 恢复重复运行安全 => 有效正式文件下多次启动结果不变', () => {
+    const dir = path.join(tmpDir, 'c2-6');
+    fs.mkdirSync(dir, { recursive: true });
+    const run = runHelper('kill-after-promote', dir);
+    expect(run.code).not.toBe(0);
+
+    const s2 = new Store(path.join(dir, 'kill.db'));
+    const s3 = new Store(path.join(dir, 'kill.db'));
+    const s4 = new Store(path.join(dir, 'kill.db'));
+    // 三次重启：来源恒为 primary（旧备份**不得**覆盖有效的新文件）
+    expect(s2.jsonRecovery.source).toBe('primary');
+    expect(s3.jsonRecovery.source).toBe('primary');
+    expect(s4.jsonRecovery.source).toBe('primary');
+    expect(titles(s2, 'draft_kill')).toEqual(['新计划']);
+    expect(titles(s3, 'draft_kill')).toEqual(['新计划']);
+    expect(titles(s4, 'draft_kill')).toEqual(['新计划']);
+    // 正式文件内容未被这些启动改动
+    expect(String(readPrimary(dir).plan_stages[0].title)).toBe('新计划');
+    // 遗留备份仍保留
+    expect(residue(dir).filter(n => /\.bak-/.test(n)).length).toBeGreaterThan(0);
+  });
+
+  // C2-7 · 恢复过程本身可重复：同一份"只剩备份"的现场，多次重启都恢复同一结果。
+  it('C2-7 只有备份的现场反复重启 => 每次都恢复出同一份计划', () => {
+    const dir = path.join(tmpDir, 'c2-7');
+    fs.mkdirSync(dir, { recursive: true });
+    const run = runHelper('kill-after-backup', dir);
+    expect(run.code).not.toBe(0);
+    const namesBefore = fs.readdirSync(dir).sort();
+
+    const a = new Store(path.join(dir, 'kill.db'));
+    const b = new Store(path.join(dir, 'kill.db'));
+    expect(a.jsonRecovery.source).toBe('backup');
+    expect(b.jsonRecovery.source).toBe('backup');
+    expect(titles(a, 'draft_kill')).toEqual(['旧计划']);
+    expect(titles(b, 'draft_kill')).toEqual(['旧计划']);
+    // ★ 恢复**只读**：现场文件集合不变（可重复恢复）
+    expect(fs.readdirSync(dir).sort()).toEqual(namesBefore);
+  });
+
 });
