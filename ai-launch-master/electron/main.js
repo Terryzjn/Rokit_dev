@@ -34,6 +34,13 @@ const { registerPlanIpc } = require('./plan-ipc');
 const { registerOauthIpc } = require('./oauth-ipc');
 const { registerWechatCredentialsIpc } = require('./wechat-credentials-ipc');
 const { registerSecretsIpc } = require('./secrets-ipc');
+// v1.30（ROKIT-STAGE3-DESKTOP-ACCOUNT-INTEGRATION-001）：Rokit 账号体系接入。
+//   账号令牌（Access / Refresh Token）只以 Electron safeStorage 密文存本机，
+//   解密只在 Main 内进行；Renderer 拿不到任何凭据，只有「登录状态 / 账号信息」。
+//   与公众号凭据（上面的 wechatCredentialStore）是**两个独立槽位**，语义不混淆。
+const accountCredentialStore = require('./account-credential-store');
+const accountSession = require('./account-session');
+const { registerAccountIpc } = require('./account-ipc');
 const { registerSettingsIpc } = require('./settings-ipc');
 const recorder = require('./recorder');
 const video = require('./video');
@@ -1801,6 +1808,24 @@ registerWechatCredentialsIpc(ipcMain, {
   directWechatRead: _directWechatRead,
   secretKeys: WECHAT_SECRET_KEYS
 });
+// v1.30（Rokit 账号接入）：注册 account:* IPC 通道。
+//   Renderer 只能表达意图（申请验证码 / 注册 / 登录 / 退出 / 查询状态），
+//   **拿不到** Access Token / Refresh Token —— 没有任何 load 类通道。
+registerAccountIpc(ipcMain, {
+  session: accountSession,
+  credentialStore: accountCredentialStore
+});
+
+// 账号会话状态变化 → 转发给 Renderer（**只含非凭据字段**）。
+//   会话失效 / 被吊销 / 账号被禁用时，Renderer 据此提示用户重新登录。
+accountSession.onStatusChange((view) => {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
+      mainWindow.webContents.send('account:status-changed', view);
+    }
+  } catch (_e) { /* 主窗口可能已关闭 */ }
+});
+
 
 ipcMain.handle('wechat:draft-create', async (_e, payload) => {
   // v1.2：与 credentials-status/load 同一份直读路径，保证状态显示与实际调用使用完全相同的凭据
@@ -6654,6 +6679,9 @@ app.whenReady().then(() => {
   } catch (_e) { /* 检测失败不影响启动 */ }
   store = new Store(path.join(app.getPath('userData'), 'ai-launch-master.db'));
   stageMark('store-init');
+  // v1.30（ROKIT-STAGE3-DESKTOP-ACCOUNT-INTEGRATION-001）：把 store 注入账号模块。
+  //   账号令牌密文与设备 ID 都落在 settings_kv（**独立 key**，不与公众号凭据混淆）。
+  try { accountCredentialStore.setStore(store); } catch (_e) {}
 
   // ---------- 发布记录变更通知 → renderer ----------
   // 存储层只在**数据真正落库之后**才发出 pubs:changed 信号（信号本身不含记录内容），
@@ -6857,6 +6885,26 @@ app.whenReady().then(() => {
   catch (_e) { logger.warn('[ai-demo] IPC 注册失败', { error: String(_e && _e.message || _e) }); }
   createWindow();
   stageMark('window-created');
+  // v1.30（Rokit 账号接入）：恢复上次登录状态。
+  //   · 应用启动后读本机 safeStorage 密文凭据 → 向服务端确认会话是否仍有效；
+  //   · 会话已失效（过期 / 被吊销 / 账号被禁用）⇒ 清除本地凭据并提示重新登录；
+  //   · **平台未启动 / 不可达 ⇒ 保留本地凭据**，不把用户登出（本地功能不受影响）。
+  //   ★ 账号**不是**启动的强制条件：本段完全不影响应用可用性。
+  try {
+    accountSession.restoreSession().then(function (r) {
+      try {
+        logger.info('[account] session restore', {
+          signedIn: !!(r && r.signedIn),
+          restored: !!(r && r.restored),
+          serviceUnavailable: !!(r && r.serviceUnavailable)
+        });
+      } catch (_e) {}
+    }).catch(function (e) {
+      try { logger.warn('[account] session restore failed', { error: String((e && e.message) || e) }); } catch (_e) {}
+    });
+  } catch (e) {
+    try { logger.warn('[account] session restore failed', { error: String((e && e.message) || e) }); } catch (_e) {}
+  }
   // attachWindowControls 已在 createWindow() 内部挂载（避免 macOS activate 新窗口漏挂）
 
   // v1.5：应用启动后自动跑一次主推队列选择

@@ -306,6 +306,9 @@
   /* v1.21: 线上配音配置的连接 / 生成状态徽章（与公众号连通性测试共用） */
   .cfg-pat-hint.bad{color:var(--danger);font-weight:600}
   .cfg-pat-hint.validating{color:var(--primary-dark);font-weight:600}
+  .cfg-pat-hint.warn{color:#b8860b;font-weight:600}
+  /* v1.30: Rokit 账号区 —— 权限代码小标签 */
+  .cfg-chip{display:inline-block;padding:2px 8px;border:1px solid var(--line);border-radius:999px;font-size:11.5px;color:var(--muted);background:var(--bg)}
 
   .rocket-bar{margin:12px 0;padding:12px 14px;border:1px solid #BFE0DC;border-radius:12px;background:#EFF9F7}
 
@@ -1659,6 +1662,9 @@
 <script src="renderer-utils/format.js"></script>
 <script src="renderer-utils/dashboard-view.js"></script>
 <script src="renderer-utils/works-stats.js"></script>
+<!-- v1.30（Rokit 账号接入）：账号面板逻辑独立成文件，避免继续膨胀 index.html。
+     加载顺序无要求（不依赖 esc()）。 -->
+<script src="renderer-utils/account-panel.js"></script>
 
 </head>
 
@@ -2290,6 +2296,7 @@
         <button class="cfg-nav-item" data-section="cfg-sec-github" onclick="cfgNavJump('cfg-sec-github')"><span class="ni-icon">🐙</span><span class="ni-text"><div class="ni-title">GitHub 发布</div><div class="ni-sub">Token · 发布仓库</div></span></button>
         <button class="cfg-nav-item" data-section="cfg-sec-youtube" onclick="cfgNavJump('cfg-sec-youtube')"><span class="ni-icon">▶️</span><span class="ni-text"><div class="ni-title">YouTube 发布</div><div class="ni-sub">Google 官方授权</div></span></button>
         <button class="cfg-nav-item" data-section="cfg-sec-wechat" onclick="cfgNavJump('cfg-sec-wechat')"><span class="ni-icon">微</span><span class="ni-text"><div class="ni-title">公众号草稿</div><div class="ni-sub">官方草稿箱 API</div></span></button>
+        <button class="cfg-nav-item" data-section="cfg-sec-account" onclick="cfgNavJump('cfg-sec-account')"><span class="ni-icon">👤</span><span class="ni-text"><div class="ni-title">Rokit 账号</div><div class="ni-sub">登录 · 注册 · 账号信息</div></span></button>
         <button class="cfg-nav-item" data-section="cfg-sec-theme" onclick="cfgNavJump('cfg-sec-theme')"><span class="ni-icon">🎨</span><span class="ni-text"><div class="ni-title">主题与显示</div><div class="ni-sub">明/暗主题与字号</div></span></button>
         <button class="cfg-nav-item" data-section="cfg-sec-cache" onclick="cfgNavJump('cfg-sec-cache')"><span class="ni-icon">🧹</span><span class="ni-text"><div class="ni-title">视频缓存管理</div><div class="ni-sub">录屏 · 合成成品</div></span></button>
       </aside>
@@ -2367,6 +2374,73 @@
         </div>
 
         <div class="cfg-section" id="cfg-sec-wechat" data-section="cfg-sec-wechat">
+        <div class="cfg-section" id="cfg-sec-account" data-section="cfg-sec-account">
+
+          <div class="cfg-title" style="font-weight:700;font-size:13.5px;margin:8px 0 4px">👤 Rokit 账号</div>
+
+          <div class="msub">Rokit 账号用于身份识别与功能授权。<b>登录是可选的</b> —— 未登录时，创作、作品管理、素材管理等本地功能全部照常可用。账号令牌经系统级加密后只保存在本机，不会上传作品、素材或第三方平台凭据。</div>
+
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:10px 0 4px">
+            <span id="cfgAccountStatus" class="cfg-pat-hint">检查登录状态…</span>
+            <span id="cfgAccountBusy" class="cfg-pat-hint"></span>
+          </div>
+
+          <div id="cfgAccountService" class="cfg-pat-hint"></div>
+          <div id="cfgAccountEncWarn" class="cfg-pat-hint"></div>
+
+          <!-- 未登录：登录 / 注册 -->
+          <div id="cfgAccountSignedOut" style="display:none">
+            <div style="display:flex;gap:8px;align-items:center;margin:10px 0 6px">
+              <button type="button" class="btn sm" id="cfgAccountTabLogin" data-mode="login">登录</button>
+              <button type="button" class="btn ghost sm" id="cfgAccountTabRegister" data-mode="register">注册新账号</button>
+              <span id="cfgAccountModeHint" class="cfg-pat-hint"></span>
+            </div>
+
+            <div class="field"><label>邮箱</label><input id="cfgAccountEmailInput" type="text" placeholder="you@example.com" autocomplete="username" spellcheck="false"/></div>
+
+            <!-- 登录表单 -->
+            <div id="cfgAccountLoginForm">
+              <div class="field"><label>密码</label><input id="cfgAccountPasswordInput" type="password" placeholder="登录密码" autocomplete="current-password"/></div>
+              <div style="display:flex;justify-content:flex-end;gap:8px">
+                <button type="button" class="btn sm" id="cfgAccountLoginBtn">登录</button>
+              </div>
+            </div>
+
+            <!-- 注册表单 -->
+            <div id="cfgAccountRegisterForm" style="display:none">
+              <div class="field"><label>邮箱验证码</label>
+                <div style="display:flex;gap:6px;align-items:center">
+                  <input id="cfgAccountCodeInput" type="text" placeholder="6 位数字验证码" autocomplete="one-time-code" inputmode="numeric" maxlength="6" style="flex:1;padding:9px 11px;border:1px solid var(--line);border-radius:9px;font-size:13.5px"/>
+                  <button type="button" class="btn ghost sm" id="cfgAccountCodeBtn">获取验证码</button>
+                </div>
+              </div>
+              <!-- 注册密码用**独立 id**（与登录密码框不同）—— 同一页面不允许重复 id -->
+              <div class="field"><label>设置密码</label><input id="cfgAccountRegPasswordInput" type="password" placeholder="至少 10 位，含字母与数字" autocomplete="new-password"/></div>
+              <div style="display:flex;justify-content:flex-end;gap:8px">
+                <button type="button" class="btn sm" id="cfgAccountRegisterBtn">注册并登录</button>
+              </div>
+            </div>
+
+            <div id="cfgAccountHint" class="cfg-pat-hint" style="margin-top:8px"></div>
+          </div>
+
+          <!-- 已登录：账号信息 -->
+          <div id="cfgAccountSignedIn" style="display:none">
+            <div style="margin:10px 0 6px">
+              <div style="display:grid;grid-template-columns:auto 1fr;gap:6px 14px;font-size:13px">
+                <div style="color:var(--muted)">邮箱</div><div id="cfgAccountEmail">—</div>
+                <div style="color:var(--muted)">账号 ID</div><div id="cfgAccountId">—</div>
+                <div style="color:var(--muted)">注册时间</div><div id="cfgAccountCreated">—</div>
+                <div style="color:var(--muted)">功能权限</div><div id="cfgAccountPerms" style="display:flex;flex-wrap:wrap;gap:6px"></div>
+              </div>
+            </div>
+            <div style="display:flex;justify-content:flex-end;gap:8px">
+              <button type="button" class="btn ghost sm" id="cfgAccountLogoutBtn">退出登录</button>
+            </div>
+            <div class="cfg-pat-hint" style="margin-top:8px" id="cfgAccountHintSignedIn"></div>
+          </div>
+
+        </div>
 
           <div class="cfg-title" style="font-weight:700;font-size:13.5px;margin:8px 0 4px">微信公众号草稿箱</div>
 
@@ -3332,6 +3406,10 @@
     // v1.21：线上 AI 配音（OpenAI TTS / ElevenLabs TTS）配置面板。
     //   只读 keytar 的「是否已配置」布尔值与非敏感参数，**不发任何线上请求**。
     cfgVoiceRefresh();
+    // v1.30（Rokit 账号接入）：刷新账号登录状态。
+    //   只取「登录状态 / 账号基本信息 / 权限」—— 账号令牌永远不进入渲染层。
+    //   账号服务不可达时**静默降级**（不打断设置页其它分区）。
+    try{ if(window.rokitAccountPanel && typeof window.rokitAccountPanel.refresh==='function') window.rokitAccountPanel.refresh(); }catch(_e){}
 
     // v1.28：视频缓存管理 —— 打开设置页时自动扫描一次（只读，不删除任何文件）
     try{ if(typeof window.cfgCacheScan==='function') window.cfgCacheScan(); }catch(_e){}

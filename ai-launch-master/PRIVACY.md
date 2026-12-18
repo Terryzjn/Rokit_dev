@@ -6,15 +6,29 @@
 
 ## 一、数据本地化承诺
 
-Rokit 是**完全本地运行**的开源桌面应用：
+Rokit 以**本地运行**为核心的开源桌面应用：
 
-- ❌ **没有任何云端账号系统**
 - ❌ **不收集任何遥测 / 崩溃上报 / 使用统计**
 - ❌ **不上传你的作品信息、文案、API Key、录屏文件、GitHub Token**
-- ✅ 所有数据存于你本机的 SQLite 中（路径见下方「数据存储」）
+- ✅ 所有创作数据存于你本机的 SQLite 中（路径见下方「数据存储」）
 - ✅ 敏感凭据（API Key / GitHub Token / YouTube OAuth 凭据）自 v1.5 起存于**操作系统原生凭据管理器**（Windows Credential Manager via DPAPI / macOS Keychain / Linux libsecret）
 
 你可以随时通过删除 `%APPDATA%/Rokit/` 目录来彻底擦除所有数据。
+
+### 一点四、Rokit 账号（可选）
+
+自 v1.30 起，Rokit 提供**可选的账号体系**，用于身份识别与功能授权：
+
+- ✅ **登录是可选的**：不登录时，本地创作、作品管理、素材管理等全部本地功能照常可用。
+- ✅ **Rokit 账号与你已有的发布平台账号完全无关**：抖音 / 小红书 / 公众号 / YouTube / GitHub 等第三方平台的账号密码、AppID / AppSecret、Cookie、Token **仍然只保存在你本机**，**绝不会**发送到 Rokit 账号服务。
+- ✅ **不因注册账号而默认开启任何运营统计**：账号认证所必需的数据，与可选的运营统计数据是分开的；本阶段尚未开启任何统计上报。
+- ⚠️ **会发送到 Rokit 账号服务的数据仅限于**：注册邮箱、密码哈希、账号状态、设备 ID（应用生成的随机 ID）、会话与功能授权信息。
+- ⚠️ **不会发送到 Rokit 账号服务的数据**：作品标题与正文、视频与图片素材、文件路径、本地创作记录、发布记录详情、第三方平台账号与凭据、自定义标签（除非你之后明确同意统计）。
+- ✅ **账号令牌只保存在你本机**：Access Token / Refresh Token 经系统级加密（Electron `safeStorage`）后存入本机数据库，**解密只在 Electron 主进程内进行**；渲染进程无法通过任何 IPC 通道读到令牌明文。
+- ✅ **设备 ID 是应用生成的随机标识**，**不采集硬件序列号**，也**不构造硬件指纹**。
+- ⚠️ **本机阶段使用的是本机模拟邮件通道**：第一阶段尚未接入真实邮件服务，验证码由本机模拟通道返回；正式接入后行为不变。
+
+> ⚠️ **关于联网发布的权限校验**：当前版本完成了账号接入，但**联网发布入口的账号权限校验尚未完成**。在该能力落地前，请勿把「已登录账号」理解为「所有联网发布都已受账号权限保护」。
 
 ## 一点五、BYOK 原则（Bring Your Own Login）
 
@@ -40,7 +54,9 @@ Rokit 在推广渠道场景采用 **BYOK（Bring Your Own Login，自带登录�
 | **API Key（BYOK）** | **OS 凭据管理器**（账号名 `llm-api-key`；v0.x 退路为 SQLite 明文） | **Windows DPAPI / macOS Keychain / Linux libsecret** |
 | **GitHub Token**（可选） | **OS 凭据管理器**（账号名 `oauth-github`，JSON 记录） | **同上** |
 | **YouTube OAuth 凭据**（可选） | **OS 凭据管理器**（账号名 `oauth-youtube`，JSON 记录） | **同上** |
-| 公众号 AppID / AppSecret / 封面素材 ID | **OS 凭据管理器** | **同上** |
+| 公众号 AppID / AppSecret / 封面素材 ID | **本机加密存储**：主存 = `settings_kv` 表 `wechat_credentials`（Electron `safeStorage` 密文）；镜像 = OS 凭据管理器（账号名 `wechat-credentials-blob`，**仅密文**） | **Windows DPAPI / macOS Keychain / Linux libsecret**（`safeStorage`） |
+| Rokit 账号令牌（Access / Refresh Token） | **本机加密存储**：`settings_kv` 表 `rokit_account_credentials`（Electron `safeStorage` 密文）；**无**明文副本，**无**凭据管理器镜像 | **Windows DPAPI / macOS Keychain / Linux libsecret**（`safeStorage`） |
+| Rokit 设备 ID | 本机 `settings_kv` 表 `rokit_device_id` | 明文（应用生成的随机 ID —— 非凭据、非硬件信息） |
 | 作品信息 | `%APPDATA%/Rokit/ai-launch-master.db` 表 `works` | 明文 |
 | 发布记录 | 同上，表 `pubs` | 明文 |
 | 反馈原始数据 | 同上，表 `feedback` | 明文 |
@@ -58,6 +74,13 @@ Rokit 在推广渠道场景采用 **BYOK（Bring Your Own Login，自带登录�
 > - GitHub Token 统一改由「设置 → GitHub 发布」写入 `oauth-github` 记录；升级后首次启动会把旧的 `github-pat` 内容**自动迁移**到该记录后删除原槽位（若已有 `oauth-github` 记录，则旧槽位视为冗余直接删除）。
 > - YouTube 改用 Google 官方 OAuth 授权（`oauth-youtube` 记录），`youtube-api-key` 槽位在首次启动时被直接删除。
 > - 播放量统计的 YouTube Data API Key 改为**仅**支持环境变量 `ROKIT_YOUTUBE_API_KEY` 提供。
+>
+> **v1.29 公众号凭据加密存储说明**：公众号 AppID / AppSecret / 封面素材 ID 改为经 Electron `safeStorage`（Windows DPAPI / macOS Keychain / Linux libsecret）**系统级加密**后存储：
+> - 主存 = 数据库 `settings_kv` 表的 `wechat_credentials` 行（内容为 `safeStorage` 密文，**不是明文**）；镜像 = OS 凭据管理器 `wechat-credentials-blob`（**同样只有密文**）。
+> - **解密只在 Electron 主进程内进行**。设置页只显示「已配置 / 未配置」，**不回显**真实 AppID / AppSecret；渲染进程无法通过任何 IPC 通道读到明文凭据。
+> - 升级后首次启动会自动把旧版凭据管理器槽位（`wechat-app-id` / `wechat-app-secret` / `wechat-thumb-media-id`）中的明文迁移为 `safeStorage` 密文；迁移失败时**保留旧数据**，不丢失凭据。
+> - 若当前系统无法提供系统级加密（Windows 正常环境不会发生；Linux 缺 libsecret/kwallet 时可能发生），Rokit **不会退回明文保存**，而是在设置页明确提示「无法安全保存凭据」。
+> - 换电脑后请重新录入公众号凭据（本期不支持跨机迁移密钥）。
 
 ## 三、网络请求
 
@@ -72,6 +95,7 @@ Rokit 在推广渠道场景采用 **BYOK（Bring Your Own Login，自带登录�
 7. **YouTube 视频发布**：用户执行 YouTube 发布时，向 `www.googleapis.com/upload/youtube/v3/videos` 上传视频文件。
 8. **YouTube 播放量统计**：仅当配置了环境变量 `ROKIT_YOUTUBE_API_KEY` 时，向 `www.googleapis.com/youtube/v3/videos` 发送公开的只读查询。
 9. **打开第三方平台**：用户在「发布队列」点击「打开平台」时，调用系统默认浏览器打开对应平台发布页。
+10. **Rokit 账号服务（v1.30）**：用户在「设置 → Rokit 账号」执行注册 / 登录 / 退出时，由 **Electron 主进程**向本机 Rokit 账号服务（本机阶段默认 `http://127.0.0.1:3001`）发送认证请求。请求体**仅含**邮箱、密码、邮箱验证码与设备 ID；响应中的账号令牌经系统级加密后**只存本机**。除用户主动触发账号操作、以及应用启动时确认会话是否仍有效之外，**不会**发起任何账号请求。地址可配置，迁移到自有服务器时只需改配置值。
 
 应用主进程**不会**主动向任何地址上报任何数据。
 

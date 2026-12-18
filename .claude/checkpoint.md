@@ -1,0 +1,227 @@
+# Rokit 项目检查点
+
+> A 类规则：重要决策、进度、未完成事项与授权边界写入检查点。
+> **本文件是"恢复工作所需的最小充分信息"，不是历史档案。**
+> 详细过程、测试数据、逐项验收证据 → 独立报告（见 §3 索引）；无报告支撑的历史章节 → `Reports/ROKIT-CHECKPOINT-HISTORY-ARCHIVE-001.md`。
+> **目标 ≤ 300 行 / ≤ 5k token**（超过时优先检查是否混入了应归档的详细资料）。
+
+**最后更新**：2026-12-18（M3 · ROKIT-STAGE3-DESKTOP-ACCOUNT-INTEGRATION-001 **已交付**；Rokit 账号体系接入桌面端完成）
+
+---
+
+## 1. 当前状态
+
+| 项 | 值 |
+|---|---|
+| 项目 | Rokit（`C:\workspace\rokit`），Electron 应用在 `ai-launch-master/` |
+| 数据中心 | `C:\AgentHubData`（权威；`C:\workspace\AgentHubData` 是**历史遗留空目录**，禁止使用） |
+| 当前会话任务 | `ROKIT-STAGE3-DESKTOP-ACCOUNT-INTEGRATION-001` **已完成并交付** |
+| **进行中任务** | **无** |
+| **未完成任务** | **无**（详见 §2） |
+| 数据中心登记 | Rokit **未登记**（`PROJECT-REGISTRY.json` 只有 `PRJ-AGENTHUB`）⇒ `projects/ROKIT/` 不存在且**未经授权不得创建** |
+
+---
+
+## 2. 任务台账
+
+> 状态口径：`已完成` = 已交付并通过 M3 独立验收；`进行中` = 当前正在做；`未开始` = 已规划待授权。
+> **规则：历史任务、检查点、待办清单都不构成自动执行授权。计划 ≠ 授权。**
+> ⚠ 状态为 `已完成` 但**仍带验收缺口**的任务，在 §2.1「未完成验收」表中单独列出（不改变其状态）。
+
+| # | 任务 | 状态 | 报告位置 |
+|---|---|---|---|
+| T-0f | `ROKIT-STAGE3-DESKTOP-ACCOUNT-INTEGRATION-001` Rokit 账号体系接入桌面端（邮箱注册/验证码/登录/退出、Access+Refresh Token 轮换、单设备会话、账号设置分区） | ✅ 已完成（M3 实施并自验；新增 94 项测试全绿；全量回归 66 失败 = 66 基线，**0 新增**；独立验收脚本 32/32） | 本次会话交付报告（账号模块：`electron/account-*.js` + `renderer-utils/account-panel.js`） |
+| T-0e | `ROKIT-ROKIT-SELF-RECORDING-001` 录屏选窗**取消对 Rokit 自身窗口的排除**（可录 Rokit 自身界面） | ✅ 已完成（M3 独立验收通过；录屏相关 111/111；独立脚本 22/22；全量回归 66 失败 = 66 基线，**0 新增**） | 报告 `Reports/ROKIT-ROKIT-SELF-RECORDING-001-M3-IMPLEMENTATION-001.md` |
+| T-0d | `ROKIT-WECHAT-CREDENTIAL-ENCRYPTION-001` 公众号 AppID/AppSecret **本机加密存储**（safeStorage 主存 + keytar 镜像）+ 移除明文回传 Renderer 的 IPC 通道 | ✅ 已完成（M3 独立验收通过；全量回归 66 失败 = 66 基线，**0 新增**；独立脚本 30/30） | 报告 `Reports/ROKIT-WECHAT-CREDENTIAL-ENCRYPTION-001-M3-IMPLEMENTATION-001.md` |
+| T-0c | `ROKIT-PRODUCT-DELETION-DATA-CONSISTENCY-001` 作品删除后**看板联动** + **详情删除状态** + **关联视频安全清理** | ✅ 已完成（M3 独立验收通过；全量回归 66 失败 = 66 基线，**0 新增**） | 任务书 `Reports/ROKIT-PRODUCT-DELETION-DATA-CONSISTENCY-001-TASKBOOK-001.md`；M3 验收 `Reports/ROKIT-PRODUCT-DELETION-DATA-CONSISTENCY-001-M3-ACCEPTANCE-001.md`；M4 报告 `C:\AgentHubData\collaboration\reports\full\REPORT-rokit-product-deletion-data-consistency--ARC-COLLAB-20261218-0002.md` |
+| T-0b | `ROKIT-PRODUCT-METRICS-BACKGROUND-REFRESH-001`「我的作品」GitHub/YouTube 统计**后台异步获取 + 无感更新** | ✅ 已完成（M3 独立验收通过；全量回归 66 失败 = 66 基线，**0 新增**） | 任务书 `Reports/ROKIT-PRODUCT-METRICS-BACKGROUND-REFRESH-001-TASKBOOK-001.md`；M3 验收 `Reports/ROKIT-PRODUCT-METRICS-BACKGROUND-REFRESH-001-M3-ACCEPTANCE-001.md`；M4 报告 `C:\AgentHubData\collaboration\reports\full\REPORT-rokit-product-metrics-background-refresh--ARC-COLLAB-20261218-0001.md` |
+| T-0a | `ROKIT-TARGET-APPLICATION-RECORDING-002` 录屏前**自动激活**用户选定的目标窗口（不需用户手动点击） | ✅ 已完成（M3 独立验收 77/77 通过） | 任务书 `Reports/ROKIT-TARGET-APPLICATION-RECORDING-002-TASKBOOK-001.md`；实施报告 `...-IMPLEMENTATION-001.md`；M3 验收 `Reports/ROKIT-TARGET-APPLICATION-RECORDING-002-M3-ACCEPTANCE-001.md` |
+| T-0 | `ROKIT-TARGET-APPLICATION-RECORDING-001` 手动录屏改为录**用户指定的目标窗口**（不再录 Rokit 自身） | ✅ 已完成（M3 独立验收 66/66 通过） | 任务书 `Reports/ROKIT-TARGET-APPLICATION-RECORDING-001-TASKBOOK-001.md`；实施报告 `...-IMPLEMENTATION-001.md`；M3 验收 `Reports/ROKIT-TARGET-APPLICATION-RECORDING-001-M3-ACCEPTANCE-001.md` |
+| T-1 | `ROKIT-VIDEO-CLEANUP-UI-CONSOLIDATION-001` 视频清理 UI 合并与精简 | ✅ 已完成（**带验收缺口 A-1：Electron 真机点检未做**，见 §2.1） | `Reports/ROKIT-VIDEO-CLEANUP-UI-CONSOLIDATION-001-FINAL-REPORT-001.md`（另有 M4 任务书 R1/R2 与实施报告） |
+| T-2 | `M3-CONTEXT-EFFICIENCY-AUDIT-001` 上下文消耗审计 | ✅ 已完成 | 报告在会话内交付；结论已固化进 M3 Agent 定义（§4） |
+| T-3 | `OPENCODE-M3-M4-COLLABORATION-AND-TASK-ARCHIVE-001` M3/M4 协作机制 + 任务档案制度 | ✅ 已完成 | 数据中心 `collaboration/`：`ARC-COLLAB-20261217-0001`（任务档案）/ `0002`（分配）/ `0004`（通信）/ `0005`（状态）/ `0006`（报告）/ `0007`（审核） |
+| T-4 | `ROKIT-MANUAL-CLEANUP-COMPLETION-001` 手动清理（`videos/` + `saved-videos/`） | ✅ 已完成 | `Reports/ROKIT-MANUAL-CLEANUP-COMPLETION-FINAL-REPORT-001.md` |
+| T-5 | `ROKIT-CLEANUP-M4-1` 字幕/静帧联动清理 | ✅ 已完成 | `Reports/ROKIT-CLEANUP-M4-1-TASKBOOK-002.md` |
+| T-6 | `ROKIT-CLEANUP-M4-4` 引用枚举完整性修复 | ⛔ **已中断**（用户叫停） | `Reports/ROKIT-CLEANUP-M4-4-TASKBOOK-001.md`；恢复前置条件见归档文件 §A-2 |
+| T-7 | `ROKIT-CLEANUP-S3` 系列 / P0-2 / P1-1 / P1-2 / GAP-A / C2 | ✅ 已完成（部分遗留） | `Reports/ROKIT-CLEANUP-S3-*.md` 等多份 |
+| T-8 | `ROKIT-CLAUDE-PERMISSION-ENV-AUDIT-001` / `-ON-IMPLEMENTATION-001` | ✅ 已完成 | `Reports/ROKIT-CLAUDE-PERMISSION-*.md` |
+| T-9 | `ROKIT-CLEANUP-PROGRESS-AUDIT-001` / `ROKIT-CLEANUP-DEV-HANDOVER-REPORT-001` | ✅ 已完成 | `Reports/ROKIT-CLEANUP-*.md` |
+| T-10 | 项目目录 vs 数据中心长期规则建立 | ✅ 已完成 | `Reports/ROKIT-CHECKPOINT-HISTORY-ARCHIVE-001.md` §A-1 |
+| T-11 | OpenCode 全局 Agent `m3-coordinator` / `m4-programmer` 配置 | ✅ 已完成 | `Reports/ROKIT-CHECKPOINT-HISTORY-ARCHIVE-001.md` §A-3 / §A-4 |
+
+### 明确遗留（需用户裁定或后续维护）
+
+| # | 项 | 归属 |
+|---|---|---|
+| L-1 | `electron/manual-video-cleanup.js` 与 `tests/manual-video-cleanup.test.js` **仍未被 Git 跟踪**（T-4 遗留） | 待授权提交 |
+| L-2 | 数据中心 `migration/` 暂存区 **1447 错误 / 830 告警**（历史迁移载荷缺 front-matter 等）；校验基线即此数，**新增文件 0 错误** | 超出历次任务范围 |
+| L-3 | `PRJ-ROKIT` 未登记 → `projects/ROKIT/` 未建立 | 待用户授权 |
+| L-4 | `lstat`↔`unlink` 的 TOCTOU 窗口（生产模块已压缩但不声称消除） | 已知设计边界 |
+| L-5 | **测试基线：全量 `npx vitest run` 既有失败 = 66 条 / 11 个文件 + 1 unhandled error**（2026-12-18 M3 实测）。其中 `store.test.js` 23 + `store-patch.test.js` 7 为 `better-sqlite3` ABI 135 vs 137（环境问题，**不修**，项目纪律：不重建原生模块）；其余 36 条为 publisher/oauth/scheduler/work-detail 等既有失败（同样非任务引入）。**基线数字此前只记了 23，实际是 66 —— 后续任务比对回归须用 66** | 环境问题 + 既有遗留 |
+| L-6 | **API 端口由桌面应用动态分配**；绑定登记在 `collaboration/registry/M4-SESSION-BINDING-REGISTRY.json`，端口变化时需更新 | 后续维护 |
+| L-7 | **手动录屏目标窗口未做真机验证**（受 H-10 约束全程用假 `desktopCapturer`/`getUserMedia`）；真实桌面下的选择器交互与 `getMediaSourceId()` 匹配需人工冒烟一次 | T-0 遗留 |
+| L-8 | 手动录屏**只支持窗口、不支持整屏**（候选 `types:['window']`，沿用 v1.20 约束）；目标窗口**最小化后从窗口列表消失**会判定失效并停止录制（"明确反馈优先"取舍，非"最小化自动暂停"） | T-0 遗留（设计边界） |
+| L-9 | **目标窗口自动激活未做真机验证**（假 spawn / 假 desktopCapturer）；真实桌面「picker 关闭 → 激活 → 目标窗口到前台」建议人工冒烟（含最小化场景） | T-0a 遗留 |
+| L-10 | **Windows 前台锁定策略**可能拒绝置前台（脚本 `exit 3`）⇒ 明确报错且**不开始录制**（不静默降级）；非 Windows 平台返回 `unsupported-platform` | T-0a 遗留（平台边界） |
+| L-11 | **统计推送链路未做 Electron 真机验证**（T-0b）：`webContents.send('works:stats-updated')` → 渲染层 `applyUpdates` 链路仅在 vitest 层验证（真实模块抽取实测通过），未在真实 Electron 运行时点检 | T-0b 遗留 |
+| L-12 | **GitHub 统计 TTL（1h）不落库**（存渲染层内存 `w.githubUpdatedAt`）⇒ 每次启动应用后首次进入会拉一次 GitHub；`electron/store.js` 未在授权范围，未新增列 | T-0b 遗留（可接受） |
+| L-13 | **YouTube 段未加并发上限**（仅 GitHub 段受 `mapWithConcurrency(…, 3)` 约束）；YouTube 超时被归类为 `network` 而非 `timeout` | T-0b 遗留 |
+| L-14 | **公众号旧 keytar 明文槽位（`wechat-app-id`/`wechat-app-secret`/`wechat-thumb-media-id`）迁移后仍保留**（用户决策 D-2）。应用已不再读取（仅主存+镜像双失败时兜底），但副本仍在 OS 凭据管理器内 | 彻底清除需 ~3 行改动，**待用户授权** |
+| L-15 | **`electron/douyin-credentials.js` 的 `safeStorage.encryptStringAsync` 在 Electron 36.9.5 下不存在**（见 D-19）⇒ 抖音凭据的保存/加载路径大概率不可用。T-0d 发现，**范围外未改** | 建议另立独立改造任务 |
+| L-16 | **录屏控制条窗口仍不可被选为录制目标**（T-0e 用户决策 D-1）。它是 `alwaysOnTop` 悬浮小窗，选它会把控制条录进画面且遮挡内容 | 拦截靠**标题精确匹配** `Recorder Controls`；source id 兜底仅在「自有窗口只有 1 个」时生效（正常运行时自有窗口恒 > 1） |
+| L-17 | **录 Rokit 自身时，悬浮控制条可能出现在画面内** | 控制条是独立置顶窗口，属「保留控制条功能」的既有设计，不在 T-0e 范围 |
+
+### ⚠ 未完成验收（**验收缺口**，非"非缺陷"，不可视为已交付）
+
+| # | 项 | 现状 | 需要什么 |
+|---|---|---|---|
+| A-1 | **Electron 真机点检**（T-1 视频清理 UI 合并） | ❌ **未完成**。UI 逻辑已用 DOM stub 实跑验证（`m3-verify-ui-consolidation.cjs` 72 项 + `m3-verify-ui-e2e.cjs` 48 项 + `m3-verify-open-folder.cjs` 27 项全绿），但**未在真实 Electron 运行时点检**页面观感与按钮布局 | 需在真机运行 Rokit → 设置 → 视频缓存管理，确认：① 恰好 1 个「清理」按钮、② 恰好 2 个「打开文件夹」按钮、③ 两个按钮打开的目录正确、④ 二次确认与进度/结果展示正常。**验收依据见 `Reports/ROKIT-VIDEO-CLEANUP-UI-CONSOLIDATION-001-FINAL-REPORT-001.md` 的 N-2 与 §8 遗留项** |
+| A-2 | **Electron 真机点检**（T-0b 统计后台异步推送） | ❌ **未完成**。异步链路已用真实模块抽取 + DOM stub 实跑验证（M3 自写 `m3-verify-stats-e2e.js` 7 组全绿：1ms 返回 / 推送更新 / 失败保留历史 / 乱序不串位 / 离页只更 state / TTL 生效 / force 绕过），但**未在真实 Electron 运行时点检** `webContents.send` 推送链路 | 需在真机运行 Rokit →「我的作品」，确认：① 页面**立即**可用（不卡顿）、② 刷新期间卡片**仍可点击**（原 `pointer-events:none` 缺陷已修）、③ Star/下载/播放数字在后台完成后**无感自动更新**、④ 无 GitHub 链接的作品显示 `—` 而非 `0`。**验收依据见 `Reports/ROKIT-PRODUCT-METRICS-BACKGROUND-REFRESH-001-M3-ACCEPTANCE-001.md` §8 L-1** |
+
+> **说明**：A-1 是 T-1 的**验收缺口**，不等于 T-1 未完成 —— T-1 的代码与自动化验收均已完成并交付，仅缺真机人工确认。
+
+| A-3 | **Electron 真机点检**（T-0d 公众号凭据加密存储） | ❌ **未完成**。代码与自动化验收全部完成（单元 27 + 集成 9 + IPC 28 + 往返 12 + 契约守卫 4 + 独立脚本 30/30；微信相关 294 例全绿；全量回归 66 失败 = 66 基线）。但**未在真实 Electron 运行时**验证 `safeStorage.isEncryptionAvailable()` 实际返回值与设置页观感 —— 本机 Electron 无法启动（退出码 `-2147483645`，与本次改动无关，已用最小无关主进程复现） | 需在真机运行 Rokit → 设置 → 公众号草稿，确认：① 三个「已配置」徽章正确显示、② 三个输入框为空（不回显）、③ 保存后提示正确、④ 清除后徽章复位、⑤「测试连接」可用。**依据见 `Reports/ROKIT-WECHAT-CREDENTIAL-ENCRYPTION-001-M3-IMPLEMENTATION-001.md` §11 L-1** |
+| A-4 | **Electron 真机点检**（T-0e 录屏可选 Rokit 自身） | ❌ **未完成**。代码与自动化验收全部完成（录屏相关 111/111 + 独立脚本 22/22；全量回归 66 失败 = 66 基线）。但**未在真实 Electron 运行时**点检录屏选窗列表 —— 本机 Electron 无法启动（退出码 `-2147483645`，与本次改动无关） | 需在真机运行 Rokit → 手动录屏 → 选窗，确认：① 列表中**能看到** Rokit 主窗口、② 选中后能正常录制 Rokit 界面、③ **选不到**录屏控制条、④ 选其它软件仍正常、⑤ 停止与保存正常。**依据见 `Reports/ROKIT-ROKIT-SELF-RECORDING-001-M3-IMPLEMENTATION-001.md` §8 L-1** |
+| **A-5** | **Electron 真机点检**（T-0f Rokit 账号接入） | ❌ **未完成（环境限制，非代码问题）**。代码 + 自动化验收全部完成：新增 **94 项**测试（单元 + DOM stub + **真实 HTTP** 集成）+ 独立验收脚本 **32/32**；全量回归 66 失败 = 66 基线，**0 新增**。但**未能在真实 Electron 运行时**点检账号界面 —— 本机 `electron.exe .` 退出码 `-2147483645`；**把本次改动全部 stash 掉后仍然同样失败**（已实测复现）⇒ 纯环境问题 | 需在真机运行 Rokit → 设置 → Rokit 账号，确认：① 未登录时显示「未登录」+ 登录/注册表单、② 注册能拿到验证码并注册成功、③ 登录后显示邮箱/ID/权限、④ 退出后回到未登录、⑤ 设置页**其它分区不受影响**、⑥ 账号服务未启动时本地创作/作品/素材照常可用、⑦ 重启应用后登录状态恢复 |
+
+---
+
+## 3. 已完成任务报告索引
+
+**查找顺序**：先读本文件 → 按任务号找下表报告 → 必要时再查 `C:\AgentHubData`。
+
+| 位置 | 内容 |
+|---|---|
+| `Reports/` | 项目内执行报告、审计报告、任务书（**唯一权威正文**，尚未迁入数据中心） |
+| `Reports/ROKIT-CHECKPOINT-HISTORY-ARCHIVE-001.md` | 本检查点历史章节的**原文存档**（T-10 / T-11 / T-6 等无独立报告者；2026-12-17 复核追加了 §B-1~B-3） |
+| `C:\AgentHubData\collaboration/` | T-3 的 6 份协作档案 + 会话绑定登记表 + 运行期工具 `system/tools/m4-session-client.cjs` |
+| `C:\AgentHubData\projects/registry/PROJECT-REGISTRY.json` | 项目登记（**Rokit 未登记**） |
+| `C:\AgentHubData\system/specs/SPEC-0{0,1,2,3,7}.md` | 数据中心布局 / 命名 / 项目档案 / 协作记录 / 多 Agent 访问规范 |
+
+**接手本项目时的资料查阅顺序**（`AGENTS.md` §4）：项目 `AGENTS.md` + 本检查点 → `PROJECT-REGISTRY.json` → 项目档案 → 报告索引 → **定向**读取。
+
+---
+
+## 4. 关键技术决策（影响后续实现，勿推翻）
+
+| # | 决策 | 影响 |
+|---|---|---|
+| D-1 | 视频清理**唯一入口** = 设置页「视频缓存管理」（`cfg-sec-cache`）；只有 **1 个**清理按钮 + **2 个**文件夹按钮（`videos/`、`saved-videos/`）；**无**「字幕与静帧孤儿文件」分区（该分区本就没有独立目录） | 改动 UI 勿重新引入第三个分区或多个清理按钮 |
+| D-2 | 手动清理走**独立模块** `electron/manual-video-cleanup.js`（`savedVideos`/`retainedVideos` 两组），**与** `video-cache-cleanup.js`（temp 目录）**完全独立** | 两套机制目录/正则/删除内核/IPC/token 各自一套，勿合并 |
+| D-3 | 身份保护 fail-closed：`saved-videos/` 需 `savedVideo:` 标记 + 指纹一致；`videos/` 需 `.meta.json` sidecar + 命名白名单 | 缺任一 ⇒ 受保护，不可删 |
+| D-4 | 引用保护**反向判定**：只认"明确确认有引用"为阻断；查询失败 ⇒ 受保护 | `sourcesComplete` 恒 false 时**不可**据此放行 |
+| D-5 | 删除一律 token 化：renderer 只提交主进程发放的一次性 token，**绝不**传路径 | 任何"前端算好路径再删"的做法都是回归 |
+| D-6 | 清理范围硬边界：仅 `videos/` + `saved-videos/`；`work-videos/`、`temp/**`、`unlinked-videos/`（不存在）一律不纳入 | |
+| D-7 | 自动清理与手动清理**分离**，不互相调用；`video-temp-cleanup.js` 依赖保持独立 | |
+| D-8 | M3 → M4 **默认用独立 M4 顶层主会话**（非内部子智能体），经 OpenCode 本机 HTTP API 派发 | 规则已固化进 `m3-coordinator.md` |
+| D-9 | 任务档案统一走 `SPEC-01` 的 `TSK/ASG/STC/MSG/RVW/ISS/ARC` ID 体系，**不另创体系** | |
+| D-10 | 三层归属：源码/配置/测试/正式技术文档 → 项目内；任务档案/协作记录 → 数据中心；过渡产物 → 临时目录 | |
+| D-11 | **手动录屏的捕获目标 = 用户选定的目标窗口**，绝不可默认/兜底为 Rokit 主窗口。产品定位：Rokit 是宣传工具，录的是用户的产品而非 Rokit 自身界面 | 影响 `index.html` `__manualOpenCaptureStream()`；既有 `isRokitWindow` 硬过滤是根因 |
+| **D-11b** | ★ **T-0e 修订 D-11**：手动录屏**允许**用户主动选择 Rokit 自身窗口作为录制目标 | 「不可默认/兜底为 Rokit 主窗口」**仍然成立**（不得静默回退）；但**不得再排除** Rokit 自身窗口。录屏选窗候选**包含** Rokit 自有窗口；**仅排除录屏控制条**（`Recorder Controls`，alwaysOnTop 悬浮小窗，录进去画面不可用）。同时**取消** `/rokit/i` 标题过滤（曾误伤其它软件，如 `rokit-notes.txt`）。见 `electron/main.js` `listTargetCaptureSources()` + `electron/target-window-activate.js` `isRecorderControlsSourceId()` |
+| D-12 | **复用既有选窗机制**（`electron/capture-picker.html` + `main.js` `chooseCaptureSource()`），不重复建设选窗 UI | 既有选择器此前只接在 `setDisplayMediaRequestHandler`（AI demo 路径）上 |
+| D-13 | `getDisplayMedia` 路径**保持禁用**（既有测试 `video-fps-cap` / `manual-recorder` 断言禁止） | 手动录屏继续走 `getUserMedia` + `chromeMediaSourceId` |
+| D-14 | **Electron source id 格式 = `window:XX:YY`，`XX` 就是原生 Win32 HWND**（Electron 官方 `DesktopCapturerSource` 文档原文）。⇒ 可从 `source.id` 解析 HWND，把 Electron 捕获源对应到 Win32 窗口 | T-0a 激活目标窗口的基础；`YY=1` 是当前进程（Rokit 自身），`YY=0` 是外部进程 |
+| D-15 | **激活外部应用窗口必须走 Win32**（`SetForegroundWindow`），`BrowserWindow.focus()`/`moveTop()` 对非 Electron 窗口无效 | T-0a 不可用 Electron 原生聚焦 |
+| D-16 | 外部窗口激活的**技术路线 = PowerShell + `Add-Type` + `user32.dll`**（与既有 `electron/oauth.js` 的 `focusNewestBrowserWindow()` 同款）；**不引入 ffi/koffi 等新依赖** | 已被本机实测验证（可见窗口几何不变；最小化窗口需 `ShowWindow(SW_RESTORE)`） |
+| D-17 | **前台激活 ≠ 永久置顶**：不得对目标软件设置任何置顶属性，也不得用 `SetWindowPos` 改其几何 | 任务书 F-2 / F-3 |
+| D-18 | **公众号凭据 = safeStorage 主存（`settings_kv` 的 `wechat_credentials` 行，密文）+ keytar 密文镜像（`wechat-credentials-blob`）**；解密**只在 Main 内** | Renderer 只能 status/save/clear；`wechat:credentials-load` 与 preload 的 `wechatCredentialsLoad` **已整体移除**（曾把明文回传渲染层） |
+| D-18b | **AppSecret 输入框必须始终 `type="password"`**（不提供明文显示/隐藏切换）；已配置时输入框留空 + 「已配置」徽章 + 「如需修改请重新输入」提示；保存后立即清空；空值 = 保留原凭据 | AppID / 封面素材 ID 仍为 `type="text"`（非密钥）。禁止任何代码把已存 AppSecret 写回 DOM / 页面状态 / IPC 返回值 |
+| D-19 | **Electron 36.9.5 的 `safeStorage` 只有**同步** `encryptString`/`decryptString`**，**没有** `encryptStringAsync`/`decryptStringAsync`** | `electron/douyin-credentials.js` 用的正是后者 ⇒ **该模块在本 Electron 下大概率不可用**（既有缺陷，范围外未改）；新增 `tests/safestorage-api-contract.test.js` 守卫，防 Electron 升级后静默崩溃 |
+| D-20 | 公众号凭据**迁移**顺序固定为「先写密文 → 再解密验证 → 才算成功」；失败时**旧明文槽位原样保留**；迁移后**保留**旧槽位（用户决策） | 幂等：已有可用密文 ⇒ `already-migrated`，不覆盖用户后来改过的值 |
+
+---
+
+## 5. 重要约束与授权边界（**硬约束，违反即需用户重新授权**）
+
+| # | 约束 |
+|---|---|
+| C-1 | **授权边界是硬约束**：删除真实用户数据、批量清理生产数据、正式发布、Git 提交/推送/历史破坏性操作 ⇒ 需**单独确认** |
+| C-2 | **Git**：当前一律**不提交 / 不推送 / 不 stash / 不 checkout / 不 reset**（用户明令） |
+| C-3 | **不自动恢复历史任务**：新会话启动后先报告运行中与未完成任务，等用户决定；历史任务、检查点、待办清单**都不构成自动执行授权**（计划 ≠ 授权） |
+| C-4 | 完成用户当前指定任务后**立即停止并汇报**，不自动接续其它历史任务；插入性指令（调研/临时协助）同样要停 |
+| C-5 | **不采信自报**：M4 说"已完成/测试通过"不构成证据；用独立命令/脚本复核并给实际数字 |
+| C-6 | **回归基线不得减少**：新增用例可以，删除或弱化既有断言不算通过 |
+| C-7 | 涉及删除/清理的功能必须有**独立验收脚本**（在 `os.tmpdir()` 隔离目录驱动真实生产模块），不能只靠 UI 断言 |
+| C-8 | **不得擅自创建 `projects/ROKIT/`**（Rokit 未在数据中心登记） |
+| C-9 | 不修改：`opencode.json`（provider/模型/压缩/插件）、Context Indicator 插件、Rokit 业务源码（除非任务明确授权）、AgentHubData 既有 SPEC 与模板 |
+| C-10 | 密钥/令牌/私钥**不得写入任何档案**；只记录"存在秘密"与位置 |
+| C-11 | `C:\workspace\AgentHubData` 是**历史遗留空目录**，禁止当作数据中心使用 |
+| C-12 | 未经必要性证明，**不修改** `m4-programmer.md` 的职责/权限/模型/协作机制 |
+| C-13 | ⚠️ **M4（m4-programmer）已于 2026-12-18 临时停用**（任务 `OPENCODE-M4-TEMPORARY-SUSPENSION-001`，为控制模型额度）。**未经用户明确重新授权，M3 不得调用 M4、不得派发开发任务给 M4、不得自动恢复**；后续代码修改由 M3 自行承担，遇到能力/额度限制须向用户说明。停用方式：`m4-programmer.md` 移出 OpenCode 可加载目录 `~/.config/opencode/agents/` → `~/.config/opencode/agents-disabled/`（文件字节未改，SHA256 `6C9B36FA…E700`）。⚠️ 已实测：仅在 `opencode.json` 写 `agents.m4-programmer.disabled=true` **对 Markdown 文件型 Agent 无效**（仍会被加载）⇒ **移出加载目录才是有效手段**。恢复 = 把该文件移回 `agents/`（OpenCode 热重载，无需重启），且**必须**先取得用户明确授权 |
+
+---
+
+## 6. 当前 Git 状态（**全部未提交**）
+
+- 分支 `main`；HEAD **`30d67d0`**（`fix: harden S3 plan and video cleanup`）
+  —— T-0 / T-0a 完成后复核，**HEAD 未变**，`git stash list` 为空，`git reflog` 无新提交
+- 已修改 11 个文件（`git diff --stat`，含 T-0 / T-0a 改动）：
+
+| 文件 | +/− | 归属任务 |
+|---|---|---|
+| `ai-launch-master/electron/main.js` | +285/−0 | T-4 + T-0 + **T-0a** |
+| `ai-launch-master/electron/preload.js` | +17/−0 | T-4 + T-0 + **T-0a** |
+| `ai-launch-master/electron/store.js` | +84/−1 | T-4 |
+| `ai-launch-master/electron/video-cache-cleanup.js` | +407/−31 | T-5（M4-1） |
+| `ai-launch-master/electron/video-source.js` | +27/−1 | T-4 |
+| `ai-launch-master/electron/recorder-controls.html` | +1/−1 | T-0 |
+| `ai-launch-master/electron/recorder-controls.js` | +23/−13 | T-0（注释）+ **T-0a**（`focus:false`） |
+| `ai-launch-master/index.html` | +436/−304 | T-1 + T-0 + **T-0a** |
+| `ai-launch-master/tests/caption-save-final.test.js` | +43/−0 | T-4 |
+| `ai-launch-master/tests/manual-recorder.test.js` | +62/−23 | T-0（仍 36 条）+ **T-0a**（1 行 extractBlock 同步） |
+| `ai-launch-master/tests/video-cache-cleanup.test.js` | +1272/−458 | T-5 + T-1 |
+
+- 未跟踪但**必须保留**：`electron/manual-video-cleanup.js`、`electron/target-window-activate.js`（T-0a 新增）、
+  `tests/manual-video-cleanup.test.js`、`tests/target-app-recording.test.js`（T-0）、
+  `tests/target-window-activate.test.js`（T-0a）、**`electron/wechat-credential-store.js`（T-0d 新增）**、
+  **`tests/wechat-credential-store.test.js` / `tests/wechat-credential-store-integration.test.js` /
+  `tests/safestorage-api-contract.test.js`（T-0d 新增）**、`AGENTS.md`、`.claude/`、`.bs3-tmp/`
+- **T-0e 追加修改（同样未提交）**：`electron/main.js`（`listTargetCaptureSources` 取消 Rokit 自身排除 + 只排除录屏控制条；激活调用补传 `sourceName`）、
+  `electron/target-window-activate.js`（守卫改为 `isRecorderControlsSourceId`，只拦控制条）、
+  `electron/recorder-controls.js`（注释）、`index.html`（注释 + 一处错误文案）、
+  `tests/target-app-recording.test.js`（改写 + 新增 renderer 全流程用例）、`tests/target-window-activate.test.js`（改写 + 新增 4 条）
+- **T-0e 新增（未跟踪）**：`tests/rokit-self-recording.test.js`
+- **T-0d 追加修改（同样未提交）**：`electron/main.js`（引入 safeStorage 凭据模块 + 启动迁移）、
+  `electron/preload.js`（移除 `wechatCredentialsLoad`）、`electron/wechat-credentials-ipc.js`（移除明文回传通道）、
+  `index.html`（设置页改为「不回显 + 已配置徽章」+ **AppSecret 输入框改 `type="password"`**）、
+  `PRIVACY.md`、`docs/channels-faq.md`、
+  `tests/wechat-credentials-ipc.test.js`、`tests/wechat-ipc-roundtrip.test.js`
+- **这些改动全部尚未提交**；任何 reset/checkout 会丢失 M4-1、手动清理、T-0、T-0a、T-0d、T-0e 成果 ⇒ **禁止任何 Git 写操作**。
+- ⚠️ T-0d 起 `git diff --stat` 显示的文件数会多于上表（上表仅记录 T-0/T-0a 归属）⇒ 以 `git status` 实测为准，**未跟踪文件同样不可清理**。
+
+---
+
+## 7. 关键路径与注意事项（恢复工作必读）
+
+| # | 项 | 说明 |
+|---|---|---|
+| P-1 | **视频清理的真实目录** | `<userData>/videos/`（保留的录屏）、`<userData>/saved-videos/`（保存的成品）。本机 `userData` = `ai-launch-master/.userdata/`；实测 `saved-videos/` 存在且为空，`videos/` **尚不存在**（只有用户点「保留录屏」才创建，主进程按白名单构造） |
+| P-2 | **独立验收脚本**（本机已有，可直接跑） | `node .bs3-tmp/m3-verify-ui-consolidation.cjs`（72 项）· `m3-verify-ui-e2e.cjs`（48 项）· `m3-verify-open-folder.cjs`（27 项）· `m3-guard-backend-assertions.cjs`（207 指纹）· `m3-verify-m41.js`（14/14）· **`m3-verify-target-recording.cjs`（T-0 录屏目标基线 66/66）** · **`m3-verify-target-activate.cjs`（T-0a 自动激活基线 77/77）** · **`m3-verify-wechat-cred-store.cjs`（T-0d 公众号凭据 30/30；★须用 Electron 二进制跑：`$env:ELECTRON_RUN_AS_NODE='1'; & ".\node_modules\electron\dist\electron.exe" <script>`，因 `better-sqlite3` 在系统 Node 下 ABI 不匹配）** · **`m3-verify-safestorage-backend.cjs`（T-0d DPAPI 后端实测）** · **`m3-verify-wechat-appsecret-ui.cjs`（T-0d AppSecret 输入框 UI 安全核查 23/23）** · **`m3-verify-rokit-self-recording.cjs`（T-0e 录屏可选 Rokit 自身 22/22）** |
+| P-3 | **测试基线** | 手动清理 44/44；M4-1 121/121；自动清理 46/46；字幕 11/11；**四文件合计 222/222**；录屏相关 119/119；全量 **3772 通过 / 67 失败 / 3843（4 skipped）**（T-0a 后实测；67 条失败 = `store` 23 + `store-patch` 7（better-sqlite3 ABI，L-5）+ publisher/oauth/scheduler 等既有） |
+| P-3b | **测试基线（2026-12-18 最新，T-0b/T-0c/T-0d/T-0e 后）** | 全量 **154 文件（11 失败 / 143 通过）｜3991 用例（66 失败 / 3921 通过 / 4 skipped）｜Errors 1**（T-0e 后实测；用例数 3958→3991，新增 33 条录屏测试）。**66 条既有失败分布（不得变化）**：`store.test.js` 23 ｜ `xiaohongshu-publisher` 18 ｜ `oauth-browser-launch` 7 ｜ `store-patch` 7 ｜ `producthunt-publisher` 3 ｜ `work-detail-new-work-reset` 3 ｜ `plan-scheduler-lifecycle` 1 ｜ `plan-simulation-safety` 1 ｜ `voice-engine-pages` 1 ｜ `works-multi-storage` 1 ｜ `youtube-final-video-publish` 1 |
+| P-4 | **M3 → M4 通信** | OpenCode 本机 HTTP API（桌面应用启动时分配端口；从 `~/AppData/Roaming/ai.opencode.desktop/logs/*/main.log` 的 `url:` 读取；鉴权 `~/.config/opencode/service.json` 的 `password` + Basic）。端点与状态语义见数据中心 `collaboration/registry/M4-SESSION-BINDING-REGISTRY.json`；客户端 `C:\AgentHubData\system\tools\m4-session-client.cjs` |
+| P-5 | **踩过的坑**（勿重犯） | ① 判"正在运行"要用 `GET /api/session/active`，**不能**用 `time.busy`（历史时间戳）② 消息列表**倒序**且结构为扁平 `{id,type,content:[{type,text}]}`，**无** `parts` ③ PowerShell 内联 `node -e` 易被引号转义破坏 ⇒ 长脚本写 `.cjs` 文件执行 ④ `>` 重定向会写 UTF-16LE ⇒ 校验类脚本用 node 写盘 ⑤ JS 注释里出现 `/*` 会提前闭合 ⑥ **Electron 在本机无法启动**（退出码 `-2147483645`，与任何改动无关 —— 已用最小无关主进程复现）⇒ 真机验证需人工；改用 PowerShell + Win32 侧实测 ⑦ **PowerShell here-string `@"`…"@` 在 `-File` 模式下会解析失败** ⇒ 用 `$code = @'…'@` + `Add-Type -TypeDefinition $code` ⑧ ★ **vitest 里 `vi.mock('electron')` 无效** —— node_modules 的 `electron` 包只是导出「exe 路径字符串」的壳，被 vitest externalize，`server.deps.inline:['electron']` 也无效 ⇒ 测 safeStorage 必须走**显式注入**（模块暴露 `setSafeStorage()` / `setSecrets()`）⑨ ★ `vi.mock` 工厂被**提升**到文件顶部 ⇒ 工厂闭包捕获的状态必须用 `vi.hoisted()` 声明，否则撞 const TDZ（表现为「mock 永远拿到 undefined」）⑩ ★ Electron Node 模式（`ELECTRON_RUN_AS_NODE=1`）**不能写 `%TEMP%`**（EPERM）但可写工作区 ⇒ 隔离目录放 `.bs3-tmp/` |
+| P-6 | **PowerShell `>` 重定向陷阱** | `git diff > file` 得 UTF-16LE，后续 node 读取会出错 ⇒ 用 `node -e` 写盘或 `Out-File -Encoding utf8` |
+| P-7 | 常用命令 | `cd ai-launch-master; npx vitest run tests/<file> --reporter=basic` · `node --check electron/<file>.js` · `node C:\workspace\AGENTHUB\scripts\check-datacenter.mjs`（只读） |
+| **P-11** | ⚠️ **行尾陷阱（2026-12-18 T-0f 实测踩坑，必读）** | 本仓库 `core.autocrlf=true` ⇒ **git stash push/pop 会把工作区文件重新检出为 CRLF**。而用户原始未提交状态是 **LF**（用 LF 编辑器改的）。`tests/p02-delete-side-fail-open.test.js` 的「O1-T6 函数首行逐字不变」断言**依赖 LF**（CRLF 时 `lines[0]` 带 `\r` ⇒ 失败）⇒ **一次 stash 往返就会让基线凭空多出 1 条失败**（67 vs 66），且 `git diff --stat` 会出现「整文件重写」（694 insertions / 29 deletions 而非实际改动行数）。**规避**：① 在本仓库**尽量不用 `git stash`**（改用 `git worktree add` 到临时目录做对照实验）；② 若已用 stash，先把受影响文件转回 LF（`fs.readFileSync(f,'utf8').replace(/\r\n/g,'\n')`）再跑测试；③ 判定「是否我引入的回归」时，**必须对照 `git diff --stat` 的增删行数是否与实际改动相符** |
+| **P-12** | ⚠️ **Electron GUI 在本机无法启动（再次确认，2026-12-18 T-0f）** | `electron.exe .` 退出码 **`-2147483645`**，与 `app.whenReady()` 无关（最小无关主进程同样复现）。**用 `git stash` 把本次改动全部撤掉后仍然同样失败** ⇒ 纯环境问题，与任何代码改动无关。⇒ **真机点检必须如实报告为「未完成（环境限制）」，不得报告为已通过**。可用的替代：`ELECTRON_RUN_AS_NODE=1` 下 `require('electron')` 返回**路径字符串**（无 `safeStorage`）⇒ safeStorage 必须走**显式注入**（P-5 ⑧）；`node --check` 做语法校验；DOM 层用**最小 stub** 驱动真实生产模块（见 `tests/account-panel.test.js`） |
+| **P-13** | Rokit 账号模块（v1.30 / T-0f） | `electron/account-credential-store.js`（safeStorage 密文存 Access/Refresh Token；**解密只在 Main 内**；safeStorage 不可用⇒明确失败不降级明文）· `electron/account-api.js`（API 地址**配置化**，默认 `http://127.0.0.1:3001`；错误码→kind 映射）· `electron/account-session.js`（登录/注册/退出/**刷新 single-flight**；会话失效⇒清凭据；**平台不可达⇒保留凭据不登出**）· `electron/account-ipc.js`（7 个 `account:*` 通道，**无任何读凭据通道**）· `renderer-utils/account-panel.js`（设置页账号分区）<br>★ **刷新必须 single-flight** —— 平台 Refresh Token 是**轮换**的，重复刷新会被判**重放**并吊销整条会话链<br>★ 平台 Access Token 是 JWT，同一秒内刷新会签出**字节相同**的 Token（正常行为，**不可**断言 accessToken 变化） |
+| P-8 | **作品 / 发布记录 / 看板的真实数据关系**（T-0c 实测，后续勿重新推导） | ① `store.deleteWork()`（`electron/store.js:1577`）**物理删除**作品行 + 级联删 `plan_stages`/`plan_tasks` + 自身 `finalVideo:` 映射；**不删** `pubs`（既有裁定 U-A/Q1）。② 发布历史独立于作品生命周期 ⇒ 删作品后**总发布次数 / 各渠道发布次数 / 最近发布保持不变**（正确行为，非 bug）；**只有「首发作品数」与作品趋势减少**。③ 看板无持久化汇总表，`state.kpis` 只是**内存缓存快照**；全部指标从 `state.works` / `state.pubLog` 实时计算 ⇒ 删作品后必须**显式 `renderDash()`** 才刷新（`index.html:24766`）。④ 已删作品在发布详情页/看板记录表显示「作品已删除」，**不渲染可点击链接**，且**不加 `work_deleted` 列**（Q1 禁止） |
+| P-9 | **视频引用的四类来源**（`electron/store.js:203-208`） | `mapping`（`settings_kv`/`finalVideo:<workId>`）｜`plan`（`plan_stages.copy[平台].videoPath` + `plan_tasks`）｜`pubs`（`pubs.video_path`）｜`active`（`video-source.listInternalAssets()`）。**统一枚举入口 = `store.collectAssetReferences()`**（`store.js:4228`）⇒ 返回 `{references[], unconfirmed, error, sourcesComplete}`。`store.assessFinalVideoCleanup()`（`store.js:4379`）是其上层闸门 |
+| P-10 | **★ `sourcesComplete` 恒为 false（重要）** | `pubs.video_path` 列**不存在**（`store.js:533` 那个 `video_path TEXT PRIMARY KEY` 属于 `asset_locks` 表，不是 pubs）⇒ `available.pubs=false`；`active` 需调用方注入 `opts.listInternalAssets`（`main.js:80` 有现成写法）⇒ `sourcesComplete` 恒 false。⇒ **在「显式用户删除」链路中不可用 `sourcesComplete===false` 作保留条件**（会让视频永远删不掉）；正确判据是 `unconfirmed===true`/`error` 非空 + plan/pubs/active **实际命中引用**。这与 `assessFinalVideoCleanup`（**自动清理**链路，`sourcesComplete` 是硬闸门）语义不同，勿照搬 |
+
+---
+
+## 8. 本检查点的维护规则
+
+1. 只保留**恢复工作所需的最小充分信息**；详细过程 / 测试数据 / 工具清单 / 逐项验收证据 → 独立报告。
+2. 写入前**先检查是否已有对应记录**，避免重复追加。
+3. 每次更新时**同步压缩**已过时的历史内容（历史细节移入 `Reports/`）。
+4. **不得为精简而删除唯一存在的历史信息** —— 无报告支撑的内容先归档再移除。
+5. **目标 ≤ 300 行 / ≤ 5k token**；超出时优先检查是否混入了应归档的详细资料。
+6. 工具输出过滤后再入上下文；长日志留文件、报告路径、按需读取。
+7. 详情见全局 `m3-coordinator.md` 的「上下文与工具调用效率」章节。
+
+---
+
+*归档细节：`Reports/ROKIT-CHECKPOINT-HISTORY-ARCHIVE-001.md`（本文件 2026-12-17 精简前的完整历史原文备份：`.claude/checkpoint.md.bak-20260717-precision`）。*

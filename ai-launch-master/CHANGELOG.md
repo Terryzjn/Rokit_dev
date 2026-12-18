@@ -5,6 +5,19 @@
 
 ## [未发布]
 
+### Added (Rokit 账号体系接入 · v1.30)
+
+- **Rokit 账号后端接入**（新增 [electron/account-credential-store.js](electron/account-credential-store.js)、[electron/account-api.js](electron/account-api.js)、[electron/account-session.js](electron/account-session.js)、[electron/account-ipc.js](electron/account-ipc.js)）：桌面端通过**真实 HTTP** 与本机 Rokit 账号服务通信，支持邮箱注册、邮箱验证码、登录、退出、Token 刷新与会话恢复。**所有 HTTP 请求都在 Electron 主进程发起**，渲染层不直接访问账号服务、不持有任何令牌。
+- **账号令牌本机加密存储**（[electron/account-credential-store.js](electron/account-credential-store.js)）：Access Token / Refresh Token 经 Electron `safeStorage`（Windows DPAPI / macOS Keychain / Linux libsecret）加密后存入本机 `settings_kv` 的 `rokit_account_credentials` 行。**解密只在主进程内进行**；渲染进程**没有任何**读出凭据的 IPC 通道。`safeStorage` 不可用时**明确失败**，绝不退回明文存储。
+- **设备 ID**（同上模块）：应用生成的 128 位随机 ID，存于独立 KV 行 `rokit_device_id`。**不采集硬件序列号，不构造硬件指纹**，不与第三方平台凭据混存。
+- **设置页「Rokit 账号」分区**（[index.html](index.html) + [renderer-utils/account-panel.js](renderer-utils/account-panel.js)）：可查看登录状态、注册、登录、查看基本账号信息与功能权限、退出登录。作为**设置页的一个分区**接入（沿用既有 `cfg-nav-item` / `cfg-section` 结构），**未新增一级导航**。界面逻辑独立成文件，避免继续膨胀 `index.html`。
+- **Token 刷新 single-flight**（[electron/account-session.js](electron/account-session.js)）：并发请求共享同一个刷新 Promise，只触发**一次** `/auth/refresh`。这一点不只是性能问题 —— 平台的 Refresh Token 是**轮换**的，重复刷新会被判定为**重放**并吊销整条会话链。
+- **会话失效自动处理**：服务端判定会话过期 / 被吊销 / 账号被禁用时，桌面端清除本地认证状态并通过 `account:status-changed` 推送提示用户重新登录。**平台不可达时保留本地凭据、不把用户登出**，本地功能不受影响。
+
+### Changed
+
+- **PRIVACY.md 同步账号架构**：删除「没有任何云端账号系统」的表述，改为「可选账号体系」；新增账号令牌 / 设备 ID 的存储位置行；网络请求清单新增第 10 条（Rokit 账号服务）；明确声明**账号令牌只存本机**、**第三方平台凭据绝不发送到账号服务**、**联网发布权限校验尚未完成**。
+
 ### Added (凭据入口统一到设置页)
 - **GitHub Token 配置迁入设置页**（[index.html](index.html)）：原「推广渠道 → GitHub → 添加 Personal Access Token」面板整体搬进「设置 → GitHub 发布」，共用同一套 `oauth:status` / `oauth:save-credential` / `oauth:disconnect` IPC，读写同一份凭据，不会出现两处 Token 不一致。保存改为点「保存 Token」即时生效（会先验证 Token 有效性 + 发布仓库 push 权限），不再随设置页底部「保存」提交
 - **YouTube 账号授权迁入设置页**（[index.html](index.html)）：原「推广渠道 → YouTube」面板搬进「设置 → YouTube 发布」，11 条错误文案与剪贴板兜底逻辑逐条原样迁移。新增 `cfgYtStartOAuth` / `cfgYtRefreshStatus` / `cfgYtDisconnect`

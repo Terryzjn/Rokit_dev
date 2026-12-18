@@ -319,5 +319,31 @@ contextBridge.exposeInMainWorld('api', {
   //   与 pubLaunch 分离 —— 避免老 publishers.js x adapter 的简单 `paste` 路径被错误调用。
   browserXPublish: (payload) => ipcRenderer.invoke('browser:x-publish', payload),
   // v1.x: 仅诊断 X 编辑器（不开 fill）—— 用于用户在不开填表时定位光标错位
-  browserXDiag: (payload) => ipcRenderer.invoke('browser:x-diag', payload)
+  browserXDiag: (payload) => ipcRenderer.invoke('browser:x-diag', payload),
+  // v1.30（Rokit 账号接入）：账号认证操作。
+  //   ★ 安全边界：Renderer **拿不到** Access Token / Refresh Token。
+  //     - 没有任何「读出凭据」的通道（无 load / getToken 之类）；
+  //     - HTTP 请求全部由 Main 发起，Renderer 不直接访问账号平台；
+  //     - 返回值只含「登录状态 / 账号基本信息 / 权限」，不含任何凭据。
+  //   Renderer 只能表达意图：申请验证码 / 注册 / 登录 / 退出 / 查询状态。
+  accountStatus: () => ipcRenderer.invoke('account:status'),
+  accountRequestCode: (email) => ipcRenderer.invoke('account:request-code', { email: String(email || '') }),
+  accountRegister: (payload) => ipcRenderer.invoke('account:register', {
+    email: String((payload && payload.email) || ''),
+    password: String((payload && payload.password) || ''),
+    verificationCode: String((payload && payload.verificationCode) || '')
+  }),
+  accountLogin: (payload) => ipcRenderer.invoke('account:login', {
+    email: String((payload && payload.email) || ''),
+    password: String((payload && payload.password) || '')
+  }),
+  accountLogout: () => ipcRenderer.invoke('account:logout'),
+  accountPermissions: () => ipcRenderer.invoke('account:permissions'),
+  accountStorageStatus: () => ipcRenderer.invoke('account:storage-status'),
+  // 主进程推送账号状态变化（会话失效 / 被吊销 / 账号被禁用 / 登录登出）
+  onAccountStatusChanged: (cb) => {
+    const listener = (_event, view) => { try { cb(view || {}); } catch (_e) {} };
+    ipcRenderer.on('account:status-changed', listener);
+    return function () { ipcRenderer.removeListener('account:status-changed', listener); };
+  }
 });
