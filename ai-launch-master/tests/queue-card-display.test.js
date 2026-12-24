@@ -48,6 +48,16 @@ const WORKS_SRC = [
   extractBlock(HTML, 'function renderWorks(){')
 ].join('\n');
 
+// ROKIT-PRODUCT-METRICS-BACKGROUND-REFRESH-001：
+//   renderWorks 的 Star / 下载两栏已改为共用 index.html 的 githubStatText（唯一显示规则，
+//   与悬停预览 / renderer-utils/works-stats.js 同源）。这里注入**真实**实现（从 index.html
+//   抽取后执行），不写测试副本，避免漂移。既有断言一条未改。
+const GITHUB_STAT_SRC = [
+  extractBlock(HTML, 'function hasGithubLink(w){'),
+  extractBlock(HTML, 'function githubStatText(w, field){')
+].join('\n');
+const githubStatText = new Function(GITHUB_STAT_SRC + '\nreturn githubStatText;')();
+
 function makeEl(id) {
   return {
     id: id, innerHTML: '', textContent: '', value: '', style: {},
@@ -94,10 +104,10 @@ function makeEnv(works, overrides) {
 
   const factory = new Function(
     'state', 'window', 'document', 'toast', 'findWork', 'isSampleWork', 'esc', 'pubArg',
-    'ytViewsText', 'STATUS_COLOR', 'setupWorkHover',
+    'ytViewsText', 'githubStatText', 'STATUS_COLOR', 'setupWorkHover',
     WORKS_SRC + '\nreturn { renderWorks: renderWorks };'
   );
-  const api = factory(state, host, dom, toast, findWork, isSampleWork, esc, pubArg, ytViewsText, STATUS_COLOR, setupWorkHover);
+  const api = factory(state, host, dom, toast, findWork, isSampleWork, esc, pubArg, ytViewsText, githubStatText, STATUS_COLOR, setupWorkHover);
 
   return {
     api,

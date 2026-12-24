@@ -32,6 +32,20 @@ const crypto = require('crypto');
 const logger = require('./logger');
 const paths = require('./paths');
 
+// ---------- savedVideo: 标记写入通道（唯一写入点 = caption:save-final）----------
+//
+//   · 手动清理（electron/manual-video-cleanup.js）要求 saved-videos/ 里的文件**必须有**
+//     savedVideo: 标记且指纹一致才允许删除（fail-closed）。
+//   · 本模块不直接持有 store（避免与 main.js 的单例 DB 产生第二个连接），
+//     由 main.js 通过 setSavedVideoMarkerWriter 注入写入函数。
+//   · 未注入 / 写入失败 ⇒ 保存本身仍然成功（返回结构不变），但该文件在手动清理中
+//     会因「无标记」被保护（不会被删除）——这是 fail-closed 的预期行为。
+let __savedVideoMarkerWriter = null;
+function setSavedVideoMarkerWriter(fn) {
+  __savedVideoMarkerWriter = (typeof fn === 'function') ? fn : null;
+  return __savedVideoMarkerWriter !== null;
+}
+
 // ---------- 受管成品视频目录（v1.22.3） ----------
 //
 // 「成品视频」= 字幕 + AI 配音合成出的最终 MP4。它有两个合法落点：
@@ -593,6 +607,15 @@ function registerVideoSourceIpc(ipcMain) {
         return { ok: false, error: '保存校验失败：文件大小不一致（源 ' + srcStat.size + ' / 目标 ' + destStat.size + '）' };
       }
       logger.info('[caption-burn] final video saved', { dest: dest, bytes: destStat.size });
+      // ★ 手动清理的身份保护：复制成功并校验通过后，写入 savedVideo: 标记。
+      //   指纹取**目标文件**的 stat（size / mtimeMs）。
+      //   写标记失败**绝不**影响保存结果（返回结构与既有行为完全一致）；
+      //   该文件将在手动清理中因「无标记」而受保护（不会被删除）。
+      try {
+        if (__savedVideoMarkerWriter) __savedVideoMarkerWriter(dest, destStat);
+      } catch (e) {
+        logger.warn('[caption-burn] savedVideo marker write failed', { error: String((e && e.code) || (e && e.message) || e) });
+      }
       return { ok: true, path: dest, bytes: destStat.size };
     } catch (e) {
       logger.warn('[caption-burn] save failed', { error: String((e && e.message) || e) });
@@ -642,5 +665,7 @@ module.exports = {
   clearInternalAsset,
   stashInternalAsset,
   // 只读枚举内部活动资产（副本快照）；枚举失败抛错，绝不返回空数组
-  listInternalAssets
+  listInternalAssets,
+  // savedVideo: 标记写入通道（main.js 注入；唯一写入点是 caption:save-final）
+  setSavedVideoMarkerWriter
 };

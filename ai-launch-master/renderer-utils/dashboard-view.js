@@ -814,6 +814,13 @@
             var m = pubMeta(r.platform, r.id);
             var w = r.work_id ? findWork(r.work_id) : null;
             var title = r.title || (w ? w.name : '') || '未填写标题';
+            // ★ ROKIT-PRODUCT-DELETION-DATA-CONSISTENCY-001（目标二）：
+            //   记录**有** work_id 但作品已不存在 ⇒ 追加「（作品已删除）」标记，
+            //   与「本来就未关联作品」区分开；**不**渲染指向已删作品的详情链接
+            //   （否则点击后只会进入空详情页，等于继续把它当作有效作品）。
+            var deletedMark = (!w && r.work_id)
+              ? '<span class="pt-deleted" style="color:var(--muted)">（作品已删除）</span>'
+              : '';
             // 状态来自真实发布结果：ok=已发布 / manual=手动标记 / pending=草稿待发布 / failed=发布失败
             //   unknown=历史记录没有状态字段 → "状态未知"（不冒充已发布）
             var st = r.status==='failed'
@@ -829,7 +836,7 @@
             if(!r.platform_known) platName = platName + '（平台无法确认）';
             th += '<tr>'
               +'<td class="pt-time">'+esc(absTime(r.ts)||r.time||'—')+'</td>'
-              +'<td class="pt-title" title="'+esc(title)+'">'+esc(title)+'</td>'
+              +'<td class="pt-title" title="'+esc(title)+'">'+esc(title)+deletedMark+'</td>'
               +'<td><span class="pt-plat"><span class="pt-ico" style="background:'+esc(m.color)+'">'+esc(pubChar(platName))+'</span>'+esc(platName)+'</span></td>'
               +'<td class="pt-state">'+st+'</td>'
               +'<td class="pt-acts"><button type="button" class="pt-link" onclick="openPubDetail(\''+dashArg(pubRecKey(r))+'\')">查看</button></td></tr>';

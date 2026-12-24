@@ -9,7 +9,7 @@
 //   R5  停止后文件保存成功
 //   R6  保存后回到首页
 //   R7  生成的 VideoAsset 能被现有视频预览和后续流程识别（sourceType=MANUAL_RECORDING）
-//   R8  主窗口最小化时不会产生黑屏录制（自动暂停）
+//   R8 目标窗口关闭 / 失效时给出明确反馈并停止录制（绝不改录 Rokit）
 //   R9  控制条窗口不会被捕获（标题不含 "Rokit" → 不被 isRokitWindow 误判）
 //
 // 跑的是**生产代码**：
@@ -51,7 +51,7 @@ const SRC = [
   extractBlock(HTML, 'var __manualRec = {'),
   extractBlock(HTML, 'function __manualElapsedSec(){'),
   extractBlock(HTML, 'function __manualPushState(){'),
-  extractBlock(HTML, 'function __manualShowControls(){'),
+  extractBlock(HTML, 'function __manualShowControls(opts){'),
   extractBlock(HTML, 'function __manualHideControls(){'),
   extractBlock(HTML, 'async function __manualOpenCaptureStream(){'),
   extractBlock(HTML, 'async function __manualStartRecorder(stream){'),
@@ -146,6 +146,20 @@ function makeEnv(opts) {
       captureGetRokitBounds: function () {
         return Promise.resolve(o.bounds || { ok: true, contentBounds: { x: 10, y: 20, width: 800, height: 600 }, isMinimized: false });
       },
+      // 目标软件录屏：让用户选定目标窗口（主进程复用既有选择器，候选已排除 Rokit 自身窗口）
+      captureChooseTargetSource: function () {
+        calls.chooseTarget = (calls.chooseTarget || 0) + 1;
+        const resp = (typeof o.choose === 'function')
+          ? o.choose()
+          : (o.choose || { ok: true, source: { id: 'window:77', name: 'Notepad' } });
+        return Promise.resolve(resp);
+      },
+      // 目标软件录屏：目标窗口是否仍然存在（轻量探测，不取缩略图）
+      captureSourceAlive: function (payload) {
+        calls.aliveChecks = (calls.aliveChecks || 0) + 1;
+        const resp = (typeof o.alive === 'function') ? o.alive(payload) : (o.alive || { ok: true, alive: true });
+        return Promise.resolve(resp);
+      },
       recorderControlsShow: function () { calls.shown++; return Promise.resolve({ ok: true }); },
       recorderControlsHide: function () { calls.hidden++; return Promise.resolve({ ok: true }); },
       recorderControlsSetState: function (s) { calls.states.push(s); return Promise.resolve({ ok: true }); },
@@ -201,6 +215,7 @@ function makeEnv(opts) {
   const globalNavigator = {
     mediaDevices: {
       getUserMedia: function (constraints) {
+        calls.gumCalls = (calls.gumCalls || 0) + 1;
         calls.constraints = constraints;
         return Promise.resolve(fakeStream);
       }
@@ -475,56 +490,78 @@ describe('手动录屏 · 停止与保存（R5 / R6 / R7）', () => {
 });
 
 describe('手动录屏 · 捕获约束（R8 / 60FPS / 复用既有能力）', () => {
-  it('R8 主窗口最小化时：暂停录制而不是继续录黑屏', async () => {
-    // 录制**开始后**主窗口才被最小化（开始前就最小化 → 根本不该开始）
-    const bounds = { ok: true, contentBounds: { x: 0, y: 0, width: 800, height: 600 }, isMinimized: false };
-    const env = makeEnv({ bounds: bounds });
+  it('R8 目标窗口关闭 / 失效时：明确提示并停止录制（不切换到 Rokit 源）', async () => {
+    // 录制**开始后**目标窗口才被关闭（开始前就失效 → 根本不该开始）
+    let alive = { ok: true, alive: true };
+    const env = makeEnv({ alive: function () { return alive; } });
     await env.api.__manualStart();
     await flush();
     expect(env.calls.media.some((c) => c.op === 'start')).toBe(true);
+    const gumCallsBefore = env.calls.gumCalls;
 
-    // 现在主窗口被最小化 → 守卫应暂停录制（而不是继续录黑屏）
-    bounds.isMinimized = true;
-    env.runIntervals();      // 手动触发最小化守卫（生产代码每 1.5s 轮询）
+    // 现在目标窗口被关闭 → 守卫应停止录制并明确提示（而不是改录 Rokit）
+    alive = { ok: true, alive: false };
+    env.runIntervals();      // 手动触发目标窗口守卫（生产代码每 1.5s 轮询）
     await flush();
 
-    const pauseCalls = env.calls.media.filter((c) => c.op === 'pause');
-    expect(pauseCalls.length).toBeGreaterThan(0);
-    const last = env.calls.states[env.calls.states.length - 1];
-    expect(last.state).toBe('PAUSED');
+    expect(env.calls.media.some((c) => c.op === 'stop')).toBe(true);
+    expect(env.calls.toasts.some((t) => /目标窗口已关闭或不可见/.test(t.msg))).toBe(true);
+    // **绝不**改用 Rokit 源：没有第二次拉流，登记的源 id 仍是目标窗口
+    expect(env.calls.gumCalls).toBe(gumCallsBefore);
+    expect(env.api.__manualRec.captureSourceId).toBe('window:77');
+    expect(env.calls.constraints.video.mandatory.chromeMediaSourceId).toBe('window:77');
   });
 
-  it('开始前主窗口就已最小化 → 明确报错，不开始录制', async () => {
-    const env = makeEnv({ bounds: { ok: true, contentBounds: { x: 0, y: 0, width: 800, height: 600 }, isMinimized: true } });
+  it('开始前目标窗口就已失效 → 明确报错，不开始录制', async () => {
+    const env = makeEnv({ alive: { ok: true, alive: false } });
     const res = await env.api.__manualStart();
     expect(res.ok).toBe(false);
+    expect(res.error).toBe('target-window-gone');
     expect(env.calls.media.some((c) => c.op === 'start')).toBe(false);
+    expect(env.calls.toasts.some((t) => /目标窗口.*已关闭或不可见/.test(t.msg))).toBe(true);
   });
 
-  it('只捕获 Rokit 主窗口，且保持 60 FPS 上限', async () => {
+  it('只捕获用户选定的目标窗口，且保持 60 FPS 上限', async () => {
     const env = makeEnv();
     await env.api.__manualStart();
     await flush();
     const c = env.calls.constraints;
     expect(c.video.mandatory.chromeMediaSource).toBe('desktop');
+    // 录的是用户选定的目标窗口，**不是** Rokit 主窗口
+    expect(c.video.mandatory.chromeMediaSourceId).toBe('window:77');
+    expect(c.video.mandatory.chromeMediaSourceId).not.toBe('window:1');
     expect(c.video.mandatory.maxFrameRate).toBe(60);
     expect(c.audio).toBe(false);
-    // 不 fallback 到 getDisplayMedia（避免整屏被录）
+    // 选窗走主进程既有选择器（不另起一套）
     const src = extractBlock(HTML, 'async function __manualOpenCaptureStream(){');
+    expect(src).toMatch(/window\.api\.captureChooseTargetSource/);
+    // 不 fallback 到 getDisplayMedia（避免整屏被录）
     expect(src).not.toMatch(/getDisplayMedia/);
   });
 
-  it('找不到 Rokit 主窗口源时明确报错，不静默退回全屏', async () => {
-    const env = makeEnv({ sources: { ok: true, sources: [{ id: 'window:9', name: 'Other', isRokitWindow: false }] } });
-    const res = await env.api.__manualStart();
-    expect(res.ok).toBe(false);
-    expect(env.calls.toasts.some((t) => /找不到 Rokit 主窗口/.test(t.msg))).toBe(true);
+  it('未选择目标窗口 / 选择失败时明确报错，不静默退回全屏，也不退回录 Rokit', async () => {
+    // 用户取消选择
+    const cancelled = makeEnv({ choose: { ok: false, error: 'cancelled' } });
+    const r1 = await cancelled.api.__manualStart();
+    expect(r1.ok).toBe(false);
+    expect(cancelled.calls.media.some((c) => c.op === 'start')).toBe(false);
+    expect(cancelled.calls.constraints).toBeUndefined();   // 根本没有拉流
+    expect(cancelled.calls.toasts.some((t) => /已取消选择目标窗口/.test(t.msg))).toBe(true);
+
+    // 没有可录制的目标窗口（只有 Rokit 自身窗口）
+    const none = makeEnv({ choose: { ok: false, error: 'no-target-window' } });
+    const r2 = await none.api.__manualStart();
+    expect(r2.ok).toBe(false);
+    expect(none.calls.media.some((c) => c.op === 'start')).toBe(false);
+    expect(none.calls.constraints).toBeUndefined();
+    expect(none.calls.toasts.some((t) => /未找到可录制的目标窗口/.test(t.msg))).toBe(true);
   });
 
   it('复用既有 capture / save IPC，不另起一套录屏服务', () => {
     const src = extractBlock(HTML, 'async function __manualOpenCaptureStream(){');
-    expect(src).toMatch(/window\.api\.captureListSources/);
-    expect(src).toMatch(/window\.api\.captureGetRokitBounds/);
+    expect(src).toMatch(/window\.api\.captureChooseTargetSource/);
+    expect(src).toMatch(/window\.api\.captureSourceAlive/);
+    expect(src).toMatch(/window\.api\.captureProbe/);
     const saveSrc = extractBlock(HTML, 'window.__manualSave = async function(){');
     expect(saveSrc).toMatch(/window\.api\.demoSaveRecording/);
     // 没有自定义的 save-recording 通道

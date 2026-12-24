@@ -4,6 +4,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { EventEmitter } = require('events');
 
 // ★ S3-R4：本模块**唯一**的「删除文件」入口（原子落盘序列的临时文件 / 备份清理）。
@@ -181,6 +182,23 @@ const PLAN_DRAFT_OWNER_RE = /^draft_[0-9a-z]+(_[0-9a-z]+)*$/;
 //   · 删除作品时（deleteWork）按这个前缀清理**该作品自己的**那一行映射，
 //     避免留下孤儿映射（作品已删、映射仍在 → 该视频永远被判为"仍被引用"）。
 const FINAL_VIDEO_KEY_PREFIX = 'finalVideo:';
+
+// 「用户主动保存的视频」标记的键前缀（settings_kv 表，**不新增表**）。
+//   键：savedVideo:<sha256(规范化绝对路径)>   值：JSON { path, bytes, mtimeMs, savedAt }
+//   · 键里存的是**哈希**（Windows 路径含 '\' 与 ':'，不适合直接作键），
+//     因此值里必须存**明文 path** 供 electron/manual-video-cleanup.js 比对。
+//   · 规范化口径必须与 manual-video-cleanup.js 的 pathKey() **完全一致**：
+//     path.resolve + win32 小写。
+//   · 用途：saved-videos/ 里的文件**必须有**标记且指纹一致才允许手动清理（fail-closed）。
+const SAVED_VIDEO_MARKER_PREFIX = 'savedVideo:';
+
+function savedVideoMarkerKey(absPath) {
+  const raw = String(absPath == null ? '' : absPath).trim();
+  if (!raw) throw new Error('saved-video-marker:empty-path');
+  const resolved = path.resolve(raw);
+  const norm = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  return SAVED_VIDEO_MARKER_PREFIX + crypto.createHash('sha256').update(norm, 'utf8').digest('hex');
+}
 
 // 统一引用枚举入口的四类引用来源标识（P1-1）。
 //   mapping 作品最新成品映射（settings_kv / finalVideo:<workId>）
@@ -4024,6 +4042,65 @@ class Store {
     return Object.keys(kv)
       .filter(function (k) { return k.indexOf(p) === 0; })
       .map(function (k) { return { k: k, v: kv[k] }; });
+  }
+
+  // ---------- savedVideo: 标记（手动清理的身份保护，只增不改）----------
+  //
+  //   ★ 只写 / 读 settings_kv，**不新增表、不改任何引用判定逻辑**。
+  //   ★ 唯一写入点：electron/video-source.js 的 caption:save-final 复制成功之后。
+  //
+  //   指纹取**目标文件**的 stat（size / mtimeMs），删除时由 manual-video-cleanup.js 复核。
+
+  /** 写入（或覆盖）一个 savedVideo: 标记。absPath 必须是已落盘的目标文件绝对路径。 */
+  markSavedVideo(absPath, stat) {
+    const key = savedVideoMarkerKey(absPath);
+    const st = stat || {};
+    const size = Number(st.size);
+    const mtime = Number(st.mtimeMs);
+    if (!isFinite(size) || size < 0) throw new Error('saved-video-marker:invalid-size');
+    if (!isFinite(mtime) || mtime <= 0) throw new Error('saved-video-marker:invalid-mtime');
+    const payload = JSON.stringify({
+      path: path.resolve(String(absPath).trim()),
+      bytes: size,
+      mtimeMs: Math.round(mtime),
+      savedAt: new Date().toISOString()
+    });
+    this.upsertSettingKv(key, payload);
+    return { ok: true, key: key };
+  }
+
+  /**
+   * 列出全部 savedVideo: 标记。
+   *   返回 [{ key, path, bytes, mtimeMs }]
+   *   ★ 值解析失败 / 路径为空或非字符串 ⇒ path 为 ''（调用方必须按「标记损坏」处理，
+   *     对应文件受保护，**不得**静默跳过）。
+   */
+  listSavedVideoMarkers() {
+    const rows = this._listSettingKv(SAVED_VIDEO_MARKER_PREFIX) || [];
+    const out = [];
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i] || {};
+      const key = String(row.k == null ? '' : row.k);
+      if (!key) continue;
+      let parsed = null;
+      try { parsed = JSON.parse(String(row.v == null ? '' : row.v)); } catch (_e) { parsed = null; }
+      const p = (parsed && typeof parsed.path === 'string') ? parsed.path.trim() : '';
+      out.push({
+        key: key,
+        path: p,
+        bytes: (parsed && typeof parsed.bytes === 'number' && isFinite(parsed.bytes)) ? parsed.bytes : null,
+        mtimeMs: (parsed && typeof parsed.mtimeMs === 'number' && isFinite(parsed.mtimeMs)) ? parsed.mtimeMs : null
+      });
+    }
+    return out;
+  }
+
+  /** 按键删除一个 savedVideo: 标记（文件删除成功后由清理模块调用）。 */
+  deleteSavedVideoMarkerByKey(key) {
+    const k = String(key || '');
+    if (!k) return { ok: false, error: 'missing key' };
+    if (k.indexOf(SAVED_VIDEO_MARKER_PREFIX) !== 0) return { ok: false, error: 'not-a-saved-video-marker' };
+    return this.deleteSettingKv(k);
   }
 
   // ---------- 计划视频引用扫描（内部）----------

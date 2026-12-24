@@ -306,6 +306,7 @@
   /* v1.21: 线上配音配置的连接 / 生成状态徽章（与公众号连通性测试共用） */
   .cfg-pat-hint.bad{color:var(--danger);font-weight:600}
   .cfg-pat-hint.validating{color:var(--primary-dark);font-weight:600}
+  /* v1.30: Rokit 账号区 —— 警告态提示（服务不可达 / 加密不可用 / 会话失效） */
   .cfg-pat-hint.warn{color:#b8860b;font-weight:600}
   /* v1.30: Rokit 账号区 —— 权限代码小标签 */
   .cfg-chip{display:inline-block;padding:2px 8px;border:1px solid var(--line);border-radius:999px;font-size:11.5px;color:var(--muted);background:var(--bg)}
@@ -1088,6 +1089,10 @@
   /* v1.8：GitHub 数据刷新中 - 卡片淡灰 + 不响应点击，数字不清空 */
   .wcard.ghs-loading{opacity:.55;pointer-events:none;cursor:wait}
   .wcard.ghs-loading .wm .wv b{color:var(--muted);font-style:italic}
+  /* ROKIT-PRODUCT-METRICS-BACKGROUND-REFRESH-001：后台刷新中的**非阻断**视觉反馈。
+     只降数字透明度，**绝不含pointer-events:none / cursor:wait** —— 网络延迟期间
+     作品列表必须完全可点击（ghs-loading 已不再被 works-stats.js 使用）。 */
+  .wcard.ghs-pending .wm .wv b{opacity:.55}
   #refreshWorksBtn[disabled]{opacity:.6;cursor:wait}
   .wmenu button{display:block;width:100%;text-align:left;border:none;background:transparent;padding:7px 10px;font-size:12.5px;font-family:inherit;color:var(--ink);border-radius:6px;cursor:pointer}
   .wmenu button:hover{background:var(--primary-soft);color:var(--primary-dark)}
@@ -2296,9 +2301,10 @@
         <button class="cfg-nav-item" data-section="cfg-sec-github" onclick="cfgNavJump('cfg-sec-github')"><span class="ni-icon">🐙</span><span class="ni-text"><div class="ni-title">GitHub 发布</div><div class="ni-sub">Token · 发布仓库</div></span></button>
         <button class="cfg-nav-item" data-section="cfg-sec-youtube" onclick="cfgNavJump('cfg-sec-youtube')"><span class="ni-icon">▶️</span><span class="ni-text"><div class="ni-title">YouTube 发布</div><div class="ni-sub">Google 官方授权</div></span></button>
         <button class="cfg-nav-item" data-section="cfg-sec-wechat" onclick="cfgNavJump('cfg-sec-wechat')"><span class="ni-icon">微</span><span class="ni-text"><div class="ni-title">公众号草稿</div><div class="ni-sub">官方草稿箱 API</div></span></button>
+        <!-- v1.30（Rokit 账号接入）：账号入口是**设置页的一个分区**，不新增一级导航。 -->
         <button class="cfg-nav-item" data-section="cfg-sec-account" onclick="cfgNavJump('cfg-sec-account')"><span class="ni-icon">👤</span><span class="ni-text"><div class="ni-title">Rokit 账号</div><div class="ni-sub">登录 · 注册 · 账号信息</div></span></button>
         <button class="cfg-nav-item" data-section="cfg-sec-theme" onclick="cfgNavJump('cfg-sec-theme')"><span class="ni-icon">🎨</span><span class="ni-text"><div class="ni-title">主题与显示</div><div class="ni-sub">明/暗主题与字号</div></span></button>
-        <button class="cfg-nav-item" data-section="cfg-sec-cache" onclick="cfgNavJump('cfg-sec-cache')"><span class="ni-icon">🧹</span><span class="ni-text"><div class="ni-title">视频缓存管理</div><div class="ni-sub">录屏 · 合成成品</div></span></button>
+        <button class="cfg-nav-item" data-section="cfg-sec-cache" onclick="cfgNavJump('cfg-sec-cache')"><span class="ni-icon">🧹</span><span class="ni-text"><div class="ni-title">视频缓存管理</div><div class="ni-sub">保存的视频 · 保留的录屏</div></span></button>
       </aside>
 
       <form onsubmit="saveCfg(event)">
@@ -2374,6 +2380,35 @@
         </div>
 
         <div class="cfg-section" id="cfg-sec-wechat" data-section="cfg-sec-wechat">
+
+          <div class="cfg-title" style="font-weight:700;font-size:13.5px;margin:8px 0 4px">微信公众号草稿箱</div>
+
+          <div class="msub">使用公众号官方接口创建图文草稿，不会直接发布。请先在公众号后台上传封面图片并填写其素材 ID；接口调用还要求账号已开通权限且服务器出口 IP 在白名单内。凭据经系统级加密后保存在本机（详见下方「本机加密存储」说明）。</div>
+
+          <div class="cfg-wechat-hint" style="margin:6px 0 10px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);font-size:12.5px;line-height:1.55;color:var(--muted)">
+            <b style="color:var(--primary-dark)">⚠️ IP 白名单</b>：调用 <code>/cgi-bin/token</code> 时微信会校验来源 IP。请到 <b>公众号后台 → 开发 → 基本配置 → 公众号开发信息 → IP 白名单</b> 填入本机外网 IP（家庭宽带 / 服务器 IP）；本机内网 IP（如 192.168.x.x / 10.x）需开启 NAT 穿透或部署到公网服务器。
+          </div>
+
+          <div class="cfg-wechat-hint" style="margin:6px 0 10px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);font-size:12.5px;line-height:1.55;color:var(--muted)">
+            <b style="color:var(--primary-dark)">🔒 本机加密存储</b>：AppID / AppSecret / 封面素材 ID 全部经系统级加密（Windows DPAPI）加密后保存在本机，<b>不会</b>以明文写入数据库或配置文件，<b>不会</b>上传到 Rokit 服务端。为安全起见，已保存的凭据<b>不会回显</b>到本页面；如需修改，请在下方重新输入后保存（留空 = 保留原值）。
+          </div>
+
+          <div class="field"><label>公众号 AppID</label><input id="cfgWechatAppId" type="text" placeholder="wx 开头的公开标识符" autocomplete="off" spellcheck="false"/><div class="cfg-pat-hint" id="cfgWechatStatusAppId">未配置</div></div>
+
+          <div class="field"><label>公众号 AppSecret</label><input id="cfgWechatAppSecret" type="password" placeholder="公众号密钥（仅本机加密保存）" autocomplete="off" spellcheck="false"/><div class="cfg-pat-hint" id="cfgWechatStatusAppSecret">未配置</div></div>
+
+          <div class="field"><label>封面素材 ID（thumb_media_id）</label><input id="cfgWechatThumb" type="text" placeholder="在公众号素材管理中上传封面后填写其 ID" autocomplete="off" spellcheck="false"/><div class="cfg-pat-hint" id="cfgWechatStatusThumb">未配置</div></div>
+
+          <div id="cfgWechatConnStatus" class="cfg-pat-hint" style="margin:4px 0 8px"></div>
+
+          <div style="display:flex;justify-content:flex-end;gap:8px"><button class="btn ghost sm" type="button" onclick="testWechatConnection()">测试连接</button><button class="btn ghost sm" type="button" onclick="clearWechatConfig()">清除公众号配置</button></div>
+
+        </div>
+
+        <!-- v1.30（Rokit 账号接入，任务 ROKIT-STAGE3-DESKTOP-ACCOUNT-INTEGRATION-001）
+             · 账号**可选**：不登录不影响任何本地创作 / 作品 / 素材功能
+             · Token 只在 Electron Main 内以 safeStorage 密文保存，**本页永远看不到**
+             · 第三方平台凭据（AppID / AppSecret / Cookie / Token）继续只存本机，与本区无关 -->
         <div class="cfg-section" id="cfg-sec-account" data-section="cfg-sec-account">
 
           <div class="cfg-title" style="font-weight:700;font-size:13.5px;margin:8px 0 4px">👤 Rokit 账号</div>
@@ -2441,26 +2476,6 @@
           </div>
 
         </div>
-
-          <div class="cfg-title" style="font-weight:700;font-size:13.5px;margin:8px 0 4px">微信公众号草稿箱</div>
-
-          <div class="msub">使用公众号官方接口创建图文草稿，不会直接发布。请先在公众号后台上传封面图片并填写其素材 ID；接口调用还要求账号已开通权限且服务器出口 IP 在白名单内。凭据只保存在本机系统凭据管理器。</div>
-
-          <div class="cfg-wechat-hint" style="margin:6px 0 10px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);font-size:12.5px;line-height:1.55;color:var(--muted)">
-            <b style="color:var(--primary-dark)">⚠️ IP 白名单</b>：调用 <code>/cgi-bin/token</code> 时微信会校验来源 IP。请到 <b>公众号后台 → 开发 → 基本配置 → 公众号开发信息 → IP 白名单</b> 填入本机外网 IP（家庭宽带 / 服务器 IP）；本机内网 IP（如 192.168.x.x / 10.x）需开启 NAT 穿透或部署到公网服务器。
-          </div>
-
-          <div class="field"><label>公众号 AppID</label><input id="cfgWechatAppId" type="text" placeholder="wx 开头的公开标识符" autocomplete="off" spellcheck="false"/><div class="cfg-pat-hint" id="cfgWechatStatus">未配置</div></div>
-
-          <div class="field"><label>公众号 AppSecret</label><input id="cfgWechatAppSecret" type="text" placeholder="公众号密钥（仅本机 OS 凭据管理器保存）" autocomplete="off" spellcheck="false"/></div>
-
-          <div class="field"><label>封面素材 ID（thumb_media_id）</label><input id="cfgWechatThumb" type="text" placeholder="在公众号素材管理中上传封面后填写其 ID" autocomplete="off" spellcheck="false"/></div>
-
-          <div id="cfgWechatConnStatus" class="cfg-pat-hint" style="margin:4px 0 8px"></div>
-
-          <div style="display:flex;justify-content:flex-end;gap:8px"><button class="btn ghost sm" type="button" onclick="testWechatConnection()">测试连接</button><button class="btn ghost sm" type="button" onclick="clearWechatConfig()">清除公众号配置</button></div>
-
-        </div>
         <div class="cfg-section" id="cfg-sec-theme" data-section="cfg-sec-theme">
 
           <div class="cfg-title" style="font-weight:700;font-size:13.5px;margin:8px 0 4px">🎨 主题与显示</div>
@@ -2475,50 +2490,45 @@
 
         </div>
 
-        <!-- v1.28：视频缓存管理（第七个设置分区）
-             · 只清理两个固定的临时目录：temp/videos/recorder（手动录屏）与 temp/videos/final（配音合成成品）
+        <!-- v1.29：视频缓存管理（唯一分区）
+             · 只管理两个真实目录：videos/（保留的录屏）与 saved-videos/（保存的成品）
              · renderer 永远不提交任意删除路径，只提交主进程扫描阶段发放的一次性 token
-             · 所有文件名 / 错误信息一律用 textContent 展示，绝不拼进 innerHTML -->
+             · 所有文件名 / 原因 / 错误码一律用 textContent 写入，绝不拼进 innerHTML -->
         <div class="cfg-section" id="cfg-sec-cache" data-section="cfg-sec-cache">
 
           <div class="cfg-title" style="font-weight:700;font-size:13.5px;margin:8px 0 4px">🧹 视频缓存管理</div>
 
-          <div class="msub">查看并手动清理两类<b>临时</b>视频缓存。只会删除本机临时目录里的文件，<b>不会</b>动已发布作品、已保存视频、素材库与配音文件。建议先「打开文件夹」把想保留的视频复制到其它位置，再回来清理。</div>
+          <div class="msub">只管理 <b>videos/</b>（保留的录屏）与 <b>saved-videos/</b>（保存的成品）两个目录；<b>不会</b>动其它工作目录、任何临时目录与已发布作品。未通过安全校验的文件一律受保护，不会被清理。删除前必须二次确认。</div>
 
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0">
-            <button type="button" class="btn ghost sm" id="cfgCacheScanBtn" onclick="cfgCacheScan()">重新扫描</button>
+            <button type="button" class="btn ghost sm" id="cfgCacheOpenRetained" onclick="cfgVideoOpenFolder('retainedVideos')">打开 videos 文件夹</button>
+            <button type="button" class="btn ghost sm" id="cfgCacheOpenSaved" onclick="cfgVideoOpenFolder('savedVideos')">打开 saved-videos 文件夹</button>
+            <button type="button" class="btn sm" id="cfgCacheCleanAllBtn" onclick="cfgVideoCleanAskConfirm()">清理</button>
             <span id="cfgCacheScanStatus" style="font-size:12.5px;color:var(--muted)">尚未扫描</span>
           </div>
 
-          <div class="field" id="cfgCacheGroupRecorder">
-            <label>手动录屏缓存（临时目录）</label>
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-              <button type="button" class="btn ghost sm" id="cfgCacheOpenRecorder" onclick="cfgCacheOpenFolder('recorder')">打开文件夹</button>
-              <button type="button" class="btn ghost sm" id="cfgCacheCleanRecorder" onclick="cfgCacheClean('recorder')">清理</button>
-              <span id="cfgCacheRecorderStat" style="font-size:12.5px;color:var(--muted)">—</span>
-            </div>
-            <div id="cfgCacheRecorderReasons" class="msub" style="margin:6px 0 0;color:var(--muted)"></div>
+          <div class="field" id="cfgCacheGroupRetained">
+            <label>保留的录屏（videos/）</label>
+            <div id="cfgCacheRetainedStat" style="font-size:12.5px;color:var(--muted)">—</div>
+            <div id="cfgCacheRetainedReasons" class="msub" style="margin:6px 0 0;color:var(--muted)"></div>
           </div>
 
-          <div class="field" id="cfgCacheGroupFinal">
-            <label>配音合成临时成品（临时目录）</label>
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-              <button type="button" class="btn ghost sm" id="cfgCacheOpenFinal" onclick="cfgCacheOpenFolder('final')">打开文件夹</button>
-              <button type="button" class="btn ghost sm" id="cfgCacheCleanFinal" onclick="cfgCacheClean('final')">清理</button>
-              <span id="cfgCacheFinalStat" style="font-size:12.5px;color:var(--muted)">—</span>
-            </div>
-            <div id="cfgCacheFinalReasons" class="msub" style="margin:6px 0 0;color:var(--muted)"></div>
+          <div class="field" id="cfgCacheGroupSaved">
+            <label>保存的成品（saved-videos/）</label>
+            <div id="cfgCacheSavedStat" style="font-size:12.5px;color:var(--muted)">—</div>
+            <div id="cfgCacheSavedReasons" class="msub" style="margin:6px 0 0;color:var(--muted)"></div>
           </div>
 
           <!-- 二次确认：只有点「确认清理」才会调用 purge；「取消」绝不调用 -->
           <div id="cfgCacheConfirm" style="display:none;margin-top:12px;padding:12px;border:1px solid var(--line);border-radius:10px">
             <div id="cfgCacheConfirmText" style="font-size:12.5px;line-height:1.8;white-space:pre-wrap"></div>
             <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px">
-              <button type="button" class="btn ghost sm" id="cfgCacheConfirmCancel" onclick="cfgCacheConfirmCancel()">取消</button>
-              <button type="button" class="btn sm" id="cfgCacheConfirmOk" onclick="cfgCacheConfirmOk()">确认清理</button>
+              <button type="button" class="btn ghost sm" id="cfgCacheConfirmCancelBtn" onclick="cfgVideoConfirmCancel()">取消</button>
+              <button type="button" class="btn sm" id="cfgCacheConfirmOkBtn" onclick="cfgVideoConfirmOk()">确认清理</button>
             </div>
           </div>
 
+          <div id="cfgCacheProgress" style="margin-top:10px;font-size:12.5px;color:var(--muted)"></div>
           <div id="cfgCacheResult" style="margin-top:12px;font-size:12.5px;line-height:1.8;white-space:pre-wrap;color:var(--muted)"></div>
         </div>
 
@@ -2697,7 +2707,7 @@
     <div style="font-size:13px;color:var(--ink);line-height:1.7;margin-top:8px">
 
       <div style="font-weight:700;color:var(--primary-dark);margin:10px 0 4px">Q1. 为什么推广渠道里没有「账号 / 密码」字段？</div>
-      <div style="color:var(--muted);margin-bottom:4px">Rokit 不存你的平台账号密码。大多数内置平台通过内嵌浏览器登录；微信公众号可选用官方 API 创建草稿，AppID / AppSecret 由本机系统凭据管理器保护。</div>
+      <div style="color:var(--muted);margin-bottom:4px">Rokit 不存你的平台账号密码。大多数内置平台通过内嵌浏览器登录；微信公众号可选用官方 API 创建草稿，AppID / AppSecret 由本机系统级加密保护。</div>
 
       <div style="font-weight:700;color:var(--primary-dark);margin:10px 0 4px">Q2. 登录态存在哪？怎么换电脑？</div>
       <div style="color:var(--muted);margin-bottom:4px"><code>%APPDATA%/Rokit/Partitions/pub/</code>（与 SQLite 同目录分区，Chromium 加密）。<b>不做云同步</b>——换电脑 = 在新 Rokit 上重新登录每个平台。配合浏览器自带密码管理器可一键登录。</div>
@@ -3406,56 +3416,67 @@
     // v1.21：线上 AI 配音（OpenAI TTS / ElevenLabs TTS）配置面板。
     //   只读 keytar 的「是否已配置」布尔值与非敏感参数，**不发任何线上请求**。
     cfgVoiceRefresh();
+
+    // v1.28：视频缓存管理 —— 打开设置页时自动扫描一次（只读，不删除任何文件）
+    try{ if(typeof window.cfgVideoCacheScan==='function') window.cfgVideoCacheScan(); }catch(_e){}
+
+    // v1.29（ROKIT-WECHAT-CREDENTIAL-ENCRYPTION-001）：公众号凭据**不回显**。
+    //   旧实现调 `wechatCredentialsLoad` 把明文 AppID / AppSecret 拉回渲染层 —— 已整体移除该通道。
+    //   现在只调 `wechatCredentialsStatus`（仅布尔值 / 缺失字段名），按「已配置 / 未配置」显示徽章。
+    //   输入框保持为空：留空 = 保留已保存的原值（用户要改就重新输入）。
+
     // v1.30（Rokit 账号接入）：刷新账号登录状态。
     //   只取「登录状态 / 账号基本信息 / 权限」—— 账号令牌永远不进入渲染层。
     //   账号服务不可达时**静默降级**（不打断设置页其它分区）。
     try{ if(window.rokitAccountPanel && typeof window.rokitAccountPanel.refresh==='function') window.rokitAccountPanel.refresh(); }catch(_e){}
 
-    // v1.28：视频缓存管理 —— 打开设置页时自动扫描一次（只读，不删除任何文件）
-    try{ if(typeof window.cfgCacheScan==='function') window.cfgCacheScan(); }catch(_e){}
-
-    // v1.1：先用 credentials-load 拉真实值（keytar 当前内容），再调 credentials-status 算缺失列表
-    //   之前仅 status 取布尔、用 placeholder「掩码」反推，造成「圆点 ≠ 已保存」的视觉错觉且无法校验
-    var wechatStatus=document.getElementById('cfgWechatStatus');
     var appIdInput=document.getElementById('cfgWechatAppId');
     var appSecretInput=document.getElementById('cfgWechatAppSecret');
     var thumbInput=document.getElementById('cfgWechatThumb');
     if(appIdInput) appIdInput.value='';
     if(appSecretInput) appSecretInput.value='';
     if(thumbInput) thumbInput.value='';
-    // 先回填真实值
-    if(window.api && typeof window.api.wechatCredentialsLoad==='function'){
-      window.api.wechatCredentialsLoad().then(function(v){
-        if(!v) return;
-        if(appIdInput && typeof v.appId==='string') appIdInput.value=v.appId;
-        if(appSecretInput && typeof v.appSecret==='string') appSecretInput.value=v.appSecret;
-        if(thumbInput && typeof v.thumbMediaId==='string') thumbInput.value=v.thumbMediaId;
-      }).catch(function(){});
-    }
-    // 再算状态显示（基于真实 keytar 读取，不依赖输入框 value）
-    if(wechatStatus && window.api && typeof window.api.wechatCredentialsStatus==='function'){
-      wechatStatus.textContent='检查公众号配置…';
+    if(window.api && typeof window.api.wechatCredentialsStatus==='function'){
+      var wechatStatusEls={
+        appId:document.getElementById('cfgWechatStatusAppId'),
+        appSecret:document.getElementById('cfgWechatStatusAppSecret'),
+        thumbMediaId:document.getElementById('cfgWechatStatusThumb')
+      };
+      var wechatStatus=wechatStatusEls.appId;
+      if(wechatStatus) wechatStatus.textContent='检查公众号配置…';
       window.api.wechatCredentialsStatus().then(function(status){
         var s = status || {};
-        var configured = !!(s.hasAppId && s.hasAppSecret && s.hasThumbMediaId);
-        var msg;
-        if (configured) {
-          msg = s.persisted
-            ? '● 已配置（三个字段均已保存到本机系统凭据管理器）'
-            : '● 已配置（⚠ 本机系统凭据管理器不可用，仅存内存，重启后丢失）';
-        } else {
-          var missingLabels = {
-            appId: 'AppID',
-            appSecret: 'AppSecret',
-            thumbMediaId: '封面素材 ID'
-          };
-          var miss = (s.missing || []).map(function(k){return missingLabels[k] || k;}).join('、');
-          msg = '✗ 待补全：' + (miss || '三个字段') + ' 尚未配置';
+        var labels = { appId:'AppID', appSecret:'AppSecret', thumbMediaId:'封面素材 ID' };
+        // 逐字段徽章：已配置 / 未配置（不含真实值）
+        Object.keys(wechatStatusEls).forEach(function(k){
+          var el = wechatStatusEls[k];
+          if(!el) return;
+          var has = !!s['has' + k.charAt(0).toUpperCase() + k.slice(1)];
+          el.textContent = has ? ('● 已配置' + (s.persisted ? '（本机加密保存）' : '')) : ('✗ 未配置');
+          el.className = 'cfg-pat-hint' + (has ? ' ok' : '');
+        });
+        // 汇总提示
+        if(wechatStatus){
+          var configured = !!(s.hasAppId && s.hasAppSecret && s.hasThumbMediaId);
+          var msg;
+          if (configured) {
+            msg = s.persisted
+              ? '● 已配置（三个字段均已加密保存到本机，不会上传）'
+              : '● 已配置（⚠ 本机加密存储不可用，凭据未能安全保存）';
+          } else {
+            var miss = (s.missing || []).map(function(k){return labels[k] || k;}).join('、');
+            msg = '✗ 待补全：' + (miss || '三个字段') + ' 尚未配置';
+          }
+          // 系统加密不可用 ⇒ 明确告知用户「无法安全保存」（任务 §6：不退回明文，也不假装已保护）
+          if (s.encryptionAvailable === false) {
+            msg = '⚠ 当前系统无法安全保存公众号凭据：' + (s.error || '系统级加密服务不可用')
+              + '（已保存的凭据不会以明文形式写入磁盘）';
+          }
+          wechatStatus.textContent = msg;
+          wechatStatus.className = 'cfg-pat-hint' + (configured && s.encryptionAvailable !== false ? ' ok' : '');
         }
-        wechatStatus.textContent = msg;
-        wechatStatus.className = 'cfg-pat-hint' + (configured ? ' ok' : '');
       }).catch(function(){
-        var wechatStatusEl=document.getElementById('cfgWechatStatus');
+        var wechatStatusEl=document.getElementById('cfgWechatStatusAppId');
         if(wechatStatusEl){wechatStatusEl.textContent='读取配置失败';wechatStatusEl.className='cfg-pat-hint bad';}
       });
     }
@@ -3472,406 +3493,468 @@
 
   /* ===== 视频缓存管理（设置页 · 第七分区）=====
      安全约束：
-       · 只通过 window.api.videoCacheScan / videoCacheOpenFolder / videoCachePurge 三个窄范围 API 与主进程通信；
+       · 只通过 window.api.manualCleanupScan / manualCleanupOpenFolder / manualCleanupPurge 三个窄范围 API 与主进程通信；
        · renderer 永远不提交任意删除路径：删除目标一律是主进程扫描阶段发放的一次性 token；
-       · 所有文件名 / 错误信息一律用 textContent 展示，绝不拼进 innerHTML；
-       · 扫描失败必须明确报告，绝不显示成"没有缓存"或空目录；
-       · 打开文件夹后原批次 token 立即作废，必须重新扫描。
+       · 所有文件名 / 原因 / 错误码一律用 textContent 写入，绝不拼接 HTML 字符串；
+       · 扫描失败必须明确报告，绝不显示成「没有文件」或空目录；
+       · 打开文件夹后原批次 token 立即作废，必须重新扫描；
+       · 「取消」绝不调用 purge；只有「确认清理」才提交 token。
   */
-  var __cfgCacheState = {
+  var __cfgVideoState = {
     scanned: false,
     groups: null,
-    tokens: { recorder: [], final: [] },
-    confirmGroup: '',
-    // ★ 二次确认快照：打开确认时固定（独立副本），扫描 / 取消 / 提交前统一失效。
-    //   目的：用户确认的对象与最终提交给主进程的对象必须是同一批 token。
+    tokens: { savedVideos: [], retainedVideos: [] },
+    // ★ 二次确认快照：打开确认时固定（独立副本），扫描 / 取消 / 提交前统一失效
     confirmTokens: [],
     confirmCount: 0,
     confirmBytes: 0,
     confirmValid: false,
     busy: false,
-    // ★ Q-02：扫描请求合并标记。busy 期间到达的扫描请求不再被静默丢弃，
-    //   而是登记为 pending，由当前扫描结束后的补偿扫描统一消费一次。
-    //   ★ busy 含义完全不变：仅表示「有一次扫描正在飞行中」，不扩展为通用操作锁。
+    // ★ 扫描请求合并标记：busy 期间到达的扫描请求登记为 pending，由补偿扫描统一消费一次
     pendingScan: false
   };
 
-  function __cfgCacheBytes(n){
-    n = Number(n); if(!isFinite(n) || n<0) n = 0;
-    if(n < 1024) return n + ' B';
-    if(n < 1048576) return (n/1024).toFixed(1) + ' KB';
-    if(n < 1073741824) return (n/1048576).toFixed(1) + ' MB';
-    return (n/1073741824).toFixed(2) + ' GB';
+  var __cfgVideoGroupKeys = ['savedVideos', 'retainedVideos'];
+  var __cfgVideoBatch = 100;   // 每批最多 100 个 token
+
+  function __cfgVideoSetText(id, text){
+    var el = document.getElementById(id);
+    if(!el) return;
+    // ★ 只用 textContent：绝不把不可信文件名 / 原因码拼进 innerHTML
+    el.textContent = String(text == null ? '' : text);
+  }
+
+  function __cfgVideoBytes(n){
+    var v = Number(n);
+    if(!isFinite(v) || v < 0) v = 0;
+    if(v < 1024) return v + ' B';
+    if(v < 1048576) return (v / 1024).toFixed(1) + ' KB';
+    if(v < 1073741824) return (v / 1048576).toFixed(1) + ' MB';
+    return (v / 1073741824).toFixed(2) + ' GB';
+  }
+
+  function __cfgVideoGroupCap(key){
+    return (key === 'savedVideos') ? 'Saved' : 'Retained';
+  }
+
+  function __cfgVideoGroupLabel(key){
+    return (key === 'savedVideos') ? '保存的成品（saved-videos/）' : '保留的录屏（videos/）';
   }
 
   // 受保护 / 失败原因 → 中文说明（白名单映射；未知原因原样透出，仍用 textContent 展示）
-  var __cfgCacheReasonLabels = {
-    'active-session':'当前会话正在使用',
-    'recently-modified':'5 分钟内刚修改',
-    'symlink':'符号链接（已跳过）',
-    'not-regular-file':'非普通文件（已跳过）',
-    'store-unavailable':'数据库未就绪（整组禁止删除）',
-    'assessment-error':'引用状态无法确认（已保留）',
-    'work-mapped':'仍被作品成品视频引用',
-    'plan-referenced':'仍被计划任务引用',
-    'not-managed':'不满足清理条件',
-    'reference-sources-incomplete':'引用来源无法完整确认（已保留）',
-    'active-scan-failed':'活动资产无法完整枚举（整组禁止删除）',
-    'current-session':'当前会话成品（已保留）',
-    'invalid-token':'令牌无效',
-    'invalid-or-expired-token':'令牌已失效',
-    'token-expired':'令牌已过期',
-    'changed-since-scan':'扫描后文件已变化（已跳过）',
-    'sidecar-changed-since-scan':'sidecar 已变化（已跳过）',
-    'delete-failed':'删除失败',
-    'sidecar-delete-failed':'sidecar 删除失败',
-    'dry-run':'试运行（未删除）'
+  // ★ 映射表覆盖两个后端模块的全部原因码：manual-video-cleanup.js 与 video-cache-cleanup.js
+  var __cfgVideoReasonLabels = {
+    'no-marker': '缺少保存标记',
+    'marker-stale': '标记指纹与磁盘文件不一致',
+    'marker-corrupt': '标记内容损坏',
+    'marker-enumeration-failed': '标记读取失败',
+    'marker-store-unavailable': '标记存储不可用',
+    'no-sidecar': '缺少 .meta.json 身份文件',
+    'referenced': '仍被作品 / 发布记录引用',
+    'reference-check-failed': '引用检查失败',
+    'marker-delete-failed': '标记清理失败',
+    'invalid-tokens': '参数无效',
+    'too-many-tokens': '单批数量超限',
+    'invalid-group': '分组无效',
+    'open-failed': '打开文件夹失败',
+    'purge-invoke-failed': '清理调用失败',
+    'purge-no-response': '清理未返回结果',
+    'active-session': '当前会话正在使用',
+    'recently-modified': '5 分钟内刚修改',
+    'symlink': '符号链接（已跳过）',
+    'not-regular-file': '非普通文件（已跳过）',
+    'store-unavailable': '数据库未就绪（整组禁止删除）',
+    'assessment-error': '引用状态无法确认（已保留）',
+    'work-mapped': '仍被作品成品视频引用',
+    'plan-referenced': '仍被计划任务引用',
+    'not-managed': '不满足清理条件',
+    'reference-sources-incomplete': '引用来源无法完整确认（已保留）',
+    'active-scan-failed': '活动资产无法完整枚举（整组禁止删除）',
+    'current-session': '当前会话成品（已保留）',
+    'invalid-token': '令牌无效',
+    'invalid-or-expired-token': '令牌已失效',
+    'token-expired': '令牌已过期',
+    'changed-since-scan': '扫描后文件已变化（已跳过）',
+    'sidecar-changed-since-scan': 'sidecar 已变化（已跳过）',
+    'delete-failed': '删除失败',
+    'sidecar-delete-failed': 'sidecar 删除失败',
+    'dry-run': '试运行（未删除）',
+    'linked-to-final': '同一成品的关联资源（随成品一起清理）',
+    'unparsable-name': '文件名无法解析出完整标识（已保留）',
+    'linked-asset-changed-since-scan': '关联资源在清理前发生变化（已保留）',
+    'linked-asset-delete-failed': '关联资源删除失败',
+    'linked-asset-root-unavailable': '关联资源根目录不可用（已保留）',
+    'linked-asset-path-escape': '关联资源路径越界（已保留）',
+    'linked-asset-name-mismatch': '关联资源文件名不匹配（已保留）',
+    'linked-asset-name-not-allowed': '关联资源命名不符合白名单（已保留）',
+    'linked-asset-file-missing': '关联资源已不存在（已跳过）',
+    'linked-asset-symlink': '关联资源是符号链接（已保留）',
+    'linked-asset-not-regular-file': '关联资源非普通文件（已保留）',
+    'linked-asset-path-unresolvable': '关联资源路径无法解析（已保留）',
+    'linked-asset-path-component-missing': '关联资源路径组件缺失（已保留）',
+    'linked-asset-symlink-in-path': '关联资源路径含符号链接（已保留）',
+    'linked-asset-path-component-not-dir': '关联资源路径组件不是目录（已保留）',
+    'linked-asset-path-component-unresolvable': '关联资源路径组件无法解析（已保留）',
+    'root-unavailable': '目标目录不可用（已跳过）',
+    'path-escape': '路径越界（已跳过）',
+    'name-mismatch': '文件名与扫描时不一致（已跳过）',
+    'name-not-allowed': '文件名不符合白名单（已跳过）',
+    'file-missing': '文件已不存在（已跳过）',
+    'path-unresolvable': '路径无法解析（已跳过）',
+    'path-component-missing': '路径组件缺失（已跳过）',
+    'symlink-in-path': '路径中含符号链接（已跳过）',
+    'path-component-not-dir': '路径组件不是目录（已跳过）',
+    'path-component-unresolvable': '路径组件无法解析（已跳过）'
   };
 
-  function __cfgCacheReasonText(code){
-    var k = String(code||'');
+  function __cfgVideoReasonText(code){
+    var k = String(code || '');
     if(!k) return '未知原因';
-    return __cfgCacheReasonLabels[k] || k;
+    return __cfgVideoReasonLabels[k] ? (__cfgVideoReasonLabels[k] + '（' + k + '）') : k;
   }
 
-  function __cfgCacheSetText(id, text){
-    var el = document.getElementById(id);
-    if(!el) return;
-    // ★ 只用 textContent：绝不把不可信文件名 / 错误信息拼进 innerHTML
-    el.textContent = String(text==null?'':text);
+  function __cfgVideoAggregate(items){
+    var map = {};
+    (items || []).forEach(function(it){
+      if(!it || it.protected !== true) return;
+      var r = String(it.reason || 'unknown');
+      map[r] = (map[r] || 0) + 1;
+    });
+    return map;
+  }
+
+  function __cfgVideoFormatReasons(map){
+    var keys = Object.keys(map || {});
+    if(!keys.length) return '';
+    return keys.map(function(k){ return __cfgVideoReasonText(k) + ' ×' + map[k]; }).join('、');
   }
 
   // ★ 使任何已打开的二次确认立即失效：关闭弹窗 + 清空全部快照字段。
   //   新扫描开始 / 扫描失败 / 取消确认 / 确认提交前 / 打开文件夹 都统一走这里，
   //   确保「用户确认的对象」与「最终提交的对象」始终是同一批 token。
-  function __cfgCacheInvalidateConfirm(){
-    __cfgCacheState.confirmGroup = '';
-    __cfgCacheState.confirmTokens = [];
-    __cfgCacheState.confirmCount = 0;
-    __cfgCacheState.confirmBytes = 0;
-    __cfgCacheState.confirmValid = false;
+  function __cfgVideoInvalidateConfirm(){
+    __cfgVideoState.confirmTokens = [];
+    __cfgVideoState.confirmCount = 0;
+    __cfgVideoState.confirmBytes = 0;
+    __cfgVideoState.confirmValid = false;
     var box = document.getElementById('cfgCacheConfirm');
     if(box) box.style.display = 'none';
-    __cfgCacheSetText('cfgCacheConfirmText','');
+    __cfgVideoSetText('cfgCacheConfirmText', '');
   }
 
-  function __cfgCacheGroupLabel(key){
-    return key === 'final' ? '配音合成临时成品' : '手动录屏缓存';
-  }
-
-  function __cfgCacheAggregate(items){
-    var map = {};
-    (items||[]).forEach(function(it){
-      if(!it || it.protected !== true) return;
-      var r = String(it.reason||'unknown');
-      map[r] = (map[r]||0) + 1;
-    });
-    return map;
-  }
-
-  function __cfgCacheFormatReasons(map){
-    var keys = Object.keys(map||{});
-    if(!keys.length) return '';
-    return keys.map(function(k){ return __cfgCacheReasonText(k) + ' ×' + map[k]; }).join('、');
-  }
-  function __cfgCacheRenderGroup(key){
-    var cap = key === 'final' ? 'Final' : 'Recorder';
+  function __cfgVideoRenderGroup(key){
+    var cap = __cfgVideoGroupCap(key);
     var statId = 'cfgCache' + cap + 'Stat';
     var reasonId = 'cfgCache' + cap + 'Reasons';
-    var g = (__cfgCacheState.groups && __cfgCacheState.groups[key]) ? __cfgCacheState.groups[key] : null;
+    var g = (__cfgVideoState.groups && __cfgVideoState.groups[key]) ? __cfgVideoState.groups[key] : null;
     if(!g){
-      __cfgCacheSetText(statId, '尚未扫描');
-      __cfgCacheSetText(reasonId, '');
+      __cfgVideoSetText(statId, '尚未扫描');
+      __cfgVideoSetText(reasonId, '');
       return;
     }
-    // ★ 整组禁止删除：必须优先于纯 error 判定
-    //   生产层 blocked 必然同时带 error（store-unavailable / active-scan-failed），
-    //   若先判 error，会把「数据库未就绪」误报成「扫描失败（无法读取该目录）」。
+    // ★ 整组禁止删除：必须优先于纯 error 判定（生产层 blocked 必然同时带 error）
     if(g.blocked){
       var bparts = [];
-      bparts.push('待清理 ' + (g.eligibleCount||0) + ' 个 · ' + __cfgCacheBytes(g.eligibleBytes||0));
-      bparts.push('受保护 ' + (g.protectedCount||0) + ' 个 · ' + __cfgCacheBytes(g.protectedBytes||0));
-      bparts.push('合计 ' + (g.totalCount||0) + ' 个');
-      __cfgCacheSetText(statId, bparts.join(' · '));
-      __cfgCacheSetText(reasonId, '整组禁止删除：' + __cfgCacheReasonText(g.blockedReason) + (g.error && g.error !== g.blockedReason ? ('（' + String(g.error) + '）') : ''));
+      bparts.push('待清理 ' + (g.eligibleCount || 0) + ' 个 · ' + __cfgVideoBytes(g.eligibleBytes || 0));
+      bparts.push('受保护 ' + (g.protectedCount || 0) + ' 个 · ' + __cfgVideoBytes(g.protectedBytes || 0));
+      bparts.push('合计 ' + (g.totalCount || 0) + ' 个');
+      __cfgVideoSetText(statId, bparts.join(' · '));
+      __cfgVideoSetText(reasonId, '整组禁止删除：' + __cfgVideoReasonText(g.blockedReason) +
+        (g.error && g.error !== g.blockedReason ? ('（原始错误：' + String(g.error) + '）') : ''));
       return;
     }
     if(g.error){
-      // 扫描失败：明确报告，绝不显示成"没有缓存"
-      __cfgCacheSetText(statId, '扫描失败（无法读取该目录）');
-      __cfgCacheSetText(reasonId, '原因：' + String(g.error));
+      // 扫描失败：明确报告，绝不显示成「没有文件」或空目录
+      __cfgVideoSetText(statId, '扫描失败（无法读取该目录）');
+      __cfgVideoSetText(reasonId, '原因：' + String(g.error));
       return;
     }
     if(g.exists === false){
-      __cfgCacheSetText(statId, '目录尚未创建（0 个文件 · 0 B）');
-      __cfgCacheSetText(reasonId, '');
+      __cfgVideoSetText(statId, '目录尚未创建（0 个文件 · 0 B）');
+      __cfgVideoSetText(reasonId, '');
       return;
     }
     var parts = [];
-    parts.push('待清理 ' + (g.eligibleCount||0) + ' 个 · ' + __cfgCacheBytes(g.eligibleBytes||0));
-    parts.push('受保护 ' + (g.protectedCount||0) + ' 个 · ' + __cfgCacheBytes(g.protectedBytes||0));
-    parts.push('合计 ' + (g.totalCount||0) + ' 个');
-    __cfgCacheSetText(statId, parts.join(' · '));
-    var reasons = __cfgCacheAggregate(g.items);
-    // ★ blocked 已在上面单独处理并 return，此处必为非 blocked 分组
-    var text = '受保护原因：' + (__cfgCacheFormatReasons(reasons) || '无');
-    if(g.orphanSidecarCount) text += '；孤儿 sidecar ' + g.orphanSidecarCount + ' 个（首版不纳入清理）';
-    __cfgCacheSetText(reasonId, text);
+    parts.push('待清理 ' + (g.eligibleCount || 0) + ' 个 · ' + __cfgVideoBytes(g.eligibleBytes || 0));
+    parts.push('受保护 ' + (g.protectedCount || 0) + ' 个 · ' + __cfgVideoBytes(g.protectedBytes || 0));
+    parts.push('合计 ' + (g.totalCount || 0) + ' 个 · ' + __cfgVideoBytes(g.totalBytes || 0));
+    if(key === 'retainedVideos'){
+      parts.push('身份文件 ' + (g.sidecarCount || 0) + ' 个');
+    }
+    __cfgVideoSetText(statId, parts.join(' · '));
+    var text = '受保护原因：' + (__cfgVideoFormatReasons(__cfgVideoAggregate(g.items)) || '无');
+    if(g.orphanSidecarCount) text += '；孤儿 sidecar ' + g.orphanSidecarCount + ' 个（只统计不清理）';
+    __cfgVideoSetText(reasonId, text);
   }
 
-  // ★ 部分失败文案：只从分组级 error / blockedReason 提取真实原因
-  //   顶层 r.error 在生产 scan() 中并不存在，绝不能让用户看到「未知错误」。
-  function __cfgCachePartialFailText(groups){
-    var labels = { recorder: 'Recorder', final: 'Final' };
+  function __cfgVideoRenderAll(){
+    __cfgVideoGroupKeys.forEach(function(k){ __cfgVideoRenderGroup(k); });
+  }
+
+  // ★ 部分失败文案：只从分组级 error / blockedReason 提取真实原因，绝不让用户看到「未知错误」
+  function __cfgVideoPartialFailText(groups){
     var lines = [];
-    ['recorder','final'].forEach(function(k){
+    __cfgVideoGroupKeys.forEach(function(k){
       var g = groups ? groups[k] : null;
       if(!g) return;
       var reason = '';
-      if(g.blocked) reason = '整组禁止删除：' + __cfgCacheReasonText(g.blockedReason);
+      if(g.blocked) reason = '整组禁止删除：' + __cfgVideoReasonText(g.blockedReason);
       else if(g.error) reason = '扫描失败：' + String(g.error);
       else return;
-      var detail = g.error ? ('（原始错误：' + String(g.error) + '）') : '';
-      lines.push((labels[k] || k) + ' 分组：' + reason + detail);
+      lines.push(__cfgVideoGroupLabel(k) + '：' + reason);
     });
     if(!lines.length) lines.push('存在失败分组');
-    return '部分完成（存在失败分组）：\n' + lines.join('\n') + '\n缓存内容未被改动；未受影响的分组仍可正常清理。';
+    return '部分完成（存在失败分组）：\n' + lines.join('\n') + '\n目录内容未被改动；未受影响的分组仍可正常清理。';
   }
 
-  window.cfgCacheScan = async function(){
-    // ★ Q-02：busy 期间到达的扫描请求合并为一次补偿扫描，不再静默丢弃。
-    //   返回值仍为 null（保持既有调用者兼容性），且绝不并发发起第二个扫描。
-    if(__cfgCacheState.busy){ __cfgCacheState.pendingScan = true; return null; }
+  window.cfgVideoCacheScan = async function(){
+    // ★ busy 期间到达的扫描请求合并为一次补偿扫描，绝不并发发起第二个 IPC scan
+    if(__cfgVideoState.busy){ __cfgVideoState.pendingScan = true; return null; }
     // ★ 新扫描开始即废弃旧确认：无论后续成功、失败还是抛异常，旧确认都不得继续提交
-    // ★ 先取样「本次扫描是否确实废弃了一个有效确认」：失效后 confirmValid 恒为 false，无法再区分
-    var hadConfirm = !!__cfgCacheState.confirmValid;
-    __cfgCacheInvalidateConfirm();
-    // ★ 仅当确实废弃了有效确认时提示一次；提示失败绝不影响扫描流程
+    var hadConfirm = !!__cfgVideoState.confirmValid;
+    __cfgVideoInvalidateConfirm();
     if(hadConfirm && typeof toast === 'function'){
-      try{
-        toast('扫描结果已更新，原清理确认已失效，请重新确认。');
-      }catch(_e){}
+      try{ toast('扫描结果已更新，原清理确认已失效，请重新确认。'); }catch(_e){}
     }
-    if(!window.api || typeof window.api.videoCacheScan !== 'function'){
-      __cfgCacheSetText('cfgCacheScanStatus','当前环境不支持视频缓存管理');
+    if(!window.api || typeof window.api.manualCleanupScan !== 'function'){
+      __cfgVideoSetText('cfgCacheScanStatus', '当前环境不支持视频缓存管理');
       return null;
     }
-    __cfgCacheState.busy = true;
-    __cfgCacheSetText('cfgCacheScanStatus','扫描中…');
+    __cfgVideoState.busy = true;
+    __cfgVideoSetText('cfgCacheScanStatus', '扫描中…');
     try{
-      var r = await window.api.videoCacheScan();
-      // ★ L1 整体失败：完全拿不到分组数据（主进程兜底返回 groups:null）—— 保留原整体失败行为
-      //   必须先判 !r.groups：groups:null 的兜底响应绝不能被当成「部分失败」。
+      var r = await window.api.manualCleanupScan();
+      // ★ 整体失败：完全拿不到分组数据（主进程兜底返回 groups:null）
       if(!r || !r.groups){
-        __cfgCacheState.scanned = false;
-        __cfgCacheState.groups = null;
-        __cfgCacheState.tokens = { recorder: [], final: [] };
-        __cfgCacheSetText('cfgCacheScanStatus','扫描失败');
-        __cfgCacheRenderGroup('recorder');
-        __cfgCacheRenderGroup('final');
-        __cfgCacheSetText('cfgCacheResult','扫描失败：' + String((r && r.error) ? r.error : '未知错误') + '\n缓存内容未被改动，请稍后重试。');
+        __cfgVideoState.scanned = false;
+        __cfgVideoState.groups = null;
+        __cfgVideoState.tokens = { savedVideos: [], retainedVideos: [] };
+        __cfgVideoSetText('cfgCacheScanStatus', '扫描失败');
+        __cfgVideoRenderAll();
+        __cfgVideoSetText('cfgCacheResult', '扫描失败：' + String((r && r.error) ? r.error : '未知错误') + '\n目录内容未被改动，请稍后重试。');
         return null;
       }
-      __cfgCacheState.scanned = true;
-      __cfgCacheState.groups = r.groups;
-      __cfgCacheState.tokens = { recorder: [], final: [] };
-      ['recorder','final'].forEach(function(k){
+      __cfgVideoState.scanned = true;
+      __cfgVideoState.groups = r.groups;
+      __cfgVideoState.tokens = { savedVideos: [], retainedVideos: [] };
+      __cfgVideoGroupKeys.forEach(function(k){
         var g = r.groups[k];
         if(!g || !Array.isArray(g.items)) return;
         g.items.forEach(function(it){
-          if(it && it.token) __cfgCacheState.tokens[k].push(String(it.token));
+          if(it && it.token) __cfgVideoState.tokens[k].push(String(it.token));
         });
       });
-      // ★ L2 部分失败：分组数据可用，仅存在分组级失败 —— 必须保留正常组的数据与 token
-      //   （顶层 ok=false 不代表两个分组都不可用：生产 scan() 在单组失败时仍返回完整 groups）
+      // ★ 部分失败：分组数据可用，仅存在分组级失败 —— 必须保留正常组的数据与 token
       if(r.ok !== true){
-        __cfgCacheSetText('cfgCacheScanStatus','部分完成（存在失败分组）');
-        __cfgCacheRenderGroup('recorder');
-        __cfgCacheRenderGroup('final');
-        __cfgCacheSetText('cfgCacheResult', __cfgCachePartialFailText(r.groups));
+        __cfgVideoSetText('cfgCacheScanStatus', '部分完成（存在失败分组）');
+        __cfgVideoRenderAll();
+        __cfgVideoSetText('cfgCacheResult', __cfgVideoPartialFailText(r.groups));
         return r;
       }
-      // ★ L3 完整成功：原有成功路径完全不变
-      __cfgCacheSetText('cfgCacheScanStatus','扫描完成');
-      __cfgCacheRenderGroup('recorder');
-      __cfgCacheRenderGroup('final');
+      __cfgVideoSetText('cfgCacheScanStatus', '扫描完成');
+      __cfgVideoRenderAll();
       return r;
     }catch(e){
-      __cfgCacheState.scanned = false;
-      __cfgCacheState.groups = null;
-      __cfgCacheState.tokens = { recorder: [], final: [] };
-      __cfgCacheSetText('cfgCacheScanStatus','扫描失败');
-      __cfgCacheRenderGroup('recorder');
-      __cfgCacheRenderGroup('final');
-      __cfgCacheSetText('cfgCacheResult','扫描失败：' + String((e && e.message) ? e.message : e));
+      __cfgVideoState.scanned = false;
+      __cfgVideoState.groups = null;
+      __cfgVideoState.tokens = { savedVideos: [], retainedVideos: [] };
+      __cfgVideoSetText('cfgCacheScanStatus', '扫描失败');
+      __cfgVideoRenderAll();
+      __cfgVideoSetText('cfgCacheResult', '扫描失败：' + String((e && e.message) ? e.message : e));
       return null;
     }finally{
-      // ★ 先恢复 busy，保证补偿扫描能真正进入（不会命中上面的 busy 守卫）
-      __cfgCacheState.busy = false;
-      // ★ Q-02：消费合并请求 —— 仅在确实有 pending 时补偿一次，绝不无条件递归。
-      //   先清标记再 await：补偿扫描期间到达的新请求会重新置位 pending，
-      //   由「补偿扫描自己的 finally」再消费一次，从而既不丢请求、也不形成无限扫描。
-      if(__cfgCacheState.pendingScan){
-        __cfgCacheState.pendingScan = false;
-        try{
-          // 补偿扫描复用同一生产函数（不复制扫描逻辑），其内部已自行处理失败路径。
-          // 外层 try/catch 保证补偿异常不会覆盖本函数原有的返回值与异常传播语义。
-          await window.cfgCacheScan();
-        }catch(_ce){}
+      // ★ 先恢复 busy，保证补偿扫描能真正进入
+      __cfgVideoState.busy = false;
+      if(__cfgVideoState.pendingScan){
+        __cfgVideoState.pendingScan = false;
+        try{ await window.cfgVideoCacheScan(); }catch(_ce){}
       }
-    }
-  };
-  window.cfgCacheOpenFolder = async function(group){
-    var key = (group === 'final') ? 'final' : 'recorder';
-    if(!window.api || typeof window.api.videoCacheOpenFolder !== 'function'){
-      __cfgCacheSetText('cfgCacheResult','当前环境不支持打开文件夹');
-      return null;
-    }
-    // ★ 打开文件夹会让主进程作废该组原批次 token，旧确认必须立即失效
-    //   （否则在 await 期间用户仍可能点确认，提交一个已被作废的批次）
-    __cfgCacheInvalidateConfirm();
-    try{
-      var r = await window.api.videoCacheOpenFolder(key);
-      if(!r || r.ok !== true){
-        __cfgCacheSetText('cfgCacheResult','打开文件夹失败：' + String((r && r.error) ? r.error : '未知错误'));
-        return r;
-      }
-      // 打开文件夹后：主进程已作废该组原批次 token，这里同步清空
-      // ★ Q-03：token 与 groups 必须同步失效 —— 否则界面仍显示「待清理 N 个」，
-      //   而该组 token 已被主进程作废（再次清理会被静默跳过），属于持久化的错误状态。
-      //   ★ 只清当前归一化后的 key，绝不误清另一组；groups 整体可能为 null，必须防御。
-      __cfgCacheState.tokens[key] = [];
-      if(__cfgCacheState.groups){ __cfgCacheState.groups[key] = null; }
-      // ★ 立即重渲染该组，使旧的「待清理 N 个」统计马上消失（显示「尚未扫描」）
-      __cfgCacheRenderGroup(key);
-      __cfgCacheSetText('cfgCacheResult',
-        '已打开「' + __cfgCacheGroupLabel(key) + '」所在文件夹。\n' +
-        '可以先把需要保留的视频复制到其它位置；回到这里后请重新扫描，再执行清理。\n' +
-        '（打开文件夹本身不会删除任何文件。）');
-      // 重新扫描以拿到新的 token
-      await window.cfgCacheScan();
-      return r;
-    }catch(e){
-      __cfgCacheSetText('cfgCacheResult','打开文件夹失败：' + String((e && e.message) ? e.message : e));
-      return null;
     }
   };
 
-  window.cfgCacheClean = function(group){
-    var key = (group === 'final') ? 'final' : 'recorder';
-    if(!__cfgCacheState.scanned || !__cfgCacheState.groups){
-      if(typeof toast === 'function') toast('请先扫描视频缓存');
+  window.cfgVideoOpenFolder = async function(group){
+    var key = String(group || '');
+    if(key !== 'savedVideos' && key !== 'retainedVideos'){
+      __cfgVideoSetText('cfgCacheResult', '分组无效');
+      return null;
+    }
+    if(!window.api || typeof window.api.manualCleanupOpenFolder !== 'function'){
+      __cfgVideoSetText('cfgCacheResult', '当前环境不支持打开文件夹');
+      return null;
+    }
+    // ★ 打开文件夹会让主进程作废该组原批次 token ⇒ 旧确认必须在 await 之前同步失效
+    __cfgVideoInvalidateConfirm();
+    var r = null;
+    try{
+      r = await window.api.manualCleanupOpenFolder(key);
+    }catch(e){
+      __cfgVideoSetText('cfgCacheResult', '打开文件夹失败：' + String((e && e.message) ? e.message : e));
+      return null;
+    }
+    if(!r || r.ok !== true){
+      __cfgVideoSetText('cfgCacheResult', '打开文件夹失败：' + String((r && r.error) ? r.error : '未知错误'));
+      return r;
+    }
+    // ★ 打开成功后：该组原批次 token 与分组数据同步失效（否则界面仍显示旧的「待清理 N 个」）
+    __cfgVideoState.tokens[key] = [];
+    if(__cfgVideoState.groups){ __cfgVideoState.groups[key] = null; }
+    __cfgVideoRenderGroup(key);
+    __cfgVideoSetText('cfgCacheResult',
+      '已打开「' + __cfgVideoGroupLabel(key) + '」所在文件夹。\n' +
+      '可以先把需要保留的视频复制到其它位置；回到这里后会自动重新扫描。\n' +
+      '（打开文件夹本身不会删除任何文件。）');
+    // 重新扫描以拿到新的 token
+    await window.cfgVideoCacheScan();
+    return r;
+  };
+
+  // ★ 统一清理入口：不再逐文件勾选，一次性收集本次扫描中**全部**可清理项的 token。
+  //   eligible 判定完全由主进程决定：renderer 只提交 scan 发放的一次性 token。
+  window.cfgVideoCleanAskConfirm = function(){
+    if(!__cfgVideoState.scanned || !__cfgVideoState.groups){
+      if(typeof toast === 'function') toast('请先扫描');
+      __cfgVideoSetText('cfgCacheResult', '请先扫描。');
       return false;
     }
-    var g = __cfgCacheState.groups[key];
-    if(!g){ if(typeof toast === 'function') toast('没有该分组的扫描结果'); return false; }
-    // ★ 整组禁止删除优先于纯 error 判定（blocked 必然伴随 error，不能被「扫描失败」遮蔽）
-    if(g.blocked){ if(typeof toast === 'function') toast('该分组当前禁止删除：' + __cfgCacheReasonText(g.blockedReason)); return false; }
-    if(g.error){ if(typeof toast === 'function') toast('该分组扫描失败，无法清理'); return false; }
-    var tokens = (__cfgCacheState.tokens[key] || []).slice();
-    if(!tokens.length){ if(typeof toast === 'function') toast('没有可清理的文件'); return false; }
-    // ★ 建立本次确认的独立快照：数量 / 字节 / token 全部取自同一份快照数据，
-    //   文案也只使用这份快照，保证「弹窗展示」与「最终提交」严格一致。
-    var bytes = Number(g.eligibleBytes) || 0;
-    __cfgCacheInvalidateConfirm();
-    __cfgCacheState.confirmGroup = key;
-    __cfgCacheState.confirmTokens = tokens.slice();
-    __cfgCacheState.confirmCount = tokens.length;
-    __cfgCacheState.confirmBytes = bytes;
-    __cfgCacheState.confirmValid = true;
+    var tokens = [];
+    var bytes = 0;
+    var protectedCount = 0;
+    var blockedLabels = [];
+    __cfgVideoGroupKeys.forEach(function(k){
+      var g = __cfgVideoState.groups[k];
+      if(!g) return;
+      protectedCount += Number(g.protectedCount) || 0;
+      if(g.blocked || g.error){
+        blockedLabels.push(__cfgVideoGroupLabel(k));
+        return;
+      }
+      var items = Array.isArray(g.items) ? g.items : [];
+      items.forEach(function(it){
+        if(it && it.eligible === true && it.token){
+          tokens.push(String(it.token));
+          bytes += Number(it.size) || 0;
+        }
+      });
+    });
+    if(!tokens.length){
+      if(typeof toast === 'function') toast('没有可清理的文件');
+      __cfgVideoSetText('cfgCacheResult', '没有可清理的文件。' +
+        (blockedLabels.length ? ('\n以下分组当前禁止删除：' + blockedLabels.join('、')) : ''));
+      return false;
+    }
+    __cfgVideoInvalidateConfirm();
+    __cfgVideoState.confirmTokens = tokens.slice();
+    __cfgVideoState.confirmCount = tokens.length;
+    __cfgVideoState.confirmBytes = bytes;
+    __cfgVideoState.confirmValid = true;
     var lines = [];
-    lines.push('即将清理：' + __cfgCacheGroupLabel(key));
-    lines.push('文件数量：' + __cfgCacheState.confirmCount + ' 个');
-    lines.push('占用空间：约 ' + __cfgCacheBytes(__cfgCacheState.confirmBytes));
-    lines.push('受保护文件不会删除（当前受保护 ' + (g.protectedCount||0) + ' 个）。');
+    lines.push('即将清理：' + __cfgVideoGroupLabel('retainedVideos') + ' 与 ' + __cfgVideoGroupLabel('savedVideos'));
+    lines.push('文件数量：' + __cfgVideoState.confirmCount + ' 个');
+    lines.push('占用空间：约 ' + __cfgVideoBytes(__cfgVideoState.confirmBytes));
+    lines.push('受保护文件不会删除（当前受保护 ' + protectedCount + ' 个）。');
+    if(blockedLabels.length) lines.push('以下分组当前禁止删除，不会被清理：' + blockedLabels.join('、'));
     lines.push('⚠ 删除后无法通过 Rokit 恢复。');
-    lines.push('建议先「打开文件夹」把需要保留的视频备份到其它位置。');
-    __cfgCacheSetText('cfgCacheConfirmText', lines.join('\n'));
+    __cfgVideoSetText('cfgCacheConfirmText', lines.join('\n'));
     var box = document.getElementById('cfgCacheConfirm');
     if(box) box.style.display = 'block';
     return true;
   };
 
-  window.cfgCacheConfirmCancel = function(){
-    // 取消：清空全部确认快照，**绝不**调用 purge
-    __cfgCacheInvalidateConfirm();
+  // ★ 取消：清空全部确认快照，**绝不**调用 purge
+  window.cfgVideoConfirmCancel = function(){
+    __cfgVideoInvalidateConfirm();
+    __cfgVideoSetText('cfgCacheResult', '已取消，未删除任何文件。');
     return false;
   };
-  function __cfgCacheRenderPurgeResult(key, r){
-    r = r || {};
+
+  function __cfgVideoRenderPurgeResult(total){
     var lines = [];
-    lines.push('清理类别：' + __cfgCacheGroupLabel(key));
-    var removed = Number(r.removedCount)||0;
-    var skipped = Number(r.skippedCount)||0;
-    var failed = Number(r.failedCount)||0;
-    var freed = Number(r.bytesFreed)||0;
-    lines.push('已删除 ' + removed + ' 个文件，释放 ' + __cfgCacheBytes(freed));
-    var items = Array.isArray(r.items) ? r.items : [];
-    var skipMap = {}, failMap = {}, failDetail = [], removedNames = [];
-    var sidecarRemoved = 0, sidecarFailed = 0;
-    items.forEach(function(it){
-      if(!it) return;
-      var isSidecar = String(it.name||'').slice(-10) === '.meta.json';
-      if(it.status === 'skipped'){
-        var kr = String(it.reason||'unknown');
-        skipMap[kr] = (skipMap[kr]||0)+1;
-      }else if(it.status === 'failed'){
-        var fr = String(it.reason||'unknown');
-        failMap[fr] = (failMap[fr]||0)+1;
-        failDetail.push(String(it.name||'(未知文件)') + '：' + __cfgCacheReasonText(fr) + (it.detail ? ('（' + String(it.detail) + '）') : ''));
-        if(isSidecar) sidecarFailed++;
-      }else if(it.status === 'removed'){
-        if(isSidecar) sidecarRemoved++; else removedNames.push(String(it.name||''));
-      }
-    });
-    lines.push('跳过 ' + skipped + ' 个' + (Object.keys(skipMap).length ? ('（' + __cfgCacheFormatReasons(skipMap) + '）') : ''));
-    lines.push('失败 ' + failed + ' 个' + (Object.keys(failMap).length ? ('（' + __cfgCacheFormatReasons(failMap) + '）') : ''));
-    if(sidecarRemoved || sidecarFailed) lines.push('sidecar 元数据文件：删除成功 ' + sidecarRemoved + ' 个，失败 ' + sidecarFailed + ' 个');
-    if(removedNames.length){
-      lines.push('已删除文件：');
-      removedNames.forEach(function(nm){ lines.push('· ' + nm); });
+    lines.push('清理完成：成功 ' + total.removed + ' 个，跳过 ' + total.skipped +
+      ' 个，失败 ' + total.failed + ' 个，释放 ' + __cfgVideoBytes(total.bytes));
+    var failures = total.items.filter(function(x){ return x && x.status === 'failed'; });
+    if(failures.length){
+      lines.push('失败项（未删除或未完全删除）：');
+      failures.forEach(function(f){
+        var nm = (f && f.name) ? String(f.name) : '（未知文件）';
+        var dt = (f && f.detail) ? ('；' + String(f.detail)) : '';
+        lines.push('· ' + nm + ' — ' + __cfgVideoReasonText(f && f.reason) + dt);
+      });
     }
-    if(failDetail.length){
-      lines.push('失败明细：');
-      failDetail.forEach(function(t){ lines.push('· ' + t); });
+    var skips = total.items.filter(function(x){ return x && x.status === 'skipped'; });
+    if(skips.length){
+      lines.push('跳过项：');
+      skips.forEach(function(s){
+        var nm2 = (s && s.name) ? String(s.name) : '（未知文件）';
+        lines.push('· ' + nm2 + ' — ' + __cfgVideoReasonText(s && s.reason));
+      });
     }
-    if(failed > 0) lines.push('⚠ 有 ' + failed + ' 个文件未能清理，请重新扫描后再试。');
-    else if(skipped > 0) lines.push('ℹ 部分文件被跳过（见上方原因），未删除。');
-    else if(removed > 0) lines.push('✅ 清理完成。');
-    else lines.push('ℹ 本次没有删除任何文件。');
-    __cfgCacheSetText('cfgCacheResult', lines.join('\n'));
+    return lines.join('\n');
   }
 
-  window.cfgCacheConfirmOk = async function(){
-    var key = __cfgCacheState.confirmGroup;
+  window.cfgVideoConfirmOk = async function(){
     // ★ 只认打开确认时建立的快照，绝不用全局最新 token
-    var snap = (__cfgCacheState.confirmTokens || []).slice();
-    if(!key || !__cfgCacheState.confirmValid || !snap.length || snap.length !== __cfgCacheState.confirmCount){
-      __cfgCacheInvalidateConfirm();
+    var snap = (__cfgVideoState.confirmTokens || []).slice();
+    if(!__cfgVideoState.confirmValid || !snap.length || snap.length !== __cfgVideoState.confirmCount){
+      __cfgVideoInvalidateConfirm();
       if(typeof toast === 'function') toast('确认已失效，请重新确认');
-      __cfgCacheSetText('cfgCacheResult','确认已失效，请重新扫描后再次确认。');
+      __cfgVideoSetText('cfgCacheResult', '确认已失效，请重新扫描后再次确认。');
+      return false;
+    }
+    if(!window.api || typeof window.api.manualCleanupPurge !== 'function'){
+      __cfgVideoInvalidateConfirm();
+      __cfgVideoSetText('cfgCacheResult', '当前环境不支持视频缓存管理');
       return false;
     }
     // ★ 提交前立即失效：防重复点击 / 重入 / 换批后旧回调继续提交
-    __cfgCacheInvalidateConfirm();
+    __cfgVideoInvalidateConfirm();
     var tokens = snap;
-    var protectPath = '';
-    try{
-      var fv = (typeof state !== 'undefined') ? state.__captionFinalVideo : null;
-      if(fv && fv.path) protectPath = String(fv.path);
-    }catch(_e){}
-    var r = null;
-    try{
-      r = await window.api.videoCachePurge({ tokens: tokens, protectPath: protectPath });
-      __cfgCacheRenderPurgeResult(key, r);
-    }catch(e){
-      __cfgCacheSetText('cfgCacheResult','清理失败：' + String((e && e.message) ? e.message : e));
+    var total = { removed: 0, skipped: 0, failed: 0, bytes: 0, items: [] };
+    var done = 0;
+    for(var i = 0; i < tokens.length; i += __cfgVideoBatch){
+      var chunk = tokens.slice(i, i + __cfgVideoBatch);
+      __cfgVideoSetText('cfgCacheProgress', '正在清理：已处理 ' + done + ' / ' + tokens.length);
+      var r = null;
+      try{
+        r = await window.api.manualCleanupPurge(chunk);
+      }catch(err){
+        total.failed += chunk.length;
+        total.items.push({ name: '', status: 'failed', reason: 'purge-invoke-failed', detail: String((err && err.message) ? err.message : err) });
+        done += chunk.length;
+        continue;
+      }
+      done += chunk.length;
+      __cfgVideoSetText('cfgCacheProgress', '正在清理：已处理 ' + done + ' / ' + tokens.length);
+      if(!r || typeof r !== 'object'){
+        total.failed += chunk.length;
+        total.items.push({ name: '', status: 'failed', reason: 'purge-no-response', detail: '整批未执行' });
+        continue;
+      }
+      if(r.ok !== true && r.error){
+        // ★ 整批被拒（如 too-many-tokens）：绝不伪装成成功
+        total.failed += chunk.length;
+        total.items.push({ name: '', status: 'failed', reason: String(r.error), detail: '整批未执行' });
+        continue;
+      }
+      total.removed += Number(r.removedCount) || 0;
+      total.skipped += Number(r.skippedCount) || 0;
+      total.failed += Number(r.failedCount) || 0;
+      total.bytes += Number(r.bytesFreed) || 0;
+      var arr = Array.isArray(r.items) ? r.items : [];
+      for(var k = 0; k < arr.length; k++) total.items.push(arr[k]);
     }
-    // 清理完成后自动重新扫描（token 已消费）
-    await window.cfgCacheScan();
-    return r;
+    var progressText = '已处理 ' + done + ' / ' + tokens.length;
+    var resultText = __cfgVideoRenderPurgeResult(total);
+    __cfgVideoSetText('cfgCacheProgress', progressText);
+    __cfgVideoSetText('cfgCacheResult', resultText);
+    // 清理完成后自动重新扫描（token 已一次性消费）
+    try{ await window.cfgVideoCacheScan(); }catch(_e){}
+    // 重新扫描会重置结果区 ⇒ 把本次清理结果重新写回，用户仍能看到完整反馈
+    __cfgVideoSetText('cfgCacheProgress', progressText);
+    __cfgVideoSetText('cfgCacheResult', resultText);
+    return total;
   };
   /* ===== 视频缓存管理 END ===== */
+
 
   /* ===== 添加模型（服务商选择器） ===== */
 
@@ -3952,9 +4035,9 @@
         appSecret:(document.getElementById('cfgWechatAppSecret').value||'').trim(),
         thumbMediaId:(document.getElementById('cfgWechatThumb').value||'').trim()
       };
-      // 关键修复：只在用户实际修改了字段时才覆盖 keytar。
-      // 留空 == 保留原值（避免误删除；用户在 UI 上看到的圆点不代表 value，已保存的真实值在 keytar 里）。
-      // 后端 IPC 主进程也只对「非空字段」调 setSecret，所以这里只把用户实际填过的字段传过去。
+      // v1.29：凭据不再回显，输入框常态为空。
+      //   留空 == 保留原值（避免误删除；已保存的真实值在 safeStorage 密文里）。
+      //   只把用户**本次实际填过**的字段传过去；后端也只对非空字段做覆盖。
       var wechatChanged = {};
       if (wechatValues.appId) wechatChanged.appId = wechatValues.appId;
       if (wechatValues.appSecret) wechatChanged.appSecret = wechatValues.appSecret;
@@ -3962,19 +4045,40 @@
       if(wechatChanged.appId || wechatChanged.appSecret || wechatChanged.thumbMediaId){
         try{
           wechatSaveResult=await window.api.wechatCredentialsSave(wechatChanged);
-          // 不清空输入框：type=password 字段保留输入（被掩码），用户可继续编辑；
-          // 下次 openSettings 由 wechatCredentialsStatus 重新读 keytar 状态更新 placeholder 与 status badge
-        }catch(_e){toast('公众号配置保存失败');return;}
-        // 保存成功后让 status 反映真实 keytar 状态（避免用户在 Badge 上看到旧文案）
+          // 凭据不回显 ⇒ 保存后清空输入框，避免明文停留在 DOM 里
+          ['cfgWechatAppId','cfgWechatAppSecret','cfgWechatThumb'].forEach(function(id){
+            var el=document.getElementById(id); if(el) el.value='';
+          });
+        }catch(_e){
+          // safeStorage 不可用 ⇒ 明确告知「无法安全保存」，绝不假装已保存
+          var msg='公众号配置保存失败';
+          if(_e && (_e.code==='SAFE_STORAGE_UNAVAILABLE' || String(_e.message||'').indexOf('SAFE_STORAGE_UNAVAILABLE')>=0)){
+            msg='无法安全保存公众号凭据：当前系统的加密服务不可用。请检查系统凭据服务后重试。';
+          }
+          toast(msg);return;
+        }
+        // 保存成功后让 status 反映真实加密存储状态（避免徽章停留在旧文案）
         if(typeof window.api.wechatCredentialsStatus==='function'){
           window.api.wechatCredentialsStatus().then(function(s2){
-            var wechatSt=document.getElementById('cfgWechatStatus');
+            var wechatSt=document.getElementById('cfgWechatStatusAppId');
             if(!wechatSt)return;
             var ok=!((s2.missing||[]).length);
             wechatSt.textContent = ok
-              ? ('● 已配置（' + ((s2.persisted)?'已持久化到本机系统凭据管理器':'⚠ 仅内存，重启后丢失）'))
+              ? ('● 已配置（本机加密保存）')
               : ('✗ 待补全：' + ((s2.missing||[]).join('、') || '字段缺失'));
             wechatSt.className='cfg-pat-hint'+(ok?' ok':'');
+            // 逐字段徽章同步
+            var m={
+              appId:document.getElementById('cfgWechatStatusAppId'),
+              appSecret:document.getElementById('cfgWechatStatusAppSecret'),
+              thumbMediaId:document.getElementById('cfgWechatStatusThumb')
+            };
+            Object.keys(m).forEach(function(k){
+              var el=m[k]; if(!el) return;
+              var has=!!s2['has'+k.charAt(0).toUpperCase()+k.slice(1)];
+              el.textContent = has ? '● 已配置（本机加密保存）' : '✗ 未配置';
+              el.className='cfg-pat-hint'+(has?' ok':'');
+            });
           });
         }
       }
@@ -4546,11 +4650,17 @@
   };
 
   window.clearWechatConfig=function(){
-    confirmModal({title:'清除公众号配置',body:'将从本机凭据管理器删除 AppID、AppSecret 和封面素材 ID。',okLabel:'清除配置'}).then(function(ok){
+    confirmModal({title:'清除公众号配置',body:'将从本机加密存储中删除 AppID、AppSecret 和封面素材 ID。',okLabel:'清除配置'}).then(function(ok){
       if(!ok||!window.api)return;
       window.api.wechatCredentialsClear().then(function(){
-        var status=document.getElementById('cfgWechatStatus');
-        if(status){status.textContent='未配置';status.className='cfg-pat-hint';}
+        // 清除后所有徽章复位（凭据不回显，只需重置状态）
+        ['cfgWechatStatusAppId','cfgWechatStatusAppSecret','cfgWechatStatusThumb'].forEach(function(id){
+          var el=document.getElementById(id);
+          if(el){el.textContent='未配置';el.className='cfg-pat-hint';}
+        });
+        ['cfgWechatAppId','cfgWechatAppSecret','cfgWechatThumb'].forEach(function(id){
+          var el=document.getElementById(id); if(el) el.value='';
+        });
         toast('已清除公众号配置');
       }).catch(function(){toast('清除公众号配置失败');});
     });
@@ -5171,8 +5281,8 @@ window.testWechatConnection=function(){
                     + '<div class="wp-meta">'+(tags||'<span class="wp-tag">无标签</span>')+'</div>'
                     + (platforms ? '<div class="wp-meta">'+platforms+'</div>' : '')
                     + '<div class="wp-stats">'
-                    +   '<div class="wp-stat"><div class="wp-num">'+((work.star||0).toLocaleString())+'</div><div class="wp-lbl">Star</div></div>'
-                    +   '<div class="wp-stat"><div class="wp-num">'+((work.dl||0).toLocaleString())+'</div><div class="wp-lbl">下载</div></div>'
+                    +   '<div class="wp-stat"><div class="wp-num">'+githubStatText(work,'star')+'</div><div class="wp-lbl">Star</div></div>'
+                    +   '<div class="wp-stat"><div class="wp-num">'+githubStatText(work,'dl')+'</div><div class="wp-lbl">下载</div></div>'
                     +   '<div class="wp-stat"><div class="wp-num">'+ytViewsText(work)+'</div><div class="wp-lbl">播放</div></div>'
                     + '</div>'
                     + '<div class="wp-next">下一步：<b>'+esc(work.next||'登记推广')+'</b></div>';
@@ -5696,13 +5806,14 @@ window.testWechatConnection=function(){
 
     if(r==='works'){
       renderWorks();
-      // v1.8：首次进入「我的作品」自动拉一次 GitHub 数据（仅一次）
-      if(window.__ghs && !window.__ghs.worksFirstLoaded){
-        window.__ghs.worksFirstLoaded = true;
-        setTimeout(function(){
-          if(typeof window.refreshWorksGithubStats==='function') window.refreshWorksGithubStats();
-        }, 600);  // 延后 600ms 让 UI 先渲染
-      }
+      // ROKIT-PRODUCT-METRICS-BACKGROUND-REFRESH-001：
+      //   每次进入「我的作品」都调度一次后台刷新（渲染层**绝不 await 网络**，列表立即可用）。
+      //   真正是否发起请求由渲染层 TTL（GitHub 1h / YouTube 6h）+ 主进程去重/防抖（30s）决定，
+      //   因此「快速切页」既不会丢请求（旧的 worksFirstLoaded 一次性门闩已移除），
+      //   也不会重复请求。旧的 setTimeout(600ms)「延迟让 UI 先渲染」hack 一并移除 ——
+      //   既然已真正异步，无需延迟。
+      if(window.__ghs){ window.__ghs.worksFirstLoaded = true; }
+      if(typeof window.refreshWorksGithubStats==='function') window.refreshWorksGithubStats();
     }
 
     if(r==='channels'){
@@ -6641,20 +6752,25 @@ window.testWechatConnection=function(){
   }
 
   // ============================================================
-  // 手动录屏（用户自己操作 Rokit，Rokit 只负责录）
+  // 手动录屏（用户自己操作目标软件，Rokit 只负责录）
   //
   // 设计要点：
   //   · **没有脚本**：不调用任何规划器 / 执行器，不自动点击任何东西。
+  //   · **录制对象是用户选定的目标窗口**：开始时由主进程弹出既有选择器
+  //     （capture:choose-target-source → chooseCaptureSource），候选已排除
+  //     Rokit 自身窗口；**绝不**以 Rokit 主窗口作为默认 / 兜底录制目标。
   //   · **控制条在主窗口之外**：开始 / 暂停·恢复 / 停止三个按钮位于独立的
   //     recorder-controls 窗口（见 electron/recorder-controls.js），
-  //     因此**不会出现在录制画面里**（录制对象是 Rokit 主窗口本身）。
+  //     因此**不会出现在录制画面里**。
   //   · **暂停用 MediaRecorder 原生 pause()/resume()**。
   //
   // 复用的既有基础设施（不另起一套录屏服务）：
-  //   · window.api.captureListSources / captureProbe / captureGetRokitBounds
+  //   · window.api.captureChooseTargetSource（选目标窗口）
+  //   · window.api.captureSourceAlive（目标窗口存活探测）
+  //   · window.api.captureProbe（目标窗口区域）
   //   · window.api.demoSaveRecording（写盘 + VideoAsset 登记）
   //   · window.api.demoExportMp4（WebM → MP4）
-  //   · 拉流逻辑只捕获 Rokit 主窗口 + 60 FPS 上限
+  //   · 拉流逻辑只捕获目标窗口 + 60 FPS 上限
   // ============================================================
 
   // 手动录屏状态（独立于 state）
@@ -6684,6 +6800,7 @@ window.testWechatConnection=function(){
     errorMsg: '',
     captureType: 'window',
     captureSource: '',
+    captureSourceId: '',
     captureRegion: null,
     watchTimer: null,
     disposed: false
@@ -6710,10 +6827,11 @@ window.testWechatConnection=function(){
   }
 
   // 显示控制条窗口（首次进入录屏时）
-  function __manualShowControls(){
+  //   opts.focus === false ⇒ 只显示、**不抢焦点**（目标窗口刚被激活到前台时使用）
+  function __manualShowControls(opts){
     try{
       if(!window.api || typeof window.api.recorderControlsShow !== 'function')return;
-      window.api.recorderControlsShow();
+      window.api.recorderControlsShow(opts || {});
     }catch(_e){}
   }
 
@@ -6725,77 +6843,89 @@ window.testWechatConnection=function(){
     }catch(_e){}
   }
 
-  // 拉取 Rokit 主窗口的视频流（只捕获主窗口 + 60 FPS 上限）
-  //   与 __aiOpenCaptureStream 同一套逻辑：严格只接受 isRokitWindow，
-  //   **不** fallback 到 getDisplayMedia（避免整屏/桌面被录）。
+  // 拉取**用户选定的目标窗口**的视频流（只捕获该窗口 + 60 FPS 上限）
+  //   选窗由主进程 capture:choose-target-source 完成（复用既有 chooseCaptureSource；
+  //   候选**包含 Rokit 自身窗口** —— v1.29 起用户可以录 Rokit 自己的界面，
+  //   仅排除悬浮置顶的「录屏控制条」窗口）；**不**回退到任何默认窗口，也**不**走整屏路径。
   async function __manualOpenCaptureStream(){
     try {
-      if(typeof window.api === 'undefined' || !window.api.captureListSources){
-        return { error: 'no-captureListSources-ipc', errorMsg: '捕获来源 IPC 不可用' };
+      if(typeof window.api === 'undefined' || typeof window.api.captureChooseTargetSource !== 'function'){
+        return { error: 'no-captureChooseTargetSource-ipc', errorMsg: '目标窗口选择 IPC 不可用' };
       }
-      var srcResp = await window.api.captureListSources();
-      if(srcResp && srcResp.ok && Array.isArray(srcResp.sources) && srcResp.sources.length){
-        // 严格只允许 Rokit 主窗口；控制条窗口**不会**被识别成主窗口
-        //   （它的标题不含 "Rokit"，见 recorder-controls.js 的 CONTROLS_TITLE）。
-        var pick = srcResp.sources.find(function(s){return s.isRokitWindow;});
-        if(!pick){
-          return { error: 'no-rokit-window-source', errorMsg: '找不到 Rokit 主窗口的捕获源（只有 Rokit 自身会被录制）' };
+      // 第一步：让用户选定目标窗口（主进程候选含 Rokit 自身窗口）
+      var pickResp = await window.api.captureChooseTargetSource();
+      if(!pickResp || !pickResp.ok || !pickResp.source || !pickResp.source.id){
+        var errCode = (pickResp && pickResp.error) || 'no-target-source';
+        var errText = '未选择目标窗口，录制未开始。';
+        if(errCode === 'no-target-window'){
+          errText = '未找到可录制的目标窗口（没有可捕获的窗口）。请先打开要录制的软件再试。';
+        } else if(errCode === 'cancelled'){
+          errText = '已取消选择目标窗口，录制未开始。';
+        } else if(errCode === 'activate-failed' || errCode === 'invalid-source-id' || errCode === 'unsupported-platform'){
+          // 激活失败 / 标识无效 / 平台不支持：必须明确提示，**不得**静默继续录制
+          //   （主进程已带出窗口名与原因；这里只在缺失时兜底）
+          errText = (pickResp && pickResp.errorMsg)
+            || (errCode === 'invalid-source-id' ? '目标窗口标识无效，录制未开始。'
+              : (errCode === 'unsupported-platform' ? '当前系统不支持自动切换窗口，录制未开始。'
+                : '无法把目标窗口切换到前台，录制未开始。'));
+        } else if(errCode !== 'no-target-source'){
+          errText = '选择目标窗口失败（' + errCode + '），录制未开始。';
         }
-        if(pick.isRokitWindow && pick.region && pick.region.isMinimized){
-          return { error: 'rokit-window-minimized', errorMsg: 'Rokit 主窗口已最小化，无法安全录制。请先把窗口恢复后再开始。' };
-        }
-        if(pick.id && navigator.mediaDevices && navigator.mediaDevices.getUserMedia){
-          try {
-            // 帧率上限 = 60 FPS（不改变现有上限）
-            var s = await navigator.mediaDevices.getUserMedia({
-              video: {
-                mandatory: {
-                  chromeMediaSource: 'desktop',
-                  chromeMediaSourceId: pick.id,
-                  maxFrameRate: 60
-                }
-              },
-              audio: false
-            });
-            if(s){
-              // 实时校验主窗口边界还在（防止用户中途切屏/移动窗口导致录制画面漂移）
-              var liveBounds = null;
-              try {
-                if(typeof window.api.captureGetRokitBounds === 'function'){
-                  var lb = await window.api.captureGetRokitBounds();
-                  if(lb && lb.ok){ liveBounds = lb; }
-                }
-              } catch(_e){}
-              if(liveBounds && liveBounds.isMinimized){
-                try { s.getTracks().forEach(function(t){ try{ t.stop(); }catch(_e){} }); } catch(_e){}
-                return { error: 'rokit-window-minimized-during-capture', errorMsg: 'Rokit 主窗口在捕获过程中被最小化。' };
-              }
-              var region = (pick.region && typeof pick.region.width === 'number')
-                ? pick.region
-                : (liveBounds && liveBounds.contentBounds ? liveBounds.contentBounds : null);
-              if(!region){
-                try {
-                  if(typeof window.api.captureProbe === 'function'){
-                    var probe = await window.api.captureProbe({ sourceId: pick.id });
-                    if(probe && probe.region){ region = probe.region; }
-                  }
-                } catch(_e){}
-              }
-              return {
-                stream: s,
-                captureType: 'window',
-                sourceName: pick.name || 'rokit-window',
-                region: region,
-                liveBounds: liveBounds
-              };
+        return { error: errCode, errorMsg: errText };
+      }
+      var pick = pickResp.source;
+      if(!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)){
+        return { error: 'no-getUserMedia', errorMsg: '浏览器媒体接口不可用，无法捕获目标窗口。' };
+      }
+      // 第二步：用选定的目标窗口 id 直接拉流（没有任何 Rokit 兜底）
+      var s = null;
+      try {
+        // 帧率上限 = 60 FPS（不改变现有上限）
+        s = await navigator.mediaDevices.getUserMedia({
+          video: {
+            mandatory: {
+              chromeMediaSource: 'desktop',
+              chromeMediaSourceId: pick.id,
+              maxFrameRate: 60
             }
-          } catch(innerErr){
-            return { error: 'chromeMediaSourceId-failed', errorMsg: 'desktopCapturer 拉流失败：' + (innerErr && innerErr.message || innerErr) };
-          }
-        }
+          },
+          audio: false
+        });
+      } catch(innerErr){
+        return { error: 'chromeMediaSourceId-failed', errorMsg: 'desktopCapturer 拉流失败：' + (innerErr && innerErr.message || innerErr) };
       }
-    } catch(_e){}
-    return { error: 'no-window-source', errorMsg: '无法只捕获 Rokit 主窗口（desktopCapturer 不可用）' };
+      if(!s){
+        return { error: 'no-stream', errorMsg: '无法捕获目标窗口「' + (pick.name || pick.id) + '」，录制未开始。' };
+      }
+      // 拉流成功后立刻确认目标窗口仍在（用户可能在选择器停留期间关掉了它）
+      var alive = null;
+      try {
+        if(typeof window.api.captureSourceAlive === 'function'){
+          alive = await window.api.captureSourceAlive({ sourceId: pick.id });
+        }
+      } catch(_e){}
+      if(alive && alive.ok === true && alive.alive === false){
+        try { s.getTracks().forEach(function(t){ try{ t.stop(); }catch(_e){} }); } catch(_e){}
+        return { error: 'target-window-gone', errorMsg: '目标窗口「' + (pick.name || pick.id) + '」已关闭或不可见，录制未开始。' };
+      }
+      // 录制区域：复用既有 capture:probe（目标窗口的尺寸信息）
+      var region = null;
+      try {
+        if(typeof window.api.captureProbe === 'function'){
+          var probe = await window.api.captureProbe({ sourceId: pick.id });
+          if(probe && probe.region){ region = probe.region; }
+        }
+      } catch(_e){}
+      return {
+        stream: s,
+        captureType: 'window',
+        sourceId: pick.id,
+        sourceName: pick.name || 'target-window',
+        region: region
+      };
+    } catch(_e){
+      return { error: 'target-capture-failed', errorMsg: '捕获目标窗口失败：' + ((_e && _e.message) || String(_e)) };
+    }
   }
 
   // 启动 MediaRecorder（mime 协商 + 1 秒切片）
@@ -6839,17 +6969,22 @@ window.testWechatConnection=function(){
     if(__manualRec.timer) clearInterval(__manualRec.timer);
     __manualRec.timer = setInterval(function(){ __manualPushState(); }, 250);
 
-    // 主窗口最小化时**不产生黑屏录制**：暂停录制（不切换到其他源）
+    // 目标窗口失效守卫：目标窗口被关闭 / 不可见 → 明确提示并停止录制，
+    //   **绝不**自动切换到 Rokit 窗口或其他源。
     if(__manualRec.watchTimer) clearInterval(__manualRec.watchTimer);
     __manualRec.watchTimer = setInterval(function(){
       if(__manualRec.status !== 'RECORDING') return;
-      if(typeof window.api === 'undefined' || typeof window.api.captureGetRokitBounds !== 'function') return;
-      window.api.captureGetRokitBounds().then(function(lb){
-        if(!lb || !lb.ok) return;
-        if(lb.isMinimized){
-          // 最小化 → 真正暂停录制（而不是录一片黑屏）
-          try { window.__manualPause(); } catch(_e){}
-        }
+      if(typeof window.api === 'undefined' || typeof window.api.captureSourceAlive !== 'function') return;
+      var watchId = __manualRec.captureSourceId;
+      if(!watchId) return;
+      window.api.captureSourceAlive({ sourceId: watchId }).then(function(resp){
+        // 探测本身失败（IPC 异常）→ 不误判，保持录制
+        if(!resp || resp.ok !== true) return;
+        if(resp.alive !== false) return;
+        if(__manualRec.status !== 'RECORDING') return;
+        __manualRec.errorMsg = '目标窗口已关闭或不可见，录制已停止。';
+        try { toast(__manualRec.errorMsg, true, 6000); } catch(_e){}
+        try { window.__manualStop(); } catch(_e){}
       }).catch(function(_e){});
     }, 1500);
     __manualPushState();
@@ -6886,25 +7021,31 @@ window.testWechatConnection=function(){
     }
     __manualRec.status = 'REQUESTING';
     __manualRec.errorMsg = '';
-    __manualShowControls();
     __manualPushState();
+    // 选窗 + 激活目标窗口（主进程：picker 完全关闭 → 激活 → 返回）
     var capture = await __manualOpenCaptureStream();
     if(!capture || !capture.stream){
       __manualRec.status = 'FAILED';
-      __manualRec.errorMsg = (capture && capture.errorMsg) || '无法捕获 Rokit 主窗口';
+      __manualRec.errorMsg = (capture && capture.errorMsg) || '无法捕获目标窗口';
       __manualPushState();
       try { toast(__manualRec.errorMsg, true, 6000); } catch(_e){}
       return { ok:false, error:(capture && capture.error) || 'no-stream' };
     }
+    // 目标窗口 id 必须先登记（录制守卫每 1.5s 用它确认目标窗口仍在）
+    __manualRec.captureSourceId = capture.sourceId || '';
+    __manualRec.captureRegion = capture.region || null;
+    __manualRec.captureType = capture.captureType || 'window';
+    __manualRec.captureSource = capture.sourceName || '';
+    // 选窗 + 激活成功**之后**才显示控制条，且**不抢焦点**
+    //   （目标窗口必须留在前台；控制条是 alwaysOnTop 小窗口，允许浮在目标窗口之上）
+    __manualShowControls({ focus:false });
+    __manualPushState();
     var ok = await __manualStartRecorder(capture.stream);
     if(!ok){
       try { toast(__manualRec.errorMsg || '录屏启动失败', true, 6000); } catch(_e){}
       return { ok:false, error:'recorder-start-failed' };
     }
-    __manualRec.captureRegion = capture.region || null;
-    __manualRec.captureType = capture.captureType || 'window';
-    __manualRec.captureSource = capture.sourceName || '';
-    try { toast('已开始录制 Rokit 主窗口（控制条在窗口外侧）', false, 3000); } catch(_e){}
+    try { toast('已开始录制「' + (__manualRec.captureSource || '目标窗口') + '」窗口（控制条在窗口外侧）', false, 3000); } catch(_e){}
     return { ok:true };
   };
 
@@ -7176,7 +7317,7 @@ window.testWechatConnection=function(){
       '<div class="script">'+
         '<div class="step-txt">你自己操作 Rokit，Rokit 只负责录。控制条位于窗口外侧，<strong>不会录进画面</strong>。停止后视频已自动保存（临时），在这里可以预览、导出 MP4，或直接进入配音步骤；想长期保留这段录屏，点「💾 保留录屏」。</div>'+
         '<div style="margin-top:10px;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:12.5px">'+
-          '<b>录制来源：</b>' + esc(d.captureSource || 'Rokit 主窗口') + ' · ' + esc(d.captureType || 'window') +
+          '<b>录制来源：</b>' + esc(d.captureSource || '目标窗口') + ' · ' + esc(d.captureType || 'window') +
           '<br/><b>已录时长：</b>' + fmtDur(d.durationSec||0) +
           (d.captureRegion ? '<br/><b>录制区域：</b>' + (d.captureRegion.width||0) + ' × ' + (d.captureRegion.height||0) : '') +
         '</div>'+
@@ -17948,15 +18089,38 @@ window.testWechatConnection=function(){
   //   1) 用parseYoutubeVideoId 解析作品自身绑定的视频 ID（yt_url 优先，url 兜底，
   //      与 main.js:530 / index.html:17238 的字段优先级完全一致）；
   //   2) 解析不出有效视频 ID → 返回 '—'（**不**展示历史遗留的 yt_views）；
-  //   3) 有视频 ID 但还没取到统计值（yt_views == null）→ '—'；
-  //   4) API 返回的真实 0 是合法播放量，必须显示 '0'，不能被当成缺失值。
+  //   3) 有视频 ID 但还没取到统计值（yt_views == null）→ '0'
+  //      （ROKIT-PRODUCT-METRICS-BACKGROUND-REFRESH-001 有意变更：链接状态与数据状态
+  //        **完全独立** —— 「有链接但从未取到 / 本次失败」一律显示 '0'，不是 '—'；
+  //        有历史成功数据时 w.yt_views 已是历史值，直接显示历史值）；
+  //   4) API 返回的真实 0 是合法播放量，必须显示 '0'，不能被当成缺失值；
+  //   5) 非数字 / 负数属于**脏数据**，仍显示 '—'（不伪造 0）。
   function ytViewsText(w){
     if(!w) return '—';
     var vid = parseYoutubeVideoId(w.yt_url) || parseYoutubeVideoId(w.url);
     if(!vid) return '—';
-    if (w.yt_views === null || w.yt_views === undefined) return '—';
+    if (w.yt_views === null || w.yt_views === undefined) return '0';
     var n = Number(w.yt_views);
     if (!isFinite(n) || n < 0) return '—';
+    return n.toLocaleString();
+  }
+
+  // 「我的作品」Star / 下载栏的**唯一**显示规则（与 ytViewsText 同构，链接状态与数据状态独立）。
+  //   hasGithubLink 的判定**必须**与主进程 main.js 的 targets 过滤条件保持同一语义：
+  //     main.js `var targets = (works || []).filter(function(w){ return w && w.id && typeof w.url === 'string' && /github\.com/i.test(w.url); })`
+  //   这里只去掉 id 判空（纯展示用），正则与typeof 判定完全一致。
+  //   规则：
+  //     1) 无 GitHub 链接                → '—'
+  //     2) 有 GitHub 链接 + 真实值为 0   → '0'
+  //     3) 有 GitHub 链接 + 从未取到/失败 → '0'（有历史成功数据时 w[field] 已是历史值）
+  function hasGithubLink(w){
+    return !!(w && typeof w.url === 'string' && /github\.com/i.test(w.url));
+  }
+  function githubStatText(w, field){
+    if(!w) return '—';
+    if(!hasGithubLink(w)) return '—';
+    var n = Number(w[field]);
+    if(!isFinite(n) || n < 0) return '0';
     return n.toLocaleString();
   }
 
@@ -18837,8 +19001,6 @@ window.testWechatConnection=function(){
             // ★ v1.30：手动完成发布 → 与自动成功一样归档本次最终成品视频
             try{ _archiveFinalVideoOnManualSuccess(); }catch(_ae){}
             if(typeof logLine==='function') logLine('x confirm: '+xN);
-          } else {
-            var xF = (xR && xR.note) || (xR && xR.error) || 'X 自动填充未完成';
           } else if(xR && xR.status==='denied'){
             // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：被账号权限闸门拒绝。
             var xDeny=window._publishDeniedReason(xR,'X (Twitter)');
@@ -18846,6 +19008,7 @@ window.testWechatConnection=function(){
             try{ _pubCtxSet(_rocketScope); }catch(_fctx){}
             markPub('x',{status:'failed',error:xDeny});
           } else {
+            var xF = (xR && xR.note) || (xR && xR.error) || 'X 自动填充未完成';
             box.innerHTML+='<div class="rs warn">⏸ '+esc(xF)+'</div>';
             // 真实失败记录：平台 = x，不计入成功次数
             try{ _pubCtxSet(_rocketScope); }catch(_fctx){}
@@ -18998,11 +19161,10 @@ window.testWechatConnection=function(){
           }else if(reason==='404'){
             hint='<br><span style="font-size:11.5px;color:var(--muted)">→ 仓库不存在或 Token 无权访问，请检查仓库地址</span>';
           }else if(reason==='422'){
+            hint='<br><span style="font-size:11.5px;color:var(--muted)">→ GitHub API 参数错误（通常是文件路径或内容）</span>';
           }else if(reason==='NOT_LOGGED_IN'||reason==='NO_PERMISSION'||reason==='ACCOUNT_DISABLED'||reason==='SESSION_INVALID'||reason==='SERVICE_UNAVAILABLE'){
             // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：账号权限闸门拒绝 —— 给出可操作指引。
             hint='<br><span style="font-size:11.5px;color:var(--muted)">→ '+esc(window._publishDeniedReason({error:reason},'GitHub'))+'</span>';
-          }
-            hint='<br><span style="font-size:11.5px;color:var(--muted)">→ GitHub API 参数错误（通常是文件路径或内容）</span>';
           }
           box.innerHTML+='<div class="rs fail">✗ GitHub 失败：'+esc((reason||'unknown')+detail)+hint+'</div>';
           // 真实失败记录：平台 = 本次实际发布目标（github），保留真实错误信息，不计入成功次数
@@ -19124,16 +19286,16 @@ window.testWechatConnection=function(){
           markPub(pid,{status:'failed',error:(ytR.note||ytR.error||'需要重新授权')});
         }
         else if(ytR && ytR.status==='need_file'){
+          box.innerHTML+='<div class="rs fail">✗ YouTube 视频文件问题：'+(ytR.note||ytR.error||'文件不可读')+'</div>';
+          try{ _pubCtxSet(_rocketScope); }catch(_fctx){}
+          markPub(pid,{status:'failed',error:(ytR.note||ytR.error||'视频文件不可读')});
+        }
         else if(ytR && ytR.status==='denied'){
           // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：被账号权限闸门拒绝。
           var ytDeny=window._publishDeniedReason(ytR,'YouTube');
           box.innerHTML+='<div class="rs fail">✗ '+esc(ytDeny)+'</div>';
           try{ _pubCtxSet(_rocketScope); }catch(_fctx){}
           markPub(pid,{status:'failed',error:ytDeny});
-        }
-          box.innerHTML+='<div class="rs fail">✗ YouTube 视频文件问题：'+(ytR.note||ytR.error||'文件不可读')+'</div>';
-          try{ _pubCtxSet(_rocketScope); }catch(_fctx){}
-          markPub(pid,{status:'failed',error:(ytR.note||ytR.error||'视频文件不可读')});
         }
         else{
           box.innerHTML+='<div class="rs fail">✗ YouTube 上传失败：'+(ytR.note?esc(ytR.note):(ytR.error?esc(ytR.error):'未知错误'))+
@@ -19160,15 +19322,6 @@ window.testWechatConnection=function(){
       }
 
       else if(r.status==='filled'||r.status==='confirm'){
-      if(r.status==='denied'){
-        // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：被权限闸门拒绝 —— 如实提示并记为失败。
-        var _denyMsg1=window._publishDeniedReason(r,pObj.name);
-        toast(_denyMsg1,null,9000);
-        if(typeof logLine==='function')logLine('publish denied: '+_denyMsg1);
-        try{ _pubCtxSet(_autoScope); }catch(_fctx){}
-        markPub(id,{status:'failed',error:_denyMsg1});
-      }
-
 
         box.innerHTML+='<div class="rs warn">⏸ '+esc(pf(pid).name)+' 已自动填好'+(r.note?('：'+esc(r.note)):'')+'</div>';
 
@@ -19210,7 +19363,6 @@ window.testWechatConnection=function(){
 
       }
 
-      else if(r.status==='need_login'){
       else if(r.status==='denied'){
         // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：被权限闸门拒绝 —— 如实提示并记为失败。
         var _denyMsg=window._publishDeniedReason(r,pf(pid).name);
@@ -19219,6 +19371,7 @@ window.testWechatConnection=function(){
         markPub(pid,{status:'failed',error:_denyMsg});
       }
 
+      else if(r.status==='need_login'){
         box.innerHTML+='<div class="rs warn">🔑 '+esc(pf(pid).name)+' 需要登录：请在发布窗口登录后重试</div>';
         // 未发布成功：保留真实状态与原因，不计入成功次数
         try{ _pubCtxSet(_rocketScope); }catch(_fctx){}
@@ -19257,7 +19410,6 @@ window.testWechatConnection=function(){
 
   };
 
-  window.openPlat=function(id){
   // ===== v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：发布被权限闸门拒绝时的统一处理 =====
   //   主进程在发布前做服务端权限校验；未通过时返回 { status:'denied', error, note }。
   //   这里把原因如实展示给用户，并**如实记为失败**（不伪装成成功 / 不记为人工完成）。
@@ -19278,6 +19430,7 @@ window.testWechatConnection=function(){
     return n+' 发布被拒绝'+(base?('：'+base):(r.note?('：'+r.note):''));
   };
 
+  window.openPlat=function(id){
 
     var url=URL_MAP[id]||('https://'+id+'.com');
 
@@ -20541,16 +20694,15 @@ function dedupeLaunchDone(doneIds){
             }
           }
         } else if(r && r.status==='need_file'){
+          toast('视频文件问题：'+(r.note||r.error||'文件不可读'));
+          try{ _pubCtxSet(_autoScope); }catch(_fctx){}
+          markPub(id,{status:'failed',error:(r.note||r.error||'最终成品视频不可读，未发布')});
         } else if(r && r.status==='denied'){
           // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：被账号权限闸门拒绝。
           var ytDeny1=window._publishDeniedReason(r,'YouTube');
           toast(ytDeny1,null,9000);
           try{ _pubCtxSet(_autoScope); }catch(_fctx){}
           markPub(id,{status:'failed',error:ytDeny1});
-        } else {
-          toast('视频文件问题：'+(r.note||r.error||'文件不可读'));
-          try{ _pubCtxSet(_autoScope); }catch(_fctx){}
-          markPub(id,{status:'failed',error:(r.note||r.error||'最终成品视频不可读，未发布')});
         } else {
           toast('YouTube 上传失败：'+(r.note||r.error||'未知错误')+(r.apiStatus?(' [HTTP '+r.apiStatus+']'):''));
           try{ _pubCtxSet(_autoScope); }catch(_fctx){}
@@ -20705,7 +20857,16 @@ function dedupeLaunchDone(doneIds){
       //   覆盖下面**整个分支链**（filled / confirm / ok / need_login / need_file / else）
       //   的所有 markPub 调用 —— 调用点字面量保持不变。
 
-      if(r.status==='filled'||r.status==='confirm'){
+      if(r.status==='denied'){
+        // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：被权限闸门拒绝 —— 如实提示并记为失败。
+        var _denyMsg1=window._publishDeniedReason(r,pObj.name);
+        toast(_denyMsg1,null,9000);
+        if(typeof logLine==='function')logLine('publish denied: '+_denyMsg1);
+        try{ _pubCtxSet(_autoScope); }catch(_fctx){}
+        markPub(id,{status:'failed',error:_denyMsg1});
+      }
+
+      else if(r.status==='filled'||r.status==='confirm'){
 
         if(pObj.auto&&r.status==='filled'){
 
@@ -21005,10 +21166,10 @@ function dedupeLaunchDone(doneIds){
           if(r.status === 'draft_created' && r.mediaId){
             task.mediaId = r.mediaId;
             resolve({ ok:true, mediaId: r.mediaId });
-          } else if(r.status === 'config_required'){
           } else if(r.status === 'denied'){
             // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：被账号权限闸门拒绝。
             resolve({ ok:false, status:'perm_denied', note: window._publishDeniedReason(r,'微信公众号') });
+          } else if(r.status === 'config_required'){
             resolve({ ok:false, status:'config_required', note: r.note || '配置缺失' });
           } else {
             resolve({ ok:false, status:'api_error', note: r.note || ('草稿创建失败（status='+r.status+'）') });
@@ -21153,6 +21314,11 @@ function dedupeLaunchDone(doneIds){
           if(!dr.ok){
             if(dr.status === 'config_required'){
               fail(STEP.FAILED, dr.note + '（请到设置中配置公众号 AppID / AppSecret / 封面素材 ID）');
+            } else if(dr.status === 'perm_denied'){
+              // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：被账号权限闸门拒绝 ——
+              //   明确提示需要登录 / 开通权限，且**不**记为「草稿已保存」。
+              fail(STEP.FAILED, dr.note || '发布权限验证未通过，已阻止联网发布。');
+              try{ if(typeof logLine==='function') logLine('wechat draft PERM_DENIED taskId='+taskId+' note='+(dr.note||'')); }catch(_e){}
             } else if(dr.status === 'timeout'){
               // v1.6：草稿请求超时且结果未知，既不伪装成功，也不盲目重发；
               //   把任务标记为 UNKNOWN，由用户在「恢复」/重试里二次确认后再决定。
@@ -21926,6 +22092,11 @@ function dedupeLaunchDone(doneIds){
     h+='<div class="k">关联作品</div><div class="v">';
     if(w){
       h+='<a href="#" onclick="event.preventDefault();openWorkDetail('+pubArg(w.id)+')" style="color:var(--primary-dark)">'+esc(w.name)+'</a>';
+    }else if(r.work_id){
+      // ★ ROKIT-PRODUCT-DELETION-DATA-CONSISTENCY-001（目标二）：
+      //   记录**有** work_id 但作品已不存在 ⇒ 明确显示「作品已删除」，
+      //   与「本来就未关联作品」区分开；**不**渲染可点击链接（不得把已删作品当作有效作品）。
+      h+='<span style="color:var(--muted)">作品已删除</span>';
     }else{
       h+='<span style="color:var(--muted)">未关联作品</span>';
     }
@@ -23873,7 +24044,7 @@ function dedupeLaunchDone(doneIds){
                   return '<span class="wstatus '+_chipClass+'" title="'+esc(_s)+'">'+esc(_chipLabel)+'</span>';
                 })()+
         '<span class="wq" style="background:'+(queueLabelOf(w,mainWork)==='主推'?'#0E7C7B':'#E4ECEB')+';color:'+(queueLabelOf(w,mainWork)==='主推'?'#fff':'#5A6B72')+'">'+queueLabelOf(w,mainWork)+'</span>'+
-        '<div class="wm" onclick="openWork(\''+w.id+'\')"><div class="wv">Star<b>'+(w.star||0).toLocaleString()+'</b></div><div class="wv">下载<b>'+(w.dl||0).toLocaleString()+'</b></div><div class="wv"'+(function(){var _noYt=!(w.yt_url&&String(w.yt_url).trim())&&!(w.url&&/(?:youtube\.com|youtu\.be)/i.test(String(w.url)));return _noYt?' title="未配置 YouTube 视频链接，播放量无法统计"':'';})()+'>播放<b>'+ytViewsText(w)+'</b></div></div>'+
+        '<div class="wm" onclick="openWork(\''+w.id+'\')"><div class="wv">Star<b>'+githubStatText(w,'star')+'</b></div><div class="wv">下载<b>'+githubStatText(w,'dl')+'</b></div><div class="wv"'+(function(){var _noYt=!(w.yt_url&&String(w.yt_url).trim())&&!(w.url&&/(?:youtube\.com|youtu\.be)/i.test(String(w.url)));return _noYt?' title="未配置 YouTube 视频链接，播放量无法统计"':'';})()+'>播放<b>'+ytViewsText(w)+'</b></div></div>'+
         '<div class="wnx" onclick="openWork(\''+w.id+'\')">下一步：'+esc(w.next||'登记推广')+'</div>'+
         // v1.22：「作品详情与发布记录」入口**常驻可见**（不再只藏在 hover 出来的 3-dot 菜单里），
         //   同时保留原有「进入首秀」等操作；示例作品仍不可直接首秀。
@@ -23948,10 +24119,23 @@ function dedupeLaunchDone(doneIds){
     state: state,
     findWork: findWork,
     ytViewsText: ytViewsText,
+    githubStatText: githubStatText,
     toast: toast
   });
   window.__ghs = worksStats.ghs;
   window.refreshWorksGithubStats = worksStats.refresh;
+  // ROKIT-PRODUCT-METRICS-BACKGROUND-REFRESH-001：主进程后台刷新完成后通过
+  //   webContents.send('works:stats-updated', { updates }) 推送；渲染层只做「消费」，
+  //   局部更新三栏数字（用户已离开页面时只更新 state，下次 renderWorks 自然带上新值）。
+  //   只注册一次；返回的取消订阅函数挂在 window.__ghsOffStatsUpdated 上供调试。
+  try{
+    if(window.api && typeof window.api.onStatsUpdated === 'function'){
+      window.__ghsOffStatsUpdated = window.api.onStatsUpdated(function(payload){
+        try{ worksStats.applyUpdates((payload && payload.updates) || [], payload); }
+        catch(_e){ try{ console.warn('[GitHubStats] applyUpdates failed:', String((_e&&_e.message)||_e)); }catch(_e2){} }
+      });
+    }
+  }catch(_e){}
 
   // v1.5 UX：3-dot menu 交互（任务 7 之三）
   function toggleWMenu(btn, id){
@@ -24766,6 +24950,15 @@ function dedupeLaunchDone(doneIds){
           toast('已删除《'+w.name+'》','warn',3000);
         }
         renderWorks();
+        // ★ ROKIT-PRODUCT-DELETION-DATA-CONSISTENCY-001（目标一）：
+        //   删除成功后必须**立即重算看板** —— 看板「首发作品」与作品趋势直接读 state.works
+        //   （renderer-utils/dashboard-view.js:662），而删除成功后只调 renderWorks() 时看板不会刷新，
+        //   导致切到看板仍显示删除前的数字。renderDash() 直接操作 DOM（看板页隐藏时元素仍在），
+        //   因此不依赖当前路由；后续 go('flow')/go('works') 再切看板时会再算一次 ⇒ 幂等。
+        //   ★ 口径（勿误解为 bug）：总发布次数 / 各渠道发布次数 / 最近发布**保持不变** ——
+        //     发布记录是已发生的发布事实，存储层 deleteWork() 不级联删除 pubs（既有裁定 U-A）。
+        //     只有「首发作品数」与「作品趋势 sparkline」随作品删除而减少。
+        try{ renderDash(); }catch(_e){}
         if(!state.curWork){go('works');}else{go('flow');}
       }).catch(function(e){
         toast('删除失败：'+String((e&&e.message)||e),'fail',6000);

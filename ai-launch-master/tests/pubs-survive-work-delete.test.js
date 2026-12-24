@@ -252,3 +252,92 @@ describe('P0-2 · 删除作品保留历史发布记录（JSON 文件兜底模式
     expect(data.pubs.filter(p => p.work_id === 'w1').length).toBe(1);
   });
 });
+
+// =====================================================================
+// ROKIT-PRODUCT-DELETION-DATA-CONSISTENCY-001 · 目标三相关事实（真实 Store + 临时库）
+//   · 引用检查必须在 store.deleteWork() **之前**执行（deleteWork 会级联删本作品的计划）
+//   · 其它作品的计划引用在删除前后都必须能被统一枚举入口看到
+//   · pubs.video_path 列未落地 ⇒ sourcesComplete 恒为 false（**不得**当保留条件）
+// =====================================================================
+describe('ROKIT-PRODUCT-DELETION-DATA-CONSISTENCY-001 · 删除作品与引用枚举', () => {
+  function videoPathOf(name) {
+    return path.join(tmpDir, 'work-videos', name || 'final-a.mp4');
+  }
+
+  it('9. 删除作品**之前**：其它作品的计划阶段引用可被 collectAssetReferences 枚举到', () => {
+    const { store } = newStore(false);
+    H.seedWork(store, 'w1', '作品一');
+    H.seedWork(store, 'w2', '作品二');
+    const VIDEO = videoPathOf('final-plan.mp4');
+    store.savePlanStages('w2', [H.stage('s1', {
+      platforms: ['github'],
+      copy: { github: { videoPath: VIDEO } }
+    })]);
+
+    const collected = store.collectAssetReferences(VIDEO, {});
+    const planRefs = collected.references.filter(r => r.source === 'plan');
+    expect(planRefs.length).toBeGreaterThan(0);
+    expect(planRefs.some(r => r.workId === 'w2')).toBe(true);
+    // 阶段引用存在 ⇒ 命中「plan 未完成引用」⇒ 删除作品时必须保留视频
+    expect(planRefs.some(r => r.status !== 'done' && r.status !== 'cancelled')).toBe(true);
+    // savePlanStages 会同步建任务行 ⇒ 引用关系可确认（unconfirmed=false）
+    expect(collected.unconfirmed).toBe(false);
+  });
+
+  it('10. 删除作品**之后**：被删作品自己的计划被级联清理，其它作品的计划引用仍在', () => {
+    const { store } = newStore(false);
+    H.seedWork(store, 'w1', '作品一');
+    H.seedWork(store, 'w2', '作品二');
+    const VIDEO = videoPathOf('final-plan2.mp4');
+    // ★ plan_stages.id 是全局主键 ⇒ 两个作品必须用不同的阶段 ID
+    store.savePlanStages('w1', [H.stage('s1', {
+      platforms: ['github'],
+      copy: { github: { videoPath: VIDEO } }
+    })]);
+    store.savePlanStages('w2', [H.stage('s2', {
+      platforms: ['github'],
+      copy: { github: { videoPath: VIDEO } }
+    })]);
+
+    const before = store.collectAssetReferences(VIDEO, {}).references
+      .filter(r => r.source === 'plan').map(r => r.workId).sort();
+    expect(before).toEqual(['w1', 'w2']);
+
+    store.deleteWork('w1');
+
+    // 被删作品的计划已级联清理
+    expect(store.listPlanStages('w1').length).toBe(0);
+    // 其它作品的计划引用仍在 ⇒ 视频必须保留
+    const after = store.collectAssetReferences(VIDEO, {}).references
+      .filter(r => r.source === 'plan').map(r => r.workId).sort();
+    expect(after).toEqual(['w2']);
+  });
+
+  it('11. pubs.video_path 列未落地 ⇒ sourcesComplete=false 但 unconfirmed=false（不得当保留条件）', () => {
+    const { store } = newStore(false);
+    H.seedWork(store, 'w1', '作品一');
+    seedPub(store, 'w1', '1');
+    const VIDEO = videoPathOf('final-norefs.mp4');
+
+    const collected = store.collectAssetReferences(VIDEO, {});
+    expect(collected.sourcesComplete).toBe(false);   // pubs 列未落地 ⇒ 恒为 false
+    expect(collected.unconfirmed).toBe(false);       // 查询本身成功
+    expect(collected.error).toBe('');
+    expect(collected.references.filter(r => r.source === 'pubs').length).toBe(0);
+    expect(collected.references.filter(r => r.source === 'plan').length).toBe(0);
+  });
+
+  it('12. 删除作品后 pubs.work_id 保留原值并指向已不存在的作品（渲染层据此显示「作品已删除」）', () => {
+    const { store } = newStore(false);
+    H.seedWork(store, 'w1', '作品一');
+    seedPub(store, 'w1', '1');
+
+    store.deleteWork('w1');
+
+    const pubs = store.listPubs();
+    expect(pubs.length).toBe(1);
+    expect(pubs[0].work_id).toBe('w1');
+    // 作品确实不存在了 ⇒ 渲染层走「作品已删除」分支（不是「未关联作品」）
+    expect(store.listWorks().filter(w => w.id === 'w1').length).toBe(0);
+  });
+});

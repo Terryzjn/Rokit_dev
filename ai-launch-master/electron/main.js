@@ -33,7 +33,11 @@ const { registerWorksMainIpc } = require('./works-main-ipc');
 const { registerPlanIpc } = require('./plan-ipc');
 const { registerOauthIpc } = require('./oauth-ipc');
 const { registerWechatCredentialsIpc } = require('./wechat-credentials-ipc');
-const { registerSecretsIpc } = require('./secrets-ipc');
+// v1.29（ROKIT-WECHAT-CREDENTIAL-ENCRYPTION-001）：公众号凭据本机加密存储
+//   主存 = Electron safeStorage（Windows DPAPI / macOS Keychain / Linux libsecret）
+//   镜像 = keytar（只存密文 blob）
+//   明文只在 Main 内解密，绝不跨 IPC 回传 Renderer。
+const wechatCredentialStore = require('./wechat-credential-store');
 // v1.30（ROKIT-STAGE3-DESKTOP-ACCOUNT-INTEGRATION-001）：Rokit 账号体系接入。
 //   账号令牌（Access / Refresh Token）只以 Electron safeStorage 密文存本机，
 //   解密只在 Main 内进行；Renderer 拿不到任何凭据，只有「登录状态 / 账号信息」。
@@ -58,6 +62,7 @@ const pubex = require('./publisher-extensions');
 const { BrowserManager } = require('./browser/BrowserManager');
 const { registerBrowserIpc } = require('./browser/browser-ipc');
 const recorderControls = require('./recorder-controls');
+const targetWindowActivate = require('./target-window-activate');
 require('./browser/platforms'); // 把 BrowserTestPublisher 等注册到 PublisherRegistry
 
 // v1.20.3：声音档案（用户录音 + 本地声音档案管理）
@@ -104,6 +109,59 @@ function getVideoCacheService() {
     openPath: function (dir) { return shell.openPath(dir); }
   });
   return __videoCacheService;
+}
+
+// 手动清理服务实例（懒创建：app.getPath('userData') 需要 app ready）
+//   ★ 只在主进程持有；token → 路径的映射绝不进入渲染层。
+//   ★ 与 video-cache-cleanup 完全独立：目录、正则、删除内核、IPC、token 各自一套。
+let __manualCleanupService = null;
+function getManualCleanupService() {
+  if (__manualCleanupService) return __manualCleanupService;
+  const userData = paths.getUserDataRoot(app);
+  __manualCleanupService = require('./manual-video-cleanup').createManualVideoCleanup({
+    // 固定白名单根目录：只有这两个，渲染层无法指定任何目录
+    roots: {
+      savedVideos: paths.getDataPathUnder(userData, paths.RELATIVE_DIRS.savedVideos),
+      retainedVideos: paths.getDataPathUnder(userData, paths.RELATIVE_DIRS.videos)
+    },
+    // savedVideo: 标记枚举（settings_kv 前缀）；store 未就绪 ⇒ 抛错 ⇒ 整组禁止删除
+    listSavedVideoMarkers: function () {
+      if (!store) {
+        const e = new Error('store-unavailable');
+        e.code = 'ROKIT_STORE_UNAVAILABLE';
+        throw e;
+      }
+      return store.listSavedVideoMarkers();
+    },
+    // 引用保护（D-23）：只认「明确确认有引用」为阻断；sourcesComplete 恒为 false
+    //   ⇒ **绝不**用它放行。查询异常 / error 非空 ⇒ 受保护（reference-check-failed）。
+    //   ★ 只回传错误码，绝不把可能含绝对路径的原始错误文本送到渲染层。
+    assessReferences: function (ctx) {
+      if (!store) {
+        const e = new Error('store-unavailable');
+        e.code = 'ROKIT_STORE_UNAVAILABLE';
+        throw e;
+      }
+      const r = store.collectAssetReferences(ctx && ctx.absPath, { managed: false }) || {};
+      const refs = Array.isArray(r.references) ? r.references : [];
+      return {
+        referenced: refs.length > 0,
+        complete: r.sourcesComplete === true,
+        error: r.error ? 'reference-query-failed' : ''
+      };
+    },
+    // 文件删除成功后同步删除标记；失败 ⇒ 记 failed（绝不静默）
+    deleteMarker: function (key) {
+      if (!store) {
+        const e = new Error('store-unavailable');
+        e.code = 'ROKIT_STORE_UNAVAILABLE';
+        throw e;
+      }
+      return store.deleteSavedVideoMarkerByKey(key);
+    },
+    openPath: function (dir) { return shell.openPath(dir); }
+  });
+  return __manualCleanupService;
 }
 
 // 尽早安装全局异常兜底（在 app.whenReady 之前也要能捕获）
@@ -869,6 +927,39 @@ ipcMain.handle('work-video:reveal', (_e, workId) => {
 //   - 这里只读 oauth-github record 里的 Token 用于 Star 限流提升；Token 仅作 Authorization 头
 //   - 不写回 publisher / 不修改 Token 存储 / 不要求用户重新绑定
 //   - 复用既有 fetchGithubMeta：它已支持可选 Authorization header
+// ROKIT-PRODUCT-METRICS-BACKGROUND-REFRESH-001：主进程侧并发上限（任务书 §四.3）。
+//   改造前 refreshGithubStats 是 Promise.allSettled(targets.map(...)) = N 个作品全并发。
+const STATS_CONCURRENCY = 3;
+
+// allSettled 语义 + **保序** + 并发上限的 map：
+//   - 返回数组与 items 一一对应（refreshGithubStats 后续用 `results[i] / targets[i]` 配对，
+//     顺序**必须**保持不变）；
+//   - 每个元素形如 { status:'fulfilled', value } 或 { status:'rejected', reason }，
+//     与 Promise.allSettled 完全同构；
+//   - 任意单个失败不影响其他（各自 try/catch 到 rejected，不中断整批）；
+//   - 批次之间用 await 让出事件循环，**不阻塞**主进程界面。
+async function mapWithConcurrency(items, limit, worker) {
+  var list = Array.isArray(items) ? items : [];
+  var out = new Array(list.length);
+  var idx = 0;
+  function next() {
+    if (idx >= list.length) return Promise.resolve();
+    var i = idx++;
+    return Promise.resolve()
+      .then(function () { return worker(list[i], i); })
+      .then(
+        function (v) { out[i] = { status: 'fulfilled', value: v }; },
+        function (e) { out[i] = { status: 'rejected', reason: e }; }
+      )
+      .then(next);
+  }
+  var runners = [];
+  var n = Math.max(1, Math.min(limit || 1, list.length));
+  for (var k = 0; k < n; k++) runners.push(next());
+  await Promise.all(runners);
+  return out;
+}
+
 async function refreshGithubStats(works) {
   // v1.10：先全量记录每个作品的预处理路径（按需求六/十），再过滤 targets
   //   这样作品链接为空 / 不是 GitHub URL 的情况也能在日志里看到
@@ -883,7 +974,12 @@ async function refreshGithubStats(works) {
   } catch(_e) {}
 
   var targets = (works || []).filter(function(w){
-    return w && w.id && typeof w.url === 'string' && /github\.com/i.test(w.url);
+    // ROKIT-PRODUCT-METRICS-BACKGROUND-REFRESH-001：新增 `w.wantGh !== false`。
+    //   渲染层按 1h TTL 判定「这个作品的 GitHub 数据还新鲜」时会传 wantGh:false，
+    //   这里据此**跳过** GitHub 请求（否则 TTL 形同虚设，每次进入页面都会重复请求）。
+    //   向后兼容：旧 IPC 'works:refresh-github-stats' 的入参不带 wantGh（undefined !== false）
+    //   → 行为与改造前完全一致。
+    return w && w.id && typeof w.url === 'string' && /github\.com/i.test(w.url) && w.wantGh !== false;
   });
   // 无 GitHub 目标时**不再 return** —— 早期版本在这里 return [] 会让
   // 「只发布到 YouTube、没有 GitHub 链接」的作品永远走不到下面的 YouTube 段，
@@ -908,7 +1004,7 @@ async function refreshGithubStats(works) {
     try { console.warn('[GitHub Stats][Stars] tokenStatus=' + (hasToken ? 'configured (auth header will be sent)' : 'empty (公开仓库仍可访问)')); } catch(_e) {}
   }
 
-  var results = await Promise.allSettled(targets.map(async function(w){
+  var results = await mapWithConcurrency(targets, STATS_CONCURRENCY, async function(w){
     var repo = ghRepoPart(w.url);
     if (!repo) throw new Error('invalid github url: ' + w.url);
 
@@ -1026,7 +1122,7 @@ async function refreshGithubStats(works) {
       visitors: null,
       visitors_error: 'disabled-by-v1.10-only-stars'
     };
-  }));
+  });
 
   var updates = [];
   (function () {
@@ -1538,6 +1634,100 @@ ipcMain.handle('works:refresh-github-stats', async (_e, works) => {
   }
 });
 
+// ============================================================
+// ROKIT-PRODUCT-METRICS-BACKGROUND-REFRESH-001：后台调度刷新
+//   渲染层只「发起」，主进程后台执行，完成后通过 webContents.send 推送回渲染层。
+//   - **立即返回** { ok:true, scheduled:true|false }，不等待任何网络；
+//   - 去重：同一作品已在请求中（inflight）→ 跳过；
+//   - 防抖：同一作品在 STATS_DEBOUNCE_MS（30s）内被再次调度 → 跳过；
+//   - 结果**一定落库**（refreshGithubStats 内部 store.saveWork），用户已离开页面也照写，
+//     下次进入页面直接读到；
+//   - 每个批次结束**必定**推送一次 { updates, done:true }，渲染层据此恢复按钮/非阻断视觉。
+// ============================================================
+const STATS_DEBOUNCE_MS = 30000;
+const STATS_PUSH_CHANNEL = 'works:stats-updated';
+const _statsInflight = new Set();      // key: workId + '|' + 平台
+const _statsLastScheduled = new Map(); // workId|平台 -> 上次调度时间戳
+
+function _statsKey(workId, platform) { return String(workId) + '|' + platform; }
+
+function _sendStatsUpdated(payload) {
+  try {
+    var win = mainWindow;
+    if (!win || win.isDestroyed()) return false;
+    var wc = win.webContents;
+    if (!wc || (typeof wc.isDestroyed === 'function' && wc.isDestroyed())) return false;
+    wc.send(STATS_PUSH_CHANNEL, payload);
+    return true;
+  } catch (e) {
+    try { console.warn('[GitHubStats] push failed:', String((e && e.message) || e)); } catch (_e) {}
+    return false;
+  }
+}
+
+ipcMain.handle('works:schedule-stats-refresh', async (_e, payload) => {
+  try {
+    var req = payload || {};
+    var works = Array.isArray(req.works) ? req.works : (Array.isArray(payload) ? payload : []);
+    var now = Date.now();
+    var accepted = [];
+    var skipped = 0;
+
+    works.forEach(function (w) {
+      if (!w || !w.id) { skipped++; return; }
+      var wants = [];
+      // GitHub 目标：与 refreshGithubStats 的 targets 过滤同语义
+      if (typeof w.url === 'string' && /github\.com/i.test(w.url) && w.wantGh !== false) wants.push('gh');
+      // YouTube 目标：与 refreshGithubStats 的 ytTargets 过滤同语义
+      if (w.wantYt !== false && !!(parseYoutubeVideoId(w.yt_url) || parseYoutubeVideoId(w.url))) wants.push('yt');
+      if (!wants.length) { skipped++; return; }
+
+      var fresh = [];
+      wants.forEach(function (p) {
+        var key = _statsKey(w.id, p);
+        if (_statsInflight.has(key)) return;
+        var last = _statsLastScheduled.get(key) || 0;
+        if (last && (now - last) < STATS_DEBOUNCE_MS) return;
+        fresh.push({ key: key, platform: p });
+      });
+      if (!fresh.length) { skipped++; return; }
+
+      fresh.forEach(function (f) { _statsInflight.add(f.key); _statsLastScheduled.set(f.key, now); });
+      accepted.push(w);
+    });
+
+    if (!accepted.length) {
+      // 全部被去重/防抖/无需刷新跳过 → 仍然推一次完成信号，让渲染层恢复 UI
+      _sendStatsUpdated({ updates: [], done: true, skipped: skipped, scheduled: false });
+      return { ok: true, scheduled: false, count: 0, skipped: skipped };
+    }
+
+    // 后台执行，**不等待**：立即把控制权还给渲染层
+    setImmediate(function () {
+      var keys = [];
+      accepted.forEach(function (w) {
+        keys.push(_statsKey(w.id, 'gh'));
+        keys.push(_statsKey(w.id, 'yt'));
+      });
+      var updates = [];
+      var err = null;
+      refreshGithubStats(accepted).then(function (r) { updates = r || []; }, function (e) {
+        err = String((e && e.message) || e);
+        try { console.warn('[GitHubStats] background refresh failed:', err); } catch (_e) {}
+      }).then(function () {
+        keys.forEach(function (k) { _statsInflight.delete(k); });
+        _sendStatsUpdated({ updates: updates, done: true, error: err });
+      });
+    });
+
+    return { ok: true, scheduled: true, count: accepted.length, skipped: skipped };
+  } catch (e) {
+    var em2 = String((e && e.message) || e);
+    try { console.warn('[GitHubStats] schedule handler error:', em2); } catch (_e) {}
+    return { ok: false, error: em2 };
+  }
+});
+
 ipcMain.handle('pubs:list', () => store.listPubs());
 ipcMain.handle('pubs:add', (_e, r) => store.addPub(r));
 // 删除发布记录：只接受渲染层传来的**稳定唯一标识**（pubs.id / pub_key）列表。
@@ -1786,33 +1976,48 @@ const WECHAT_SECRET_KEYS = {
   thumbMediaId: 'wechat-thumb-media-id'
 };
 
-// 绕过 secrets 模块级 cache，直读 keytar 当前内容（用于状态判断，确保不被 cache 毒化）
-// secrets.getSecret 内部 cache 用 'apiKey/githubPat' 字典初始化（见 secrets.js L26），
-// 其他键名（如 wechat-app-id）启动时 cache[account] === undefined，所以走 keytar — 没问题
-// 但如果同进程内某些路径对 cache 写入空字符串再置回 null，就会让 getSecret 返回空 → 误报「未配置」
-// 这里直接走 keytar.getPassword，独立于 secrets 缓存，保证状态显示真实。
+// 主进程内部读取公众号凭据（safeStorage 解密，只在 Main 内使用）。
+// ★ 绝不把这里的结果通过 IPC 返回给 Renderer —— 微信接口调用全部在 Main 完成。
+// v1.29：原先直接 require('keytar').getPassword 读明文槽位；现改为：
+//   1) 优先读 safeStorage 密文主存（settings_kv）；
+//   2) 回退到 keytar 密文镜像；
+//   3) 再回退到旧版 keytar 明文槽位（迁移期兼容，迁移成功后即为空）。
+//   任何一步失败都返回空对象（不抛），让调用方按「未配置」处理。
 async function _directWechatRead() {
-  // keytar 模块直接读，避免 secrets.js 模块级 cache 污染
-  let keytar = null;
-  try { keytar = require('keytar'); } catch (_e) { keytar = null; }
   const out = { appId: '', appSecret: '', thumbMediaId: '' };
-  if (!keytar) return out;
   try {
-    const SERVICE = 'Rokit';
-    out.appId = (await keytar.getPassword(SERVICE, WECHAT_SECRET_KEYS.appId)) || '';
-    out.appSecret = (await keytar.getPassword(SERVICE, WECHAT_SECRET_KEYS.appSecret)) || '';
-    out.thumbMediaId = (await keytar.getPassword(SERVICE, WECHAT_SECRET_KEYS.thumbMediaId)) || '';
-  } catch (_e) {
-    // 任何 keytar 异常都吞掉，返回空；UI 显示未配置即可（不会进一步误导）
+    const creds = await wechatCredentialStore.loadCredentials();
+    if (creds) {
+      out.appId = creds.appId || '';
+      out.appSecret = creds.appSecret || '';
+      out.thumbMediaId = creds.thumbMediaId || '';
+      return out;
+    }
+  } catch (e) {
+    // safeStorage 不可用 / 主存损坏 —— 尝试旧版明文槽位兜底（迁移尚未完成时的过渡态）
+    if (e && e.code === 'SAFE_STORAGE_UNAVAILABLE') {
+      logger.warn('[wechat] safeStorage 不可用，公众号凭据无法安全解密', {
+        error: String((e && e.message) || e)
+      });
+    } else {
+      logger.warn('[wechat] 读取公众号凭据失败', { error: String((e && e.message) || e) });
+    }
   }
+  try {
+    const legacy = await wechatCredentialStore.readLegacyPlaintextSlots();
+    out.appId = legacy.appId || '';
+    out.appSecret = legacy.appSecret || '';
+    out.thumbMediaId = legacy.thumbMediaId || '';
+  } catch (_e) { /* 兜底也失败 ⇒ 按未配置处理 */ }
   return out;
 }
 
 registerWechatCredentialsIpc(ipcMain, {
-  secrets: secrets,
+  credentialStore: wechatCredentialStore,
   directWechatRead: _directWechatRead,
   secretKeys: WECHAT_SECRET_KEYS
 });
+
 // v1.30（Rokit 账号接入）：注册 account:* IPC 通道。
 //   Renderer 只能表达意图（申请验证码 / 注册 / 登录 / 退出 / 查询状态），
 //   **拿不到** Access Token / Refresh Token —— 没有任何 load 类通道。
@@ -1831,9 +2036,9 @@ accountSession.onStatusChange((view) => {
   } catch (_e) { /* 主窗口可能已关闭 */ }
 });
 
-
 ipcMain.handle('wechat:draft-create', async (_e, payload) => {
-  // v1.2：与 credentials-status/load 同一份直读路径，保证状态显示与实际调用使用完全相同的凭据
+  // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：公众号草稿创建的真实发布根
+  //   （POST /cgi-bin/draft/add —— 写入公众号内容后台）。
   var wcGate = await (function (_pg, _pPlatform, _pSource) {
       if (typeof _pg !== 'function') {
         return { allowed: false, reason: 'PERMISSION_GATE_UNAVAILABLE', code: 'PERMISSION_GATE_UNAVAILABLE',
@@ -1882,7 +2087,9 @@ ipcMain.handle('wechat:upload-image', async (_e, payload) => {
 });
 
 ipcMain.handle('wechat:publish', async (_e, mediaId) => {
-  const direct = await _directWechatRead();
+  // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：公众号正式发表
+  //   （POST /cgi-bin/freepublish/submit）。当前渲染层未接线，但通道仍对外暴露
+  //   ⇒ 闸门必须在这里，避免日后接线时绕过。
   var wcpGate = await (function (_pg, _pPlatform, _pSource) {
       if (typeof _pg !== 'function') {
         return { allowed: false, reason: 'PERMISSION_GATE_UNAVAILABLE', code: 'PERMISSION_GATE_UNAVAILABLE',
@@ -1984,6 +2191,8 @@ async function readPublishRepo() {
 // 首秀计划执行器复用同一个函数（由 createGithubPlanExecutor 注入），不另起一套提交逻辑。
 async function githubPutFile(opts) {
   if (!opts) return { ok: false, error: 'no-opts' };
+  // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：GitHub 文章提交的真实发布根。
+  //   首秀计划执行器直接注入本函数（publishFile: githubPutFile）⇒ 闸门挂这里。
   var ghGate = await (function (_pg, _pPlatform, _pSource) {
       if (typeof _pg !== 'function') {
         return { allowed: false, reason: 'PERMISSION_GATE_UNAVAILABLE', code: 'PERMISSION_GATE_UNAVAILABLE',
@@ -1991,6 +2200,14 @@ async function githubPutFile(opts) {
       }
       return _pg(_pPlatform, _pSource);
     })(globalThis.__rokitPublishGate, 'github', 'githubPutFile');
+  if (!ghGate.allowed) {
+    logger.warn('[githubPutFile] 发布被权限闸门拒绝', { reason: ghGate.reason, permission: ghGate.permission });
+    return (typeof globalThis.__rokitPublishDeniedResult === 'function'
+        ? globalThis.__rokitPublishDeniedResult('github', ghGate)
+        : { status:'denied', ok:false, error:'PERMISSION_GATE_UNAVAILABLE', permission:'',
+            note:'发布权限校验模块不可用，已阻止联网发布。', detail:'发布权限校验模块不可用，已阻止联网发布。',
+            platformId:'github' });
+  }
   // v1.21：Token 统一来自 oauth-github record（设置 → GitHub 发布 写入）
   let token = null;
   let tokenSource = null;
@@ -2898,9 +3115,76 @@ function _safeUnlinkManagedArchive(filePath) {
   }
 }
 
+// ---------- ROKIT-PRODUCT-DELETION-DATA-CONSISTENCY-001：plan / pubs / active 三类引用来源 ----------
+//
+// ★ 为什么需要这一层：
+//   既有 `_collectVideoMappingOwners()` 只枚举 **mapping** 一类来源（其它作品 / 草稿的
+//   finalVideo: 映射）。删除作品这条链路上，**plan（发布计划阶段）/ pubs（历史发布记录）/
+//   active（活动资产）** 三类引用此前完全没有被检查 ⇒ 存在误删仍在使用的视频的风险。
+//   本函数复用 store 侧既有的统一枚举入口 `store.collectAssetReferences()`（store.js:4228），
+//   **不重复实现**枚举逻辑、**不改** store.js。
+//
+// ★ active 来源接线：与 main.js 顶部「视频缓存管理」的既有写法一致，
+//   通过 `require('./video-source').listInternalAssets()` 注入 `opts.listInternalAssets`
+//   ⇒ active 来源真正被覆盖（而不是「拿不到就跳过」留下未覆盖的引用来源）。
+//
+// ★ 判定口径（详见 deleteWorkAndReclaimVideo 的 8c 段）：
+//   · `unconfirmed === true` / `error` 非空（= 查询失败 / 结果不完整）⇒ **保留文件**（fail-closed）
+//   · plan / pubs / active **实际命中引用** ⇒ **保留文件**
+//   · ★ **不**把 `sourcesComplete === false` 当作保留条件！
+//     原因：`pubs.video_path` 列当前未落地（store.js:4277-4278 注释）⇒ available.pubs 恒为 false
+//     ⇒ `sourcesComplete` 恒为 false。若用它做保留条件，视频将**永远删不掉**（功能倒退）。
+//     这与 `assessFinalVideoCleanup()` 的用法**不同** —— 那里 sourcesComplete 是**自动清理链路**的
+//     硬闸门；本次是**显式用户删除**动作，语义不同，请勿照搬。
+//
+// ★ 返回 { checked, references, unconfirmed, error, sourcesComplete }
+//   checked=false 只可能出现在「本函数未被装载」的场景（见调用方的 typeof 守卫），
+//   调用方据此**跳过**新增检查、沿用既有 mapping-only 判定（不改变既有行为）。
+function _listInternalAssetsForRefCheck() {
+  return require('./video-source').listInternalAssets();
+}
+
+function _collectExtraAssetReferences(candidatePath) {
+  const out = { checked: true, references: [], unconfirmed: false, error: '', sourcesComplete: false };
+  // R1：store 不可用 / 不提供统一枚举入口 ⇒ 引用关系无法确认 ⇒ 调用方必须保留文件
+  if (!store || typeof store.collectAssetReferences !== 'function') {
+    out.unconfirmed = true;
+    out.error = 'collect-asset-references-unavailable';
+    return out;
+  }
+  // R2：注入 active 来源枚举能力（拿不到就不注入 ⇒ active 来源未覆盖，见文件头注释）
+  const opts = {};
+  if (typeof _listInternalAssetsForRefCheck === 'function') {
+    opts.listInternalAssets = _listInternalAssetsForRefCheck;
+  }
+  let collected = null;
+  try {
+    collected = store.collectAssetReferences(candidatePath, opts);
+  } catch (e) {
+    // R3：枚举抛错 ⇒ fail-closed（绝不把「读不到」当成「没有引用」）
+    out.unconfirmed = true;
+    out.error = 'collect-threw: ' + String((e && e.message) || e);
+    return out;
+  }
+  // R4：返回结构不合法（references 不是数组）⇒ 同样无法确认
+  if (!collected || typeof collected !== 'object' || !Array.isArray(collected.references)) {
+    out.unconfirmed = true;
+    out.error = 'collect-invalid-result';
+    return out;
+  }
+  out.references = collected.references;
+  out.unconfirmed = collected.unconfirmed === true;
+  out.error = String(collected.error || '');
+  out.sourcesComplete = collected.sourcesComplete === true;
+  return out;
+}
+
 // 删除作品 + 安全回收最后引用的归档视频
 //   执行时**重新检查**当前映射与全部引用关系（不依赖 Renderer 之前的查询结果）。
 //   返回 { ok, workId, workDeleted, videoDeleted, videoKept, videoPath, reason?, error?, detail? }
+//   ★ 本次新增（只增不改，既有字段语义不变）：
+//     videoKeptReason  视频被保留的原因码（'' = 未保留 / 不适用）
+//     extraRefs        plan / pubs / active 命中引用的诊断列表（**不含任何路径或文件内容**）
 function deleteWorkAndReclaimVideo(workId) {
   try {
     const id = String(workId == null ? '' : workId).trim();
@@ -2942,7 +3226,8 @@ function deleteWorkAndReclaimVideo(workId) {
       return {
         ok: delOkOwn, workId: id, workDeleted: delOkOwn, videoDeleted: false, videoKept: true,
         reason: 'video-reference-unconfirmed', error: ownMapError,
-        detail: '读取作品视频映射失败，无法确认引用关系，已保留视频文件'
+        detail: '读取作品视频映射失败，无法确认引用关系，已保留视频文件',
+        videoKeptReason: 'video-reference-unconfirmed', extraRefs: []
       };
     }
     const videoPath = raw ? String(raw) : '';
@@ -2976,6 +3261,41 @@ function deleteWorkAndReclaimVideo(workId) {
         }
       }
     }
+    // 5b) ★ ROKIT-PRODUCT-DELETION-DATA-CONSISTENCY-001：追加 plan / pubs / active 三类来源检查
+    //   · 统一枚举入口 store.collectAssetReferences()（store.js:4228），**不重复实现**枚举逻辑
+    //   · **必须在 store.deleteWork() 之前执行**：deleteWork 会级联删除本作品的 plan_stages /
+    //     plan_tasks（store.js:1591-1592），检查晚了就查不到「计划也引用了这个文件」这一事实
+    //   · typeof 守卫：本函数是同文件模块级函数，生产运行时必然存在；
+    //     守卫只为兼容「按函数清单抽取源码」的既有测试装置（未抽取时不得抛 ReferenceError）
+    let extra = null;
+    if (candidate && typeof _collectExtraAssetReferences === 'function') {
+      try {
+        extra = _collectExtraAssetReferences(candidate);
+      } catch (e) {
+        extra = {
+          checked: true, references: [], unconfirmed: true,
+          error: 'extra-collect-exception: ' + String((e && e.message) || e), sourcesComplete: false
+        };
+      }
+    }
+    // 诊断列表（只取 plan / pubs / active 三类；**绝不含路径或文件内容**，避免泄露到渲染层）
+    const extraRefs = [];
+    if (extra && Array.isArray(extra.references)) {
+      for (let i = 0; i < extra.references.length; i++) {
+        const r = extra.references[i] || {};
+        const src = String(r.source || '');
+        if (src !== 'plan' && src !== 'pubs' && src !== 'active') continue;
+        extraRefs.push({
+          source: src,
+          workId: String(r.workId == null ? '' : r.workId),
+          stageId: String(r.stageId == null ? '' : r.stageId),
+          taskId: String(r.taskId == null ? '' : r.taskId),
+          status: String(r.status == null ? '' : r.status),
+          pubKey: String(r.pubKey == null ? '' : r.pubKey),
+          platform: String(r.platform == null ? '' : r.platform)
+        });
+      }
+    }
     // 6) 删除作品数据（作品行 + 发布记录 + 计划 + 自己的映射）
     let delOk = false;
     try {
@@ -2998,7 +3318,8 @@ function deleteWorkAndReclaimVideo(workId) {
       // 没有关联视频（或不在可回收范围内）→ 只删作品数据
       return {
         ok: true, workId: id, workDeleted: true, videoDeleted: false, videoKept: false,
-        videoPath: videoPath, reason: videoPath ? 'video-out-of-scope' : 'no-video'
+        videoPath: videoPath, reason: videoPath ? 'video-out-of-scope' : 'no-video',
+        videoKeptReason: '', extraRefs: []
       };
     }
     // 8) 引用关系无法确认 → 保留文件（fail-closed）
@@ -3007,16 +3328,65 @@ function deleteWorkAndReclaimVideo(workId) {
         ok: true, workId: id, workDeleted: true, videoDeleted: false, videoKept: true,
         videoPath: candidate, reason: 'video-reference-unconfirmed',
         error: String(owners.error || ''),
-        detail: '无法确认其它引用关系，已保留视频文件'
+        detail: '无法确认其它引用关系，已保留视频文件',
+        videoKeptReason: 'video-reference-unconfirmed', extraRefs: extraRefs
       };
     }
     // 8b) 还有其它作品 / 草稿引用 → 保留文件
     if (owners.realWorkIds.length > 0 || owners.draftOwnerIds.length > 0) {
+      const keepReason = owners.realWorkIds.length > 0 ? 'still-shared' : 'draft-referenced';
       return {
         ok: true, workId: id, workDeleted: true, videoDeleted: false, videoKept: true,
         videoPath: candidate, sharedWith: owners.realWorkIds, draftReferenced: owners.draftOwnerIds.length > 0,
-        reason: owners.realWorkIds.length > 0 ? 'still-shared' : 'draft-referenced'
+        reason: keepReason,
+        videoKeptReason: keepReason, extraRefs: extraRefs
       };
+    }
+    // 8c) ★ ROKIT-PRODUCT-DELETION-DATA-CONSISTENCY-001：plan / pubs / active 三类来源判定
+    //   判定顺序（照 M3 裁定）：
+    //     ① 枚举失败 / 结果不完整（error 非空 或 unconfirmed === true）⇒ 保留（fail-closed）
+    //     ② plan 来源存在**未完成**引用（status ≠ done / cancelled）⇒ 保留
+    //     ③ pubs 来源存在引用 ⇒ 保留
+    //     ④ active 来源存在引用 ⇒ 保留
+    //     ⑤ 全无 ⇒ 继续走既有 _safeUnlinkManagedArchive（路径校验 + 身份校验不被绕过）
+    //   ★★ 绝不使用 `sourcesComplete === false` 作为保留条件：
+    //     pubs.video_path 列未落地 ⇒ available.pubs 恒为 false ⇒ sourcesComplete 恒为 false，
+    //     用它做保留条件会让视频**永远删不掉**（功能倒退）。
+    //     与 assessFinalVideoCleanup() 的差别：那里 sourcesComplete 是**自动清理链路**的硬闸门，
+    //     本处是**显式用户删除**动作，语义不同 —— 后人请勿照搬。
+    if (extra) {
+      if (extra.unconfirmed === true || extra.error) {
+        return {
+          ok: true, workId: id, workDeleted: true, videoDeleted: false, videoKept: true,
+          videoPath: candidate, reason: 'video-reference-unconfirmed',
+          error: String(extra.error || ''),
+          detail: '无法确认计划 / 发布记录 / 活动资产引用关系，已保留视频文件',
+          videoKeptReason: 'video-reference-unconfirmed', extraRefs: extraRefs
+        };
+      }
+      let planHit = false;
+      let pubsHit = false;
+      let activeHit = false;
+      for (let i = 0; i < extraRefs.length; i++) {
+        const r = extraRefs[i];
+        if (r.source === 'plan') {
+          // status 为空 / unknown / 任何非终态都算「未完成」⇒ 保守保留
+          if (r.status !== 'done' && r.status !== 'cancelled') planHit = true;
+        } else if (r.source === 'pubs') {
+          pubsHit = true;
+        } else if (r.source === 'active') {
+          activeHit = true;
+        }
+      }
+      const hitReason = planHit ? 'plan-referenced' : (pubsHit ? 'pubs-referenced' : (activeHit ? 'active-referenced' : ''));
+      if (hitReason) {
+        return {
+          ok: true, workId: id, workDeleted: true, videoDeleted: false, videoKept: true,
+          videoPath: candidate, reason: hitReason,
+          detail: '该视频仍被计划 / 发布记录 / 活动资产引用，已保留视频文件',
+          videoKeptReason: hitReason, extraRefs: extraRefs
+        };
+      }
     }
     // 9) 没有任何其它引用 → 安全删除文件
     const un = _safeUnlinkManagedArchive(candidate);
@@ -3024,12 +3394,14 @@ function deleteWorkAndReclaimVideo(workId) {
       // 10) 删除失败：不恢复已删除的作品数据与映射，留下文件作为孤儿
       return {
         ok: true, workId: id, workDeleted: true, videoDeleted: false, videoKept: true,
-        videoPath: candidate, reason: 'video-delete-failed', error: un.error, detail: un.detail
+        videoPath: candidate, reason: 'video-delete-failed', error: un.error, detail: un.detail,
+        videoKeptReason: '', extraRefs: extraRefs
       };
     }
     return {
       ok: true, workId: id, workDeleted: true, videoDeleted: true, videoKept: false,
-      videoPath: candidate, reason: 'video-reclaimed'
+      videoPath: candidate, reason: 'video-reclaimed',
+      videoKeptReason: '', extraRefs: []
     };
   } catch (e) {
     return {
@@ -3080,6 +3452,7 @@ async function resolveGithubTarget() {
 // 首秀计划执行器复用同一个函数（由 createGithubPlanExecutor 注入），不复制第二套上传实现。
 async function githubPutVideo(payload) {
   const p = payload || {};
+  // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：GitHub 视频 + 封面上传的真实发布根。
   var ghvGate = await (function (_pg, _pPlatform, _pSource) {
       if (typeof _pg !== 'function') {
         return { allowed: false, reason: 'PERMISSION_GATE_UNAVAILABLE', code: 'PERMISSION_GATE_UNAVAILABLE',
@@ -3087,6 +3460,14 @@ async function githubPutVideo(payload) {
       }
       return _pg(_pPlatform, _pSource);
     })(globalThis.__rokitPublishGate, 'github', 'githubPutVideo');
+  if (!ghvGate.allowed) {
+    logger.warn('[githubPutVideo] 发布被权限闸门拒绝', { reason: ghvGate.reason, permission: ghvGate.permission });
+    return (typeof globalThis.__rokitPublishDeniedResult === 'function'
+        ? globalThis.__rokitPublishDeniedResult('github', ghvGate)
+        : { status:'denied', ok:false, error:'PERMISSION_GATE_UNAVAILABLE', permission:'',
+            note:'发布权限校验模块不可用，已阻止联网发布。', detail:'发布权限校验模块不可用，已阻止联网发布。',
+            platformId:'github' });
+  }
   try {
     // 1) 校验最终成品视频（必须是真实存在、非空、位于白名单目录的 .mp4）
     const fin = resolveFinalVideoFile(p.finalVideoPath);
@@ -3230,6 +3611,7 @@ ipcMain.handle('github:pages-status', async () => {
 // 首秀计划执行器复用同一个函数（由 createGithubPlanExecutor 注入 publishPages），不复制第二套页面逻辑。
 async function githubPublishPages(payload) {
   const p = payload || {};
+  // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：GitHub Pages 站点发布的真实发布根。
   var ghpGate = await (function (_pg, _pPlatform, _pSource) {
       if (typeof _pg !== 'function') {
         return { allowed: false, reason: 'PERMISSION_GATE_UNAVAILABLE', code: 'PERMISSION_GATE_UNAVAILABLE',
@@ -3237,6 +3619,14 @@ async function githubPublishPages(payload) {
       }
       return _pg(_pPlatform, _pSource);
     })(globalThis.__rokitPublishGate, 'github', 'githubPublishPages');
+  if (!ghpGate.allowed) {
+    logger.warn('[githubPublishPages] 发布被权限闸门拒绝', { reason: ghpGate.reason, permission: ghpGate.permission });
+    return (typeof globalThis.__rokitPublishDeniedResult === 'function'
+        ? globalThis.__rokitPublishDeniedResult('github', ghpGate)
+        : { status:'denied', ok:false, error:'PERMISSION_GATE_UNAVAILABLE', permission:'',
+            note:'发布权限校验模块不可用，已阻止联网发布。', detail:'发布权限校验模块不可用，已阻止联网发布。',
+            platformId:'github' });
+  }
   try {
     // 1) 必须是真实存在的最终成品视频
     const fin = resolveFinalVideoFile(p.finalVideoPath);
@@ -5825,6 +6215,9 @@ function safeSendYoutubeProgress(progress) {
 // 返回值统一映射到标准 pubLaunch 协议：{ status, platformId, videoId?, url?, error?, note?, hint? }
 async function pubExecYouTube(payload) {
   payload = payload || {};
+  // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：YouTube API 上传的真实发布根。
+  //   注意：首秀计划执行器**直接注入本函数**（main.js 的 publishVideo: pubExecYouTube），
+  //   不经过 pubExec ⇒ 闸门必须挂在这里，否则定时发布会绕过。
   var ytGate = await (function (_pg, _pPlatform, _pSource) {
       if (typeof _pg !== 'function') {
         return { allowed: false, reason: 'PERMISSION_GATE_UNAVAILABLE', code: 'PERMISSION_GATE_UNAVAILABLE',
@@ -5832,6 +6225,17 @@ async function pubExecYouTube(payload) {
       }
       return _pg(_pPlatform, _pSource);
     })(globalThis.__rokitPublishGate, 'youtube', 'pubExecYouTube');
+  if (!ytGate.allowed) {
+    logger.warn('[pubExecYouTube] 发布被权限闸门拒绝', {
+      reason: ytGate.reason,
+      permission: ytGate.permission
+    });
+    return (typeof globalThis.__rokitPublishDeniedResult === 'function'
+        ? globalThis.__rokitPublishDeniedResult('youtube', ytGate)
+        : { status:'denied', ok:false, error:'PERMISSION_GATE_UNAVAILABLE', permission:'',
+            note:'发布权限校验模块不可用，已阻止联网发布。', detail:'发布权限校验模块不可用，已阻止联网发布。',
+            platformId:'youtube' });
+  }
   // 校验复用 resolveFinalVideoFile（与 GitHub 发布完全一致）：
   //   userData/temp/videos/final 目录白名单 + .mp4 扩展名 + 存在 + 非空。
   // 校验不通过 → 明确失败，绝不退回上传原始视频。
@@ -5949,6 +6353,9 @@ async function pubExecYouTube(payload) {
 // =====================================================================
 async function runXLoginPhase(payload) {
   payload = (payload && typeof payload === 'object') ? payload : {};
+  // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：X (Twitter) 媒体上传的真实发布根。
+  //   它会把视频 / 图片**上传到 X 的编辑器**（写入对方平台的草稿）⇒ 属联网发布行为，
+  //   即使最终不自动点 Post，也必须先过权限闸门。
   var xGate = await (function (_pg, _pPlatform, _pSource) {
       if (typeof _pg !== 'function') {
         return { allowed: false, reason: 'PERMISSION_GATE_UNAVAILABLE', code: 'PERMISSION_GATE_UNAVAILABLE',
@@ -5956,6 +6363,14 @@ async function runXLoginPhase(payload) {
       }
       return _pg(_pPlatform, _pSource);
     })(globalThis.__rokitPublishGate, 'x', 'runXLoginPhase');
+  if (!xGate.allowed) {
+    logger.warn('[runXLoginPhase] 发布被权限闸门拒绝', { reason: xGate.reason, permission: xGate.permission });
+    return (typeof globalThis.__rokitPublishDeniedResult === 'function'
+        ? globalThis.__rokitPublishDeniedResult('x', xGate)
+        : { status:'denied', ok:false, error:'PERMISSION_GATE_UNAVAILABLE', permission:'',
+            note:'发布权限校验模块不可用，已阻止联网发布。', detail:'发布权限校验模块不可用，已阻止联网发布。',
+            platformId:'x' });
+  }
   // ---- X 专用阶段日志：基础信息 ----
   try {
     logger.info('[X] 发布任务数据已获取', {
@@ -6121,6 +6536,18 @@ function _enrichXVideoPayloadForFill(payload) {
   return payload;
 }
 
+/**
+ * v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：联网发布权限闸门封装。
+ *
+ * 统一入口：所有真正执行联网发布的路径都**必须**先调用它。
+ * 闸门内部（electron/publish-permission.js）负责：
+ *   登录状态检查 → Access Token 过期则刷新（single-flight）→ 向服务端校验该平台权限
+ *   → 服务端不可验证时**拒绝**（绝不放行）→ 通过则写短期缓存
+ *
+ * @param {string} platformId 平台 id（github / youtube / wechat / x / …）
+ * @param {string} [source]   调用来源，仅用于日志与审计
+ * @returns {Promise<{allowed:boolean, reason:string, permission:string, message:string}>}
+ */
 async function _publishPermissionGate(platformId, source) {
   // 闸门逻辑集中在 electron/publish-permission.js；
   // 这里经由 globalThis 桥接调用，使「被源码提取出来单独执行」的发布函数
@@ -6150,8 +6577,12 @@ function _publishDeniedResult(platformId, gate) {
     platformLabel: (gate && gate.platformLabel) || platformId
   };
 }
+
 async function pubExec(platformId, stage, payload) {
-  // v1.6：YouTube 走 API 上传，不开 BrowserWindow
+  // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：联网发布前置权限闸门。
+  //   必须在**任何**平台动作（导航 / 填表 / 提交）之前完成验证 ——
+  //   否则「打开平台发布页」这一步就已经构成对外请求，验证就晚了。
+  //   权限判定完全在 Main 内完成，Renderer 无权参与。
   var gate = await (function (_pg, _pPlatform, _pSource) {
     if (typeof _pg !== 'function') {
       return { allowed: false, reason: 'PERMISSION_GATE_UNAVAILABLE', code: 'PERMISSION_GATE_UNAVAILABLE',
@@ -6159,6 +6590,17 @@ async function pubExec(platformId, stage, payload) {
     }
     return _pg(_pPlatform, _pSource);
   })(globalThis.__rokitPublishGate, platformId, 'pubExec:' + stage);
+  if (!gate.allowed) {
+    logger.warn('[pubExec] 发布被权限闸门拒绝', {
+      platformId: platformId,
+      stage: stage,
+      reason: gate.reason,
+      permission: gate.permission
+    });
+    return _publishDeniedResult(platformId, gate);
+  }
+
+  // v1.6：YouTube 走 API 上传，不开 BrowserWindow
   if (platformId === 'youtube') {
     return pubExecYouTube(payload || {});
   }
@@ -6418,7 +6860,12 @@ ipcMain.handle('pub:open', (_e, url) => {
   return false;
 });
 
-function chooseCaptureSource(sources) {
+// options.waitForClose = true ⇒ 用户选定后**先等 picker 真正关闭**再 resolve。
+//   picker 是 modal（parent: mainWindow），关闭时会把焦点还给 Rokit 主窗口，
+//   因此「激活目标窗口」必须发生在 picker 完全关闭**之后**（任务书 §3.2）。
+//   默认 false ⇒ 既有语义完全不变（AI demo 的 setDisplayMediaRequestHandler 路径不受影响）。
+function chooseCaptureSource(sources, options) {
+  const waitForClose = !!(options && options.waitForClose);
   return new Promise((resolve, reject) => {
     const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
     const picker = new BrowserWindow({
@@ -6442,20 +6889,38 @@ function chooseCaptureSource(sources) {
       }
     });
     let settled = false;
+    let pendingSource = null;
+    let closeWaitTimer = null;
     const cleanup = () => ipcMain.removeListener('capture-source:selected', onSelected);
+    const resolvePending = () => {
+      if (closeWaitTimer) { try { clearTimeout(closeWaitTimer); } catch (_e) {} closeWaitTimer = null; }
+      if (!pendingSource) return;
+      const picked = pendingSource;
+      pendingSource = null;
+      resolve(picked);
+    };
     const onSelected = (event, sourceId) => {
       if (event.sender !== picker.webContents) return;
       const source = sources.find((item) => item.id === sourceId);
       if (!source || settled) return;
       settled = true;
       cleanup();
-      resolve(source);
-      if (!picker.isDestroyed()) picker.close();
+      if (!waitForClose) {
+        // 既有语义：先 resolve，后 close（AI demo 路径不变）
+        resolve(source);
+        if (!picker.isDestroyed()) picker.close();
+        return;
+      }
+      // waitForClose：先关 picker，等 closed 事件再 resolve（800ms 兜底，避免极端情况挂死）
+      pendingSource = source;
+      if (!picker.isDestroyed()) picker.close(); else resolvePending();
+      closeWaitTimer = setTimeout(resolvePending, 800);
     };
     ipcMain.on('capture-source:selected', onSelected);
     picker.on('closed', () => {
       try { settleNavAttempt(pickerNavAttempt, { kind: 'owner-retired', ownerRetired: true }); } catch (_e) {}
       cleanup();
+      if (pendingSource) { resolvePending(); return; }
       if (!settled) { settled = true; resolve(null); }
     });
     // R6 M-5：接入统一终态仲裁（既有行为保留）
@@ -6480,6 +6945,128 @@ function chooseCaptureSource(sources) {
     });
   });
 }
+
+// ---------- 目标软件录屏（手动录屏录制用户选定的目标窗口） ----------
+// 复用既有 chooseCaptureSource() 选窗 UI（capture-picker.html）。
+//
+// ★ v1.29（ROKIT-ROKIT-SELF-RECORDING-001）：**取消对 Rokit 自身窗口的排除** ——
+//   用户可以选择 Rokit 自身作为录制目标，正常录制 Rokit 的软件界面。
+//   因此这里**不再**排除 Rokit 自有窗口，也**不再**按标题 /rokit/i 过滤
+//   （后者会误伤其它软件，例如记事本打开的文件名含 Rokit）。
+//
+//   仍然保留的唯一排除：**录屏控制条窗口**（标题 `Recorder Controls`）。
+//   原因：控制条是悬浮在桌面上的置顶小窗，选它当录制目标会把控制条自己录进画面，
+//   而且它 alwaysOnTop 会挡住被录内容 —— 录出来必然不可用。
+//
+//   其它无效窗口的过滤（已销毁 / 不可见 / 无法捕获）由 desktopCapturer 自身负责：
+//   getSources 只返回当前可捕获的窗口，本函数不再自行猜测。
+
+// 把 desktopCapturer 的原始窗口源过滤成「可录制的目标窗口」候选。
+// ★ 不再排除 Rokit 自有窗口（用户可以选择 Rokit 自身录制）。
+// ★ 仅排除录屏控制条窗口（避免把控制条录进画面 / 置顶遮挡内容）。
+//
+// 注：控制条标题常量定义在**函数内部**，使本函数自包含（便于按函数块抽取做单元测试）。
+function listTargetCaptureSources(rawSources) {
+  // 录屏控制条窗口的标题（与 electron/recorder-controls.js 的 CONTROLS_TITLE 一致）
+  const RECORDER_CONTROLS_TITLE = 'Recorder Controls';
+  const list = Array.isArray(rawSources) ? rawSources : [];
+  return list.filter(function (source) {
+    if (!source || !source.id) return false;
+    const id = String(source.id);
+    // 只录窗口，不录屏幕（保持 v1.20 既有约束）
+    if (id.indexOf('screen:') === 0) return false;
+    // 录屏控制条窗口：悬浮置顶小窗，选它会把控制条录进画面 ⇒ 排除
+    const name = String(source.name || '');
+    if (name === RECORDER_CONTROLS_TITLE) return false;
+    return true;
+  });
+}
+
+// 弹出既有选择器让用户选定目标窗口；返回明确的 ok / error，绝不回退到任何默认窗口。
+async function chooseTargetCaptureSource() {
+  let raw = [];
+  try {
+    // 只取 window（不取 screen）；必须带 thumbnailSize（chooseCaptureSource 要用 thumbnail）
+    raw = await desktopCapturer.getSources({
+      types: ['window'],
+      thumbnailSize: { width: 240, height: 160 }
+    });
+  } catch (err) {
+    try { logger.warn('capture:choose-target-source getSources failed', { error: String((err && err.message) || err) }); } catch (_e) {}
+    return { ok: false, error: 'list-sources-failed' };
+  }
+  const candidates = listTargetCaptureSources(raw);
+  if (!candidates.length) {
+    try { logger.warn('capture:choose-target-source found no target window'); } catch (_e) {}
+    return { ok: false, error: 'no-target-window' };
+  }
+  let picked = null;
+  try {
+    // waitForClose：等 picker 完全关闭后再继续 —— picker 是 modal，
+    // 关闭时会把焦点还给 Rokit 主窗口，激活目标窗口必须发生在它之后（任务书 §3.2）
+    picked = await chooseCaptureSource(candidates, { waitForClose: true });
+  } catch (err) {
+    try { logger.warn('capture:choose-target-source picker failed', { error: String((err && err.message) || err) }); } catch (_e) {}
+    return { ok: false, error: 'picker-failed' };
+  }
+  if (!picked || !picked.id) return { ok: false, error: 'cancelled' };
+  // ★ v1.29：picked 必须来自**候选列表**（chooseCaptureSource 只从传入数组里 find）。
+  //   候选现在**包含 Rokit 自身窗口**（用户可以选择 Rokit 自身录制），
+  //   但**排除了录屏控制条**（悬浮置顶小窗，录进去画面不可用）。
+  const pickedId = String(picked.id);
+  if (!candidates.some(function (s) { return !!s && s.id === pickedId; })) {
+    try { logger.warn('capture:choose-target-source picked source not in filtered candidates', { id: pickedId }); } catch (_e) {}
+    return { ok: false, error: 'activate-failed', errorMsg: '目标窗口不在可录制候选中（疑似录屏控制条窗口），录制未开始。' };
+  }
+  // 激活目标窗口（PowerShell + Win32；模块内部还会再校验一次"不是录屏控制条窗口"）
+  let activate = null;
+  try {
+    // 传入窗口名：激活模块据此精确识别录屏控制条（标题唯一且稳定）
+    activate = await targetWindowActivate.activateTargetWindow(pickedId, { sourceName: String(picked.name || '') });
+  } catch (err) {
+    try { logger.warn('capture:choose-target-source activate threw', { error: String((err && err.message) || err) }); } catch (_e) {}
+    activate = { ok: false, activated: false, error: 'activate-failed', errorMsg: '激活目标窗口异常' };
+  }
+  if (!activate || !activate.ok) {
+    const code = (activate && activate.error) || 'activate-failed';
+    const reason = (activate && activate.errorMsg) || '';
+    const name = String(picked.name || '');
+    let msg;
+    if (code === 'invalid-source-id') {
+      msg = '目标窗口标识无效，录制未开始。';
+    } else if (code === 'unsupported-platform') {
+      msg = '当前系统不支持自动切换窗口，录制未开始。';
+    } else {
+      msg = '无法把目标窗口「' + name + '」切换到前台，录制未开始。' + (reason ? '（' + reason + '）' : '');
+    }
+    try { logger.warn('capture:choose-target-source activate failed', { id: pickedId, code: code, reason: reason }); } catch (_e) {}
+    return { ok: false, error: code, errorMsg: msg };
+  }
+  try { logger.info('capture target source selected', { source: String(picked.name || ''), activated: true }); } catch (_e) {}
+  return { ok: true, source: { id: pickedId, name: String(picked.name || '') } };
+}
+
+// 目标窗口是否仍然存在（轻量探测：不取缩略图，供录制守卫每 1.5s 轮询）。
+async function isCaptureSourceAlive(sourceId) {
+  const id = (typeof sourceId === 'string') ? sourceId.trim() : '';
+  if (!id) return { ok: false, error: 'no-source-id' };
+  try {
+    const sources = await desktopCapturer.getSources({ types: ['window'] });
+    const alive = (sources || []).some(function (s) { return !!s && s.id === id; });
+    return { ok: true, alive: alive };
+  } catch (err) {
+    try { logger.warn('capture:source-alive probe failed', { error: String((err && err.message) || err) }); } catch (_e) {}
+    return { ok: false, error: 'list-sources-failed' };
+  }
+}
+
+ipcMain.handle('capture:choose-target-source', async function () {
+  return await chooseTargetCaptureSource();
+});
+
+ipcMain.handle('capture:source-alive', async function (_e, arg) {
+  return await isCaptureSourceAlive(arg && arg.sourceId);
+});
 
 app.whenReady().then(() => {
   // 启动时清除上次会话遗留的 AI 生成语音文件
@@ -6660,6 +7247,88 @@ app.whenReady().then(() => {
   } catch (_e) {
     try { logger.warn('[video-cache] IPC registration failed', { error: String((_e && _e.message) || _e) }); } catch (__) {}
   }
+  // 手动清理 IPC（设置页 · 用户主动保存的视频）：三个窄范围通道
+  //   · scan        —— 无参数；只返回两个固定分组的结果与一次性 token
+  //   · open-folder —— 只接受 'savedVideos' | 'retainedVideos'
+  //   · purge       —— 只接受 { tokens: string[] }
+  //   ★ 绝不接受渲染层传入的任意绝对路径 / 文件名 / 目录 / sidecar 路径；
+  //     删除目标一律由主进程根据 token 反查并重新执行全部安全校验。
+  try {
+    // 只回传错误码：绝不把可能含绝对路径的原始 err.message 送到渲染层
+    const manualCleanupErrCode = function (err) {
+      if (!err) return 'unknown-error';
+      const c = String((err && err.code) || '').trim();
+      if (c) return c;
+      const n = String((err && err.name) || '').trim();
+      if (n && n !== 'Error') return n;
+      return 'unknown-error';
+    };
+    // savedVideo: 标记写入通道（唯一写入点 = caption:save-final 复制成功之后）
+    try {
+      const vs = require('./video-source');
+      if (vs && typeof vs.setSavedVideoMarkerWriter === 'function') {
+        vs.setSavedVideoMarkerWriter(function (absPath, stat) {
+          if (!store) {
+            const e = new Error('store-unavailable');
+            e.code = 'ROKIT_STORE_UNAVAILABLE';
+            throw e;
+          }
+          return store.markSavedVideo(absPath, stat);
+        });
+      }
+    } catch (_e) {
+      try { logger.warn('[manual-cleanup] marker writer injection failed', { error: manualCleanupErrCode(_e) }); } catch (__) {}
+    }
+
+    ipcMain.handle('manual-cleanup:scan', function () {
+      // 无参数：即使渲染层传了任何内容也一律忽略
+      try {
+        return getManualCleanupService().scan({});
+      } catch (e) {
+        try { logger.warn('[manual-cleanup] scan failed', { error: manualCleanupErrCode(e) }); } catch (__) {}
+        // 扫描失败必须明确报告，绝不伪装成"空目录"
+        return { ok: false, error: manualCleanupErrCode(e), groups: null };
+      }
+    });
+    ipcMain.handle('manual-cleanup:open-folder', async function (_e, payload) {
+      const group = (payload && typeof payload.group === 'string') ? payload.group.trim() : '';
+      if (group !== 'savedVideos' && group !== 'retainedVideos') {
+        return { ok: false, group: group, error: 'invalid-group' };
+      }
+      try {
+        const r = await getManualCleanupService().openFolder(group);
+        try { logger.info('[manual-cleanup] open-folder', { group: group, ok: r.ok === true }); } catch (_e) {}
+        return r;
+      } catch (e) {
+        try { logger.warn('[manual-cleanup] open-folder failed', { group: group, error: manualCleanupErrCode(e) }); } catch (__) {}
+        return { ok: false, group: group, error: manualCleanupErrCode(e) };
+      }
+    });
+    ipcMain.handle('manual-cleanup:purge', function (_e, payload) {
+      const p = (payload && typeof payload === 'object') ? payload : {};
+      const tokens = Array.isArray(p.tokens) ? p.tokens : null;
+      if (!tokens) {
+        return { ok: false, error: 'invalid-tokens', removedCount: 0, skippedCount: 0, failedCount: 0, bytesFreed: 0, items: [] };
+      }
+      if (tokens.length > require('./manual-video-cleanup').MAX_PURGE_TOKENS) {
+        try { logger.warn('[manual-cleanup] purge rejected', { reason: 'too-many-tokens', count: tokens.length }); } catch (__) {}
+        return { ok: false, error: 'too-many-tokens', removedCount: 0, skippedCount: 0, failedCount: 0, bytesFreed: 0, items: [] };
+      }
+      try {
+        const r = getManualCleanupService().purge({ tokens: tokens });
+        try { logger.info('[manual-cleanup] purge', { removed: r.removedCount, skipped: r.skippedCount, failed: r.failedCount }); } catch (_e) {}
+        return r;
+      } catch (e) {
+        try { logger.warn('[manual-cleanup] purge failed', { error: manualCleanupErrCode(e) }); } catch (__) {}
+        return {
+          ok: false, error: manualCleanupErrCode(e),
+          removedCount: 0, skippedCount: 0, failedCount: 0, bytesFreed: 0, items: []
+        };
+      }
+    });
+  } catch (_e) {
+    try { logger.warn('[manual-cleanup] IPC registration failed', { error: String((_e && _e.message) || _e) }); } catch (__) {}
+  }
   // v1.20.6：挂载 voice-engine:* IPC（listEngines / probe / testGenerate / getDefaults）
   try {
     if (typeof voiceEngine !== 'undefined' && voiceEngine && !global.__voiceEngineIpcAttached) {
@@ -6769,10 +7438,14 @@ app.whenReady().then(() => {
   } catch (_e) { /* 检测失败不影响启动 */ }
   store = new Store(path.join(app.getPath('userData'), 'ai-launch-master.db'));
   stageMark('store-init');
+
+  // v1.29（ROKIT-WECHAT-CREDENTIAL-ENCRYPTION-001）：把公众号凭据 store 注入加密模块，
+  //   使 safeStorage 密文能落到 settings_kv（SQLite）。必须在 store 创建之后。
+  try { wechatCredentialStore.setStore(store); } catch (_e) {}
+
   // v1.30（ROKIT-STAGE3-DESKTOP-ACCOUNT-INTEGRATION-001）：把 store 注入账号模块。
   //   账号令牌密文与设备 ID 都落在 settings_kv（**独立 key**，不与公众号凭据混淆）。
   try { accountCredentialStore.setStore(store); } catch (_e) {}
-
 
   // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：给发布权限闸门注入依赖。
   //   闸门需要「账号会话模块」（登录状态 / 刷新）与「账号 API 模块」（真实 HTTP）。
@@ -6946,19 +7619,15 @@ app.whenReady().then(() => {
     browserManager = _bm;
     registerBrowserIpc(ipcMain, {
       browserManager: _bm,
+      allowExecutePlatforms: ['browser-test', 'test']
+    });
+    // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：把权限闸门注入 browser-ipc，
     //   使 browser:publish 也在发布前做服务端权限校验。
     try {
       require('./browser/browser-ipc').setPublishPermissionGate(publishPermission);
     } catch (e) {
       logger.warn('[publish-permission] browser-ipc 闸门注入失败', { error: String((e && e.message) || e) });
     }
-    logger.info('[BrowserManager] 已就绪，平台注册列表', { list: require('./browser/PublisherRegistry').list() });
-
-    // v1.X: X (Twitter) 专用发布入口 —— 复用 BrowserManager + XPublisher（phase 1 + phase 2）
-    //   与 pubExec 的旧 x adapter（publishers.js adapters.x）分离：专用入口由 BrowserManager
-    //   拿到独立 persist:platform-x 窗口、登录检测、找编辑器、React-friendly 填表、媒体上传。
-      allowExecutePlatforms: ['browser-test', 'test']
-    });
     logger.info('[BrowserManager] 已就绪，平台注册列表', { list: require('./browser/PublisherRegistry').list() });
 
     // v1.X: X (Twitter) 专用发布入口 —— 复用 BrowserManager + XPublisher（phase 1 + phase 2）
@@ -7017,6 +7686,8 @@ app.whenReady().then(() => {
   catch (_e) { logger.warn('[ai-demo] IPC 注册失败', { error: String(_e && _e.message || _e) }); }
   createWindow();
   stageMark('window-created');
+  // attachWindowControls 已在 createWindow() 内部挂载（避免 macOS activate 新窗口漏挂）
+
   // v1.30（Rokit 账号接入）：恢复上次登录状态。
   //   · 应用启动后读本机 safeStorage 密文凭据 → 向服务端确认会话是否仍有效；
   //   · 会话已失效（过期 / 被吊销 / 账号被禁用）⇒ 清除本地凭据并提示重新登录；
@@ -7149,7 +7820,9 @@ app.whenReady().then(() => {
           wechat: createWechatPlanExecutor({
             getStore: function () { return store; },
             createDraft: async function (payload) {
-              const direct = await _directWechatRead();
+              // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：定时发布的公众号草稿路径。
+              //   执行器**直接调用本函数**（不经 IPC）⇒ 闸门必须在这里，
+              //   否则后台定时任务会绕过权限校验。
               var wechatPlanGate = await (function (_pg, _pPlatform, _pSource) {
       if (typeof _pg !== 'function') {
         return { allowed: false, reason: 'PERMISSION_GATE_UNAVAILABLE', code: 'PERMISSION_GATE_UNAVAILABLE',
@@ -7157,6 +7830,18 @@ app.whenReady().then(() => {
       }
       return _pg(_pPlatform, _pSource);
     })(globalThis.__rokitPublishGate, 'wechat', 'plan:wechat:createDraft');
+              if (!wechatPlanGate.allowed) {
+                logger.warn('[plan:wechat] 定时发布被权限闸门拒绝', {
+                  reason: wechatPlanGate.reason,
+                  permission: wechatPlanGate.permission
+                });
+                return (typeof globalThis.__rokitPublishDeniedResult === 'function'
+        ? globalThis.__rokitPublishDeniedResult('wechat', wechatPlanGate)
+        : { status:'denied', ok:false, error:'PERMISSION_GATE_UNAVAILABLE', permission:'',
+            note:'发布权限校验模块不可用，已阻止联网发布。', detail:'发布权限校验模块不可用，已阻止联网发布。',
+            platformId:'wechat' });
+              }
+              const direct = await _directWechatRead();
               // 传输层结果判定（只影响本执行器，不改动 wechat.js 与普通发布链路）：
               //   草稿请求（/draft/add）出现网络中断 / 5xx 时，公众号侧**可能已经创建了草稿**
               //   （只是响应没有回来）→ 结果不确定 → 标记 error='NETWORK'，
@@ -7208,6 +7893,30 @@ app.whenReady().then(() => {
     }).catch(function (e) { logger.warn('[secrets] purge legacy slots failed', { error: String((e && e.message) || e) }); });
   } catch (_e) {}
 
+  // v1.29（ROKIT-WECHAT-CREDENTIAL-ENCRYPTION-001）：公众号凭据一次性迁移
+  //   旧版：AppID / AppSecret 以**明文**存于 keytar 槽位
+  //   新版：safeStorage 密文存 settings_kv（主存）+ keytar 密文镜像
+  //   顺序：先写密文 → 再验证可解密 → 才算迁移成功；失败时旧数据原样保留（不假装成功）。
+  //   幂等：每次启动都跑；已有可用密文时直接跳过，不覆盖用户凭据。
+  try {
+    wechatCredentialStore.migrateLegacyPlaintext().then(function (r) {
+      if (r && r.migrated) {
+        logger.info('[wechat-credentials] legacy plaintext migrated to safeStorage', {
+          reason: r.reason, fields: r.fields
+        });
+      } else if (r && r.reason === 'safe-storage-unavailable') {
+        // 系统加密不可用 —— 明确告警（不退回明文，也不假装已保护）
+        logger.warn('[wechat-credentials] migration skipped: system encryption unavailable', {
+          error: r.error
+        });
+      } else if (r && (r.reason === 'encrypt-failed' || r.reason === 'verify-failed')) {
+        logger.warn('[wechat-credentials] migration failed; legacy credentials kept intact', {
+          reason: r.reason, error: r.error
+        });
+      }
+    }).catch(function (e) { logger.warn('[wechat-credentials] migration failed', { error: String((e && e.message) || e) }); });
+  } catch (_e) {}
+
   app.on('activate', () => {
     // v1.27（批次 1c-D / 1c-E-FIX）：macOS 点 dock 图标 / 应用重新激活
     // 主窗口恢复判据已抽到共享函数 ensureMainWindow()：
@@ -7241,7 +7950,8 @@ app.on('before-quit', () => {
 });
 
 ipcMain.handle('wechat:upload-video', async (_e, payload) => {
-  const data = payload || {};
+  // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：公众号永久视频素材上传
+  //   （POST /material/add_material?type=video）—— 写入公众号素材库，同样是对外写操作。
   var wcuGate = await (function (_pg, _pPlatform, _pSource) {
       if (typeof _pg !== 'function') {
         return { allowed: false, reason: 'PERMISSION_GATE_UNAVAILABLE', code: 'PERMISSION_GATE_UNAVAILABLE',
@@ -7249,6 +7959,15 @@ ipcMain.handle('wechat:upload-video', async (_e, payload) => {
       }
       return _pg(_pPlatform, _pSource);
     })(globalThis.__rokitPublishGate, 'wechat', 'wechat:upload-video');
+  if (!wcuGate.allowed) {
+    logger.warn('[wechat:upload-video] 上传被权限闸门拒绝', { reason: wcuGate.reason, permission: wcuGate.permission });
+    return (typeof globalThis.__rokitPublishDeniedResult === 'function'
+        ? globalThis.__rokitPublishDeniedResult('wechat', wcuGate)
+        : { status:'denied', ok:false, error:'PERMISSION_GATE_UNAVAILABLE', permission:'',
+            note:'发布权限校验模块不可用，已阻止联网发布。', detail:'发布权限校验模块不可用，已阻止联网发布。',
+            platformId:'wechat' });
+  }
+  const data = payload || {};
   let filePath = data.filePath || '';
   if (!filePath && data.assetId && videoSource && typeof videoSource.getInternalAsset === 'function') {
     var internal = videoSource.getInternalAsset(data.assetId);
@@ -7279,7 +7998,9 @@ ipcMain.handle('wechat:upload-video', async (_e, payload) => {
 });
 
 ipcMain.handle('wechat:publish-video', async (_e, payload) => {
-  const data = payload || {};
+  // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：公众号群发视频
+  //   （POST /cgi-bin/message/mass/sendall —— 向**全部粉丝**群发，影响面最大）。
+  //   当前渲染层未接线，但通道对外暴露 ⇒ 闸门必须在这里。
   var wcvGate = await (function (_pg, _pPlatform, _pSource) {
       if (typeof _pg !== 'function') {
         return { allowed: false, reason: 'PERMISSION_GATE_UNAVAILABLE', code: 'PERMISSION_GATE_UNAVAILABLE',

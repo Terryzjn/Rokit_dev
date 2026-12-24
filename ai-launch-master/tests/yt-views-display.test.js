@@ -8,7 +8,9 @@
 //
 //   B. 播放量显示规则（三处共用ytViewsText）
 //      - 无有效 YouTube 视频 ID → '—'（不展示历史遗留的 yt_views）
-//      - 有视频 ID 但无统计值（null）→ '—'
+//      - 有视频 ID 但无统计值（null）→ '0'
+//        （ROKIT-PRODUCT-METRICS-BACKGROUND-REFRESH-001 有意变更：链接状态与数据状态独立，
+//          「有链接但从未取到 / 本次失败」一律显示 '0'，不再是 '—'）
 //      - API 返回 0 → '0'（合法的真实零播放，不能当缺失值）
 //      - API 返回 6 → '6'
 //
@@ -63,7 +65,8 @@ function ytViewsText(w) {
   if (!w) return '—';
   var vid = parseYoutubeVideoId(w.yt_url) || parseYoutubeVideoId(w.url);
   if (!vid) return '—';
-  if (w.yt_views === null || w.yt_views === undefined) return '—';
+  // ROKIT-PRODUCT-METRICS-BACKGROUND-REFRESH-001：有链接但从未取到/失败 → '0'（不再 '—'）
+  if (w.yt_views === null || w.yt_views === undefined) return '0';
   var n = Number(w.yt_views);
   if (!isFinite(n) || n < 0) return '—';
   return n.toLocaleString();
@@ -211,9 +214,9 @@ describe('ytViewsText · 播放量显示规则', () => {
     expect(ytViewsText({ id: 'w1', yt_url: 'https://www.youtube.com/watch?v=tooshort', yt_views: 123 })).toBe('—');
   });
 
-  it('有视频 ID 但无统计值（null / undefined）：显示 —', () => {
-    expect(ytViewsText({ id: 'w1', yt_url: YT_URL, yt_views: null })).toBe('—');
-    expect(ytViewsText({ id: 'w1', yt_url: YT_URL })).toBe('—');
+  it('有视频 ID 但无统计值（null / undefined）：显示 0（链接状态与数据状态独立）', () => {
+    expect(ytViewsText({ id: 'w1', yt_url: YT_URL, yt_views: null })).toBe('0');
+    expect(ytViewsText({ id: 'w1', yt_url: YT_URL })).toBe('0');
   });
 
   it('API 返回 0：显示 0（合法零播放，不能当缺失值）', () => {
@@ -284,6 +287,16 @@ describe('源码断言 · 三处渲染统一走 ytViewsText', () => {
     expect(htmlSrc).toContain('function ytViewsText(w)');
     // 规则：复用 parseYoutubeVideoId，而不是简单判断 yt_url 非空
     expect(htmlSrc).toMatch(/function ytViewsText\(w\)\{[\s\S]*?parseYoutubeVideoId\(w\.yt_url\)/);
+  });
+
+  it('index.html 的 ytViewsText 对「有视频 ID 但 yt_views == null」返回 0（与测试副本同构，防止漂移）', () => {
+    expect(htmlSrc).toMatch(
+      /function ytViewsText\(w\)\{[\s\S]*?if \(w\.yt_views === null \|\| w\.yt_views === undefined\) return '0';/
+    );
+    // 旧语义（null → '—'）必须已消失
+    expect(htmlSrc).not.toMatch(
+      /function ytViewsText\(w\)\{[\s\S]*?if \(w\.yt_views === null \|\| w\.yt_views === undefined\) return '—';/
+    );
   });
 
   it('renderWorks 卡片渲染（L17195附近）走 ytViewsText', () => {

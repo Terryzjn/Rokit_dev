@@ -30,6 +30,7 @@ const ROOT = path.resolve(__dirname, '..');
 const MAIN_SRC = fs.readFileSync(path.join(ROOT, 'electron', 'main.js'), 'utf8');
 const PRELOAD_SRC = fs.readFileSync(path.join(ROOT, 'electron', 'preload.js'), 'utf8');
 const HTML_SRC = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8').replace(/\r\n/g, '\n');
+const STORE_SRC = fs.readFileSync(path.join(ROOT, 'electron', 'store.js'), 'utf8');
 
 // ---------- 通用：按花括号配平切出具名函数 ----------
 function extractFn(src, header) {
@@ -48,6 +49,24 @@ function extractFn(src, header) {
   }
   throw new Error('花括号不配平：' + header);
 }
+
+// ---------- 真实 store 侧的统一引用枚举实现（从 store.js 抽取，**不写测试副本**）----------
+//   collectAssetReferences / _collectPlanVideoReferences / _pubsVideoPathAvailable
+//   都是 store.js 的真实方法；这里只把它们从源码里切出来，绑定到 mock store 上执行，
+//   保证「删除作品链路新增的 plan / pubs / active 检查」跑的是**生产实现**。
+const STORE_REF_FNS = (function () {
+  const src = [
+    "const FINAL_VIDEO_KEY_PREFIX = 'finalVideo:';",
+    'function ' + extractFn(STORE_SRC, '_collectPlanVideoReferences(target) {'),
+    'function ' + extractFn(STORE_SRC, '_pubsVideoPathAvailable() {'),
+    'function ' + extractFn(STORE_SRC, 'collectAssetReferences(videoPath, opts) {')
+  ].join('\n');
+  const factory = new Function('path', src + '\nreturn {'
+    + ' collectAssetReferences: collectAssetReferences,'
+    + ' _collectPlanVideoReferences: _collectPlanVideoReferences,'
+    + ' _pubsVideoPathAvailable: _pubsVideoPathAvailable };');
+  return factory(path);
+})();
 
 let ud = '';
 let finalDir = '';    // <ud>/temp/videos/final
@@ -90,20 +109,34 @@ function loadMainFns(opts) {
     extractFn(MAIN_SRC, 'function _collectVideoMappingOwners(targetPath, excludeWorkId)'),
     extractFn(MAIN_SRC, 'function listWorkVideoReferences(workId)'),
     extractFn(MAIN_SRC, 'function _safeUnlinkManagedArchive(filePath)'),
+    extractFn(MAIN_SRC, 'function _listInternalAssetsForRefCheck()'),
+    extractFn(MAIN_SRC, 'function _collectExtraAssetReferences(candidatePath)'),
     extractFn(MAIN_SRC, 'function deleteWorkAndReclaimVideo(workId)')
   ].join('\n');
 
   const factory = new Function(
-    'app', 'fs', 'path', 'store', 'crypto', 'paths',
+    'app', 'fs', 'path', 'store', 'crypto', 'paths', 'require',
     src + '\nreturn { list: listWorkVideoReferences, reclaim: deleteWorkAndReclaimVideo, unlink: _safeUnlinkManagedArchive, archive: archiveFinalVideoForWork };'
   );
+  // require 桩：只服务 _listInternalAssetsForRefCheck() 里的 require('./video-source')
+  //   · 绝不真的加载 electron/video-source（避免拉起原生依赖 / 触网）
+  //   · 默认返回「没有活动资产」；用例可通过 o.listInternalAssets 注入
+  const requireStub = function (mod) {
+    if (mod === './video-source') {
+      return {
+        listInternalAssets: o.listInternalAssets || function () { return []; }
+      };
+    }
+    throw new Error('测试装置未预期的 require：' + mod);
+  };
   return factory(
     { getPath: function () { return ud; } },
     o.fs || fs,
     path,
     o.store,
     require('crypto'),
-    require(path.join(ROOT, 'electron', 'paths.js'))
+    require(path.join(ROOT, 'electron', 'paths.js')),
+    requireStub
   );
 }
 
@@ -115,10 +148,15 @@ function makeStore(opts) {
     return typeof w === 'string' ? { id: w } : w;
   });
   const deleted = [];
-  return {
+  // plan / pubs 数据（默认空 ⇒ 既有用例行为完全不变）
+  const planStages = (o.planStages || []).slice();
+  const planTasks = (o.planTasks || []).slice();
+  const pubs = (o.pubs || []).slice();
+  const store = {
     kv: kv,
     works: works,
     deleted: deleted,
+    mode: 'json',
     listWorks: function () { return works; },
     getSettingKv: function (k) { return kv[k] === undefined ? null : kv[k]; },
     upsertSettingKv: function (k, v) { kv[k] = String(v); return true; },
@@ -128,6 +166,19 @@ function makeStore(opts) {
       if (!p) return [];
       return Object.keys(kv).filter(function (k) { return k.indexOf(p) === 0; })
         .map(function (k) { return { k: k, v: kv[k] }; });
+    },
+    // ---- plan / pubs 只读枚举（供真实 collectAssetReferences 使用）----
+    listAllPlanStages: function () {
+      if (o.throwOnPlanStages) throw new Error(o.throwOnPlanStages);
+      return planStages;
+    },
+    listPlanTasks: function () {
+      if (o.throwOnPlanTasks) throw new Error(o.throwOnPlanTasks);
+      return planTasks;
+    },
+    listPubs: function () {
+      if (o.throwOnPubs) throw new Error(o.throwOnPubs);
+      return pubs;
     },
     // 模拟 store.deleteWork：删作品行 + 自己的 finalVideo 映射（不碰任何文件）
     deleteWork: function (id) {
@@ -140,6 +191,11 @@ function makeStore(opts) {
       return true;
     }
   };
+  // ★ 统一引用枚举入口：绑定 **store.js 的真实实现**（不写测试副本）
+  store.collectAssetReferences = STORE_REF_FNS.collectAssetReferences;
+  store._collectPlanVideoReferences = STORE_REF_FNS._collectPlanVideoReferences;
+  store._pubsVideoPathAvailable = STORE_REF_FNS._pubsVideoPathAvailable;
+  return store;
 }
 
 function makeArchive(store, name, body) {
@@ -591,5 +647,206 @@ describe('C2 · Renderer 删除流程', () => {
   it('其它撤销功能未被误删（发布记录撤回仍在）', () => {
     expect(HTML_SRC).toMatch(/window\.revokeManualMark=function\(id\)/);
     expect(HTML_SRC).toMatch(/onclick="unpub\(/);
+  });
+});
+
+// =========================================================================
+// D · ROKIT-PRODUCT-DELETION-DATA-CONSISTENCY-001：plan / pubs / active 三类引用来源
+//   · 统一枚举入口 = store.js 的**真实实现**（STORE_REF_FNS 抽取，非测试副本）
+//   · 删除链路 = main.js 的**真实实现**（loadMainFns 抽取）
+//   · 全部在 os.tmpdir() 隔离目录里造文件，绝不触碰真实数据 / 不触网
+// =========================================================================
+describe('D · 删除作品时的 plan / pubs / active 引用保护', () => {
+  function planStage(workId, stageId, platformId, videoPath) {
+    const copy = {};
+    copy[platformId] = { videoPath: videoPath };
+    return { id: stageId, work_id: workId, platforms: [platformId], copy: copy };
+  }
+  function planTask(workId, stageId, platformId, status) {
+    return { id: 't-' + stageId + '-' + platformId, work_id: workId, stage_id: stageId, platform_id: platformId, status: status };
+  }
+
+  it('D1 · 场景7：视频被作品与**发布计划**共同引用 → 删作品不删视频（plan-referenced）', () => {
+    const store = makeStore({ works: [{ id: 'w1' }, { id: 'w2' }] });
+    const archive = makeArchive(store, 'final-plan-ref.mp4');
+    store.upsertSettingKv('finalVideo:w1', archive);
+    // 另一个作品 w2 的计划阶段引用同一视频（任务仍在进行）
+    store.listAllPlanStages().push(planStage('w2', 's1', 'github', archive));
+    store.listPlanTasks().push(planTask('w2', 's1', 'github', 'pending'));
+    const M = loadMainFns({ store: store });
+
+    const r = M.reclaim('w1');
+    expect(r.ok).toBe(true);
+    expect(r.workDeleted).toBe(true);
+    expect(r.videoDeleted).toBe(false);
+    expect(r.videoKept).toBe(true);
+    expect(r.reason).toBe('plan-referenced');
+    expect(r.videoKeptReason).toBe('plan-referenced');
+    // 诊断列表含 plan 引用，且**不含任何路径**
+    expect(Array.isArray(r.extraRefs)).toBe(true);
+    expect(r.extraRefs.some(function (x) { return x.source === 'plan' && x.workId === 'w2'; })).toBe(true);
+    expect(JSON.stringify(r.extraRefs)).not.toContain('.mp4');
+    expect(JSON.stringify(r.extraRefs).toLowerCase()).not.toContain(String(workDir).toLowerCase());
+    // ★ 文件仍在
+    expect(fs.existsSync(archive)).toBe(true);
+  });
+
+  it('D2 · 计划引用全部已终态（done / cancelled）→ 不阻断，视频可回收', () => {
+    const store = makeStore({ works: [{ id: 'w1' }, { id: 'w2' }] });
+    const archive = makeArchive(store, 'final-plan-done.mp4');
+    store.upsertSettingKv('finalVideo:w1', archive);
+    store.listAllPlanStages().push(planStage('w2', 's1', 'github', archive));
+    store.listPlanTasks().push(planTask('w2', 's1', 'github', 'done'));
+    const M = loadMainFns({ store: store });
+
+    const r = M.reclaim('w1');
+    expect(r.videoDeleted).toBe(true);
+    expect(r.reason).toBe('video-reclaimed');
+    expect(r.videoKeptReason).toBe('');
+    expect(fs.existsSync(archive)).toBe(false);
+  });
+
+  it('D3 · 场景8：视频被**历史发布记录**引用 → 不删（pubs-referenced）', () => {
+    const store = makeStore({ works: [{ id: 'w1' }] });
+    const archive = makeArchive(store, 'final-pubs-ref.mp4');
+    store.upsertSettingKv('finalVideo:w1', archive);
+    // pubs 行带 video_path ⇒ _pubsVideoPathAvailable() 判为可用 ⇒ 真实枚举生效
+    store.listPubs().push({
+      work_id: 'w1', pub_key: 'gh|w1|1', platform: 'GitHub', status: 'ok', video_path: archive
+    });
+    const M = loadMainFns({ store: store });
+
+    const r = M.reclaim('w1');
+    expect(r.workDeleted).toBe(true);
+    expect(r.videoDeleted).toBe(false);
+    expect(r.videoKept).toBe(true);
+    expect(r.reason).toBe('pubs-referenced');
+    expect(r.videoKeptReason).toBe('pubs-referenced');
+    expect(r.extraRefs.some(function (x) { return x.source === 'pubs'; })).toBe(true);
+    expect(JSON.stringify(r.extraRefs)).not.toContain('.mp4');
+    expect(fs.existsSync(archive)).toBe(true);
+  });
+
+  it('D4 · 场景8：视频被**活动资产**引用 → 不删（active-referenced）', () => {
+    const store = makeStore({ works: [{ id: 'w1' }] });
+    const archive = makeArchive(store, 'final-active-ref.mp4');
+    store.upsertSettingKv('finalVideo:w1', archive);
+    const M = loadMainFns({
+      store: store,
+      listInternalAssets: function () {
+        return [{ id: 'va-1', filePath: archive, sourceType: 'recording', fileSize: 12 }];
+      }
+    });
+
+    const r = M.reclaim('w1');
+    expect(r.workDeleted).toBe(true);
+    expect(r.videoDeleted).toBe(false);
+    expect(r.videoKept).toBe(true);
+    expect(r.reason).toBe('active-referenced');
+    expect(r.videoKeptReason).toBe('active-referenced');
+    expect(r.extraRefs.some(function (x) { return x.source === 'active'; })).toBe(true);
+    expect(JSON.stringify(r.extraRefs)).not.toContain('.mp4');
+    expect(fs.existsSync(archive)).toBe(true);
+  });
+
+  it('D5 · 场景9：计划枚举失败（数据库查询抛错）→ 统一枚举 unconfirmed ⇒ 视频保留', () => {
+    const INJECTED = '注入故障-计划枚举抛错';
+    const store = makeStore({ works: [{ id: 'w1' }], throwOnPlanStages: INJECTED });
+    const archive = makeArchive(store, 'final-plan-throw.mp4');
+    store.upsertSettingKv('finalVideo:w1', archive);
+    const M = loadMainFns({ store: store });
+
+    const r = M.reclaim('w1');
+    expect(r.workDeleted).toBe(true);
+    expect(r.videoDeleted).toBe(false);
+    expect(r.videoKept).toBe(true);
+    expect(r.reason).toBe('video-reference-unconfirmed');
+    expect(r.videoKeptReason).toBe('video-reference-unconfirmed');
+    expect(String(r.error)).toContain(INJECTED);
+    expect(fs.existsSync(archive)).toBe(true);
+  });
+
+  it('D6 · 场景9：统一枚举入口本身抛错 → 视频保留（fail-closed）', () => {
+    const INJECTED = '注入故障-统一枚举抛错';
+    const store = makeStore({ works: [{ id: 'w1' }] });
+    const archive = makeArchive(store, 'final-collect-throw.mp4');
+    store.upsertSettingKv('finalVideo:w1', archive);
+    store.collectAssetReferences = function () { throw new Error(INJECTED); };
+    const M = loadMainFns({ store: store });
+
+    const r = M.reclaim('w1');
+    expect(r.workDeleted).toBe(true);
+    expect(r.videoDeleted).toBe(false);
+    expect(r.videoKept).toBe(true);
+    expect(r.reason).toBe('video-reference-unconfirmed');
+    expect(String(r.error)).toContain(INJECTED);
+    expect(fs.existsSync(archive)).toBe(true);
+  });
+
+  it('D7 · sourcesComplete 恒为 false 时**仍可删除**（防止「视频永远删不掉」的功能倒退）', () => {
+    const store = makeStore({ works: [{ id: 'w1' }] });
+    const archive = makeArchive(store, 'final-sources-incomplete.mp4');
+    store.upsertSettingKv('finalVideo:w1', archive);
+    // 前提断言：pubs.video_path 列未落地 ⇒ sourcesComplete 必然为 false
+    const probe = store.collectAssetReferences(archive, {});
+    expect(probe.sourcesComplete).toBe(false);
+    expect(probe.unconfirmed).toBe(false);
+    expect(probe.error).toBe('');
+
+    const M = loadMainFns({ store: store });
+    const r = M.reclaim('w1');
+    // ★ 判据是 unconfirmed / error / 实际命中引用，不是 sourcesComplete
+    expect(r.videoDeleted).toBe(true);
+    expect(r.reason).toBe('video-reclaimed');
+    expect(fs.existsSync(archive)).toBe(false);
+  });
+
+  it('D8 · 场景11：重复执行删除不二次误删（第二次 unknown-work，文件不再被触碰）', () => {
+    const store = makeStore({ works: [{ id: 'w1' }, { id: 'w2' }] });
+    const archive = makeArchive(store, 'final-repeat.mp4');
+    store.upsertSettingKv('finalVideo:w1', archive);
+    // 让视频第一次就保留（w2 的计划引用）⇒ 第二次删除时文件仍在，可验证未被二次删除
+    store.listAllPlanStages().push(planStage('w2', 's1', 'github', archive));
+    store.listPlanTasks().push(planTask('w2', 's1', 'github', 'pending'));
+    const M = loadMainFns({ store: store });
+
+    const first = M.reclaim('w1');
+    expect(first.workDeleted).toBe(true);
+    expect(first.videoDeleted).toBe(false);
+    expect(fs.existsSync(archive)).toBe(true);
+
+    let unlinkCalls = 0;
+    const countingFs = Object.assign({}, fs, {
+      unlinkSync: function (p) { unlinkCalls += 1; return fs.unlinkSync(p); }
+    });
+    const M2 = loadMainFns({ store: store, fs: countingFs });
+    const second = M2.reclaim('w1');
+    expect(second.ok).toBe(false);
+    expect(second.error).toBe('unknown-work');
+    expect(second.workDeleted).toBe(false);
+    // ★ 第二次绝不触碰文件
+    expect(unlinkCalls).toBe(0);
+    expect(fs.existsSync(archive)).toBe(true);
+  });
+
+  it('D9 · 引用检查在 store.deleteWork 之前执行（顺序硬约束）', () => {
+    const fn = extractFn(MAIN_SRC, 'function deleteWorkAndReclaimVideo(workId)');
+    const collectAt = fn.indexOf('_collectExtraAssetReferences(candidate)');
+    // 用 6) 段的调用（delOk = store.deleteWork(id)）作为「数据删除」位置 ——
+    // 函数前半段还有一处 own-map-error 分支的 store.deleteWork(id)，不能误取
+    const deleteAt = fn.indexOf('delOk = store.deleteWork(id)');
+    const unlinkAt = fn.indexOf('_safeUnlinkManagedArchive(candidate)');
+    expect(collectAt).toBeGreaterThan(0);
+    expect(deleteAt).toBeGreaterThan(collectAt);
+    expect(unlinkAt).toBeGreaterThan(deleteAt);
+    // 判定段不得使用 sourcesComplete 作为保留条件
+    expect(fn).not.toMatch(/sourcesComplete\s*===\s*false\s*\)\s*\{[\s\S]{0,80}videoKept:\s*true/);
+  });
+
+  it('D10 · main.js 新增的 extraRefs / videoKeptReason 不含路径字段', () => {
+    const fn = extractFn(MAIN_SRC, 'function deleteWorkAndReclaimVideo(workId)');
+    // 诊断列表只搬运白名单字段
+    expect(fn).toMatch(/source: src/);
+    expect(fn).not.toMatch(/extraRefs\.push\([^)]*videoPath/);
   });
 });

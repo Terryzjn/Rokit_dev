@@ -12,7 +12,7 @@
 Rokit 采用 **BYOK（Bring Your Own Login，自带登录态）** 机制：
 
 - 13 个内置平台的发布入口写在程序里（见 [electron/publishers.js](../ai-launch-master/electron/publishers.js)）；大多数通过内嵌浏览器填表。
-- 微信公众号可选用官方草稿箱 API 创建图文草稿，需要 AppID、AppSecret 和已上传的封面素材 ID。凭据保存在本机系统凭据管理器，不上传到 Rokit 服务端；Rokit 不会代替用户发布草稿。
+- 微信公众号可选用官方草稿箱 API 创建图文草稿，需要 AppID、AppSecret 和已上传的封面素材 ID。凭据经系统级加密（Windows DPAPI / macOS Keychain / Linux libsecret）后保存在本机，不上传到 Rokit 服务端；设置页只显示「已配置 / 未配置」，不回显真实凭据；Rokit 不会代替用户发布草稿。
 - 其他平台通过 Rokit 内嵌的「发布浏览器」登录，登录态由 Chromium 加密保存在本机；Rokit 不存这些平台的账号密码。
 - 这种方式既能避免账号泄露，又比直接走 API 更难被平台风控识别。
 

@@ -5,6 +5,12 @@
 // The module is loaded exactly like the browser does: a plain script that
 // publishes window.RokitWorksStats, then create(deps) injects the small set of
 // host dependencies. No jsdom / Electron required.
+//
+// ROKIT-PRODUCT-METRICS-BACKGROUND-REFRESH-001：模块已从「渲染层阻塞等待网络」
+// 改造为「调度器（同步返回）+ 主进程推送消费端 applyUpdates」。
+// 本文件保留全部**仍然有效**的行为断言（payload 计算、TTL、失败不清零、按字段落库、
+// toast 文案、源码不变量），仅把编码了「已移除的阻塞行为」的断言改为新契约，
+// 具体改动逐条列在 M4 报告中。
 
 const fs = require('fs');
 const path = require('path');
@@ -13,6 +19,8 @@ const ROOT = path.resolve(__dirname, '..');
 const MODULE_PATH = path.join(ROOT, 'renderer-utils', 'works-stats.js');
 const SOURCE = fs.readFileSync(MODULE_PATH, 'utf8');
 const INDEX = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+const MAIN = fs.readFileSync(path.join(ROOT, 'electron', 'main.js'), 'utf8');
+const PRELOAD = fs.readFileSync(path.join(ROOT, 'electron', 'preload.js'), 'utf8');
 
 function loadFactory(root) {
   const host = root || {};
@@ -50,6 +58,9 @@ function makeDoc(cards, btn) {
       if (selector === '.wcard:not(.wsample)') {
         return cards.filter((card) => !card.classes.has('wsample'));
       }
+      if (selector === '.wcard.ghs-pending') {
+        return cards.filter((card) => card.classes.has('ghs-pending'));
+      }
       if (selector === '.wcard.ghs-loading') {
         return cards.filter((card) => card.classes.has('ghs-loading'));
       }
@@ -73,6 +84,16 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+// 注入用的 githubStatText：与 index.html 的实现同构（真正的同构校验放在
+// tests/works-stats-async.test.js —— 那里直接从 index.html 抽取真实函数）。
+function githubStatText(w, field) {
+  if (!w) return '—';
+  if (!(w && typeof w.url === 'string' && /github\.com/i.test(w.url))) return '—';
+  const n = Number(w[field]);
+  if (!isFinite(n) || n < 0) return '0';
+  return n.toLocaleString();
+}
+
 function setup(options) {
   options = options || {};
   const works = options.works || [];
@@ -86,7 +107,7 @@ function setup(options) {
   root.document = doc;
 
   const api = options.api || {
-    refreshGithubStats: vi.fn(async () => ({ ok: true, updates: [] })),
+    scheduleStatsRefresh: vi.fn(async () => ({ ok: true, scheduled: true })),
     saveWork: vi.fn(() => Promise.resolve())
   };
 
@@ -95,13 +116,26 @@ function setup(options) {
     state: { works },
     findWork,
     ytViewsText,
+    githubStatText: options.githubStatText || githubStatText,
     toast,
     api,
     document: doc
   };
   const stats = factory.create(deps);
 
-  return { stats, refresh: stats.refresh, ghs: stats.ghs, toast, api, doc, btn, cards, works, root };
+  return {
+    stats,
+    refresh: stats.refresh,
+    applyUpdates: stats.applyUpdates,
+    ghs: stats.ghs,
+    toast,
+    api,
+    doc,
+    btn,
+    cards,
+    works,
+    root
+  };
 }
 
 function payloadById(payload) {
@@ -109,6 +143,11 @@ function payloadById(payload) {
     acc[item.id] = item;
     return acc;
   }, {});
+}
+
+// 调度器**不 await 网络** → 只等「调度应答」，一次 microtask flush 即可。
+function flush() {
+  return Promise.resolve().then(() => Promise.resolve());
 }
 
 let warnSpy;
@@ -124,7 +163,7 @@ afterEach(() => {
 });
 
 describe('works-stats · refresh flow', () => {
-  it('all success: updates GitHub + YouTube fields, persists per-field, refreshes cards and restores UI', async () => {
+  it('all success: schedules without awaiting, then updates GitHub + YouTube fields, persists per-field, refreshes cards and restores UI', async () => {
     const works = [
       {
         id: 'w1',
@@ -142,41 +181,58 @@ describe('works-stats · refresh flow', () => {
     const card1 = makeCard('w1');
     const card2 = makeCard('w2');
     const sample = makeCard('sample_w1', { classes: ['wsample'] });
-    const pending = deferred();
     const api = {
-      refreshGithubStats: vi.fn(() => pending.promise),
+      scheduleStatsRefresh: vi.fn(async () => ({ ok: true, scheduled: true })),
       saveWork: vi.fn(() => Promise.resolve())
     };
     const h = setup({ works, cards: [card1, card2, sample], api });
 
     const run = h.refresh();
 
-    expect(api.refreshGithubStats).toHaveBeenCalledTimes(1);
-    expect(api.refreshGithubStats.mock.calls[0][0]).toEqual([
-      {
-        id: 'w1',
-        url: 'https://github.com/acme/alpha',
-        yt_url: 'https://youtu.be/abc',
-        name: 'Alpha',
-        wantYt: true
-      },
-      {
-        id: 'w2',
-        url: 'https://github.com/acme/beta',
-        yt_url: '',
-        name: 'Beta',
-        wantYt: false
-      }
-    ]);
+    expect(api.scheduleStatsRefresh).toHaveBeenCalledTimes(1);
+    expect(api.scheduleStatsRefresh.mock.calls[0][0]).toEqual({
+      force: false,
+      works: [
+        {
+          id: 'w1',
+          url: 'https://github.com/acme/alpha',
+          yt_url: 'https://youtu.be/abc',
+          name: 'Alpha',
+          wantGh: true,
+          wantYt: true
+        },
+        {
+          id: 'w2',
+          url: 'https://github.com/acme/beta',
+          yt_url: '',
+          name: 'Beta',
+          wantGh: true,
+          wantYt: false
+        }
+      ]
+    });
+    // 非阻断视觉反馈：只有 ghs-pending，**绝不能**是含 pointer-events:none 的 ghs-loading
+    expect(card1.classes.has('ghs-pending')).toBe(true);
+    expect(card2.classes.has('ghs-pending')).toBe(true);
+    expect(card1.classes.has('ghs-loading')).toBe(false);
+    expect(card2.classes.has('ghs-loading')).toBe(false);
+    expect(sample.classes.has('ghs-pending')).toBe(false);
     expect(h.btn.disabled).toBe(true);
     expect(h.btn.textContent).toBe('↻ 刷新中...');
-    expect(card1.classes.has('ghs-loading')).toBe(true);
-    expect(card2.classes.has('ghs-loading')).toBe(true);
-    expect(sample.classes.has('ghs-loading')).toBe(false);
+    // 调度**同步**发生：此刻还没有任何网络结果
+    expect(works[0].star).toBeUndefined();
 
-    pending.resolve({
-      ok: true,
-      updates: [
+    await run;
+
+    // 调度应答回来了，但**网络结果一个都没有** —— 证明渲染层没有 await 网络
+    expect(works[0].star).toBeUndefined();
+    expect(works[0].yt_views).toBeNull();
+    expect(h.ghs.isRefreshing).toBe(true);
+    expect(h.toast).not.toHaveBeenCalled();
+
+    // 主进程推送到达
+    h.applyUpdates(
+      [
         {
           id: 'w1',
           ok: true,
@@ -188,9 +244,9 @@ describe('works-stats · refresh flow', () => {
           yt_updated_at: '2026-10-20T00:00:00.000Z'
         },
         { id: 'w2', ok: true, stars: 1, downloads: 2, visitors: 3 }
-      ]
-    });
-    await run;
+      ],
+      { done: true }
+    );
 
     expect(works[0]).toMatchObject({
       star: 10,
@@ -221,8 +277,8 @@ describe('works-stats · refresh flow', () => {
     expect(h.ghs.isRefreshing).toBe(false);
     expect(h.btn.disabled).toBe(false);
     expect(h.btn.textContent).toBe('↻ 刷新');
-    expect(card1.classes.has('ghs-loading')).toBe(false);
-    expect(card2.classes.has('ghs-loading')).toBe(false);
+    expect(card1.classes.has('ghs-pending')).toBe(false);
+    expect(card2.classes.has('ghs-pending')).toBe(false);
   });
 
   it('partial failure: keeps old values, saves only successful fields, warns once', async () => {
@@ -246,33 +302,34 @@ describe('works-stats · refresh flow', () => {
     const card1 = makeCard('w1');
     const card2 = makeCard('w2');
     const api = {
-      refreshGithubStats: vi.fn(async () => ({
-        ok: true,
-        updates: [
-          {
-            id: 'w1',
-            ok: true,
-            stars: 11,
-            downloads: null,
-            visitors: null,
-            downloads_error: 'downloads endpoint failed',
-            visitors_error: 'visitors endpoint failed'
-          },
-          {
-            id: 'w2',
-            ok: false,
-            error: 'request timed out',
-            kind: 'timeout',
-            status: null,
-            code: 'ETIMEDOUT'
-          }
-        ]
-      })),
+      scheduleStatsRefresh: vi.fn(async () => ({ ok: true, scheduled: true })),
       saveWork: vi.fn(() => Promise.resolve())
     };
     const h = setup({ works, cards: [card1, card2], api });
 
     await h.refresh();
+    h.applyUpdates(
+      [
+        {
+          id: 'w1',
+          ok: true,
+          stars: 11,
+          downloads: null,
+          visitors: null,
+          downloads_error: 'downloads endpoint failed',
+          visitors_error: 'visitors endpoint failed'
+        },
+        {
+          id: 'w2',
+          ok: false,
+          error: 'request timed out',
+          kind: 'timeout',
+          status: null,
+          code: 'ETIMEDOUT'
+        }
+      ],
+      { done: true }
+    );
 
     expect(works[0].star).toBe(11);
     expect(works[0].dl).toBe(8);
@@ -307,25 +364,26 @@ describe('works-stats · refresh flow', () => {
     ];
     const card = makeCard('w1');
     const api = {
-      refreshGithubStats: vi.fn(async () => ({
-        ok: true,
-        updates: [
-          {
-            id: 'w1',
-            ok: false,
-            error: 'rate limited',
-            kind: 'http',
-            status: 504,
-            code: 'ETIMEDOUT',
-            gh_message: 'rate limited'
-          }
-        ]
-      })),
+      scheduleStatsRefresh: vi.fn(async () => ({ ok: true, scheduled: true })),
       saveWork: vi.fn(() => Promise.resolve())
     };
     const h = setup({ works, cards: [card], api });
 
     await h.refresh();
+    h.applyUpdates(
+      [
+        {
+          id: 'w1',
+          ok: false,
+          error: 'rate limited',
+          kind: 'http',
+          status: 504,
+          code: 'ETIMEDOUT',
+          gh_message: 'rate limited'
+        }
+      ],
+      { done: true }
+    );
 
     expect(works[0]).toMatchObject({ star: 9, dl: 8, visitors: 7, yt_views: 50 });
     expect(api.saveWork).not.toHaveBeenCalled();
@@ -361,23 +419,30 @@ describe('works-stats · cache and concurrency', () => {
       { id: 'f', name: 'F', url: 'https://github.com/acme/f', yt_url: '   ', yt_views: 5, yt_updated_at: fresh }
     ];
     const api = {
-      refreshGithubStats: vi.fn(async () => ({ ok: true, updates: [] })),
+      scheduleStatsRefresh: vi.fn(async () => ({ ok: true, scheduled: true })),
       saveWork: vi.fn(() => Promise.resolve())
     };
     const h = setup({ works, api });
 
     await h.refresh();
-    let payload = payloadById(api.refreshGithubStats.mock.calls[0][0]);
+    let payload = payloadById(api.scheduleStatsRefresh.mock.calls[0][0].works);
     expect(payload.a.wantYt).toBe(false);
     expect(payload.b.wantYt).toBe(true);
     expect(payload.c.wantYt).toBe(true);
     expect(payload.d.wantYt).toBe(false);
     expect(payload.e.wantYt).toBe(true);
     expect(payload.f.wantYt).toBe(false);
+    // 新增：GitHub 侧 wantGh（无 githubUpdatedAt → 需要刷新；非 GitHub 链接 → 永不刷新）
+    expect(payload.a.wantGh).toBe(true);
+    expect(payload.b.wantGh).toBe(true);
+    expect(payload.c.wantGh).toBe(false);
+    expect(payload.d.wantGh).toBe(true);
+    expect(payload.e.wantGh).toBe(true);
+    expect(payload.f.wantGh).toBe(true);
 
-    api.refreshGithubStats.mockClear();
+    api.scheduleStatsRefresh.mockClear();
     await h.refresh({ force: true });
-    payload = payloadById(api.refreshGithubStats.mock.calls[0][0]);
+    payload = payloadById(api.scheduleStatsRefresh.mock.calls[0][0].works);
     expect(payload.a.wantYt).toBe(true);
     expect(payload.b.wantYt).toBe(true);
     expect(payload.c.wantYt).toBe(true);
@@ -385,19 +450,18 @@ describe('works-stats · cache and concurrency', () => {
     expect(payload.e.wantYt).toBe(true);
     expect(payload.f.wantYt).toBe(false);
 
+    h.applyUpdates([], { done: true });
     expect(api.saveWork).not.toHaveBeenCalled();
     expect(h.ghs.isRefreshing).toBe(false);
   });
 
-  it('skips a concurrent refresh and only unlocks after the first one settles', async () => {
+  // 改造前：__ghs.isRefreshing 为 true 时直接 return → 快速切页**丢请求**（缺陷 B）。
+  // 改造后：调度是同步的，重复调用**不会**被丢弃，重复请求由主进程去重/防抖负责。
+  it('does not drop a second schedule while the first batch is still in flight', async () => {
     const works = [{ id: 'w1', name: 'Alpha', url: 'https://github.com/acme/alpha' }];
     const card = makeCard('w1');
-    const pending = deferred();
     const api = {
-      refreshGithubStats: vi
-        .fn()
-        .mockImplementationOnce(() => pending.promise)
-        .mockResolvedValueOnce({ ok: true, updates: [] }),
+      scheduleStatsRefresh: vi.fn(async () => ({ ok: true, scheduled: true })),
       saveWork: vi.fn(() => Promise.resolve())
     };
     const h = setup({ works, cards: [card], api });
@@ -405,33 +469,78 @@ describe('works-stats · cache and concurrency', () => {
     const first = h.refresh();
     const second = h.refresh();
 
-    expect(api.refreshGithubStats).toHaveBeenCalledTimes(1);
-    await second;
-    expect(logSpy).toHaveBeenCalledWith('[GitHubStats] refresh already in progress, skip');
+    expect(api.scheduleStatsRefresh).toHaveBeenCalledTimes(2);
     expect(h.ghs.isRefreshing).toBe(true);
     expect(h.btn.disabled).toBe(true);
-    expect(card.classes.has('ghs-loading')).toBe(true);
+    expect(card.classes.has('ghs-pending')).toBe(true);
+    expect(card.classes.has('ghs-loading')).toBe(false);
 
-    pending.resolve({ ok: true, updates: [] });
     await first;
+    await second;
+
+    expect(h.ghs.isRefreshing).toBe(true);
+
+    h.applyUpdates([{ id: 'w1', ok: true, stars: 4, downloads: 5, visitors: 6 }], { done: true });
 
     expect(h.ghs.isRefreshing).toBe(false);
     expect(h.btn.disabled).toBe(false);
     expect(h.btn.textContent).toBe('↻ 刷新');
-    expect(card.classes.has('ghs-loading')).toBe(false);
+    expect(card.classes.has('ghs-pending')).toBe(false);
+    expect(card.boxes.map((b) => b.textContent)).toEqual(['4', '5', 'yt:-']);
+  });
+
+  it('restores the UI immediately when the main process reports nothing was scheduled', async () => {
+    const works = [{ id: 'w1', name: 'Alpha', url: 'https://github.com/acme/alpha' }];
+    const card = makeCard('w1');
+    const api = {
+      scheduleStatsRefresh: vi.fn(async () => ({ ok: true, scheduled: false, count: 0 })),
+      saveWork: vi.fn(() => Promise.resolve())
+    };
+    const h = setup({ works, cards: [card], api });
 
     await h.refresh();
-    expect(api.refreshGithubStats).toHaveBeenCalledTimes(2);
+
+    expect(api.scheduleStatsRefresh).toHaveBeenCalledTimes(1);
+    expect(h.ghs.isRefreshing).toBe(false);
+    expect(h.btn.disabled).toBe(false);
+    expect(h.btn.textContent).toBe('↻ 刷新');
+    expect(card.classes.has('ghs-pending')).toBe(false);
+  });
+
+  it('sends no IPC at all when every work is inside its TTL', async () => {
+    const now = Date.now();
+    const works = [
+      {
+        id: 'w1',
+        name: 'Alpha',
+        url: 'https://github.com/acme/alpha',
+        githubUpdatedAt: now - 60 * 1000,
+        yt_url: 'https://youtu.be/abc',
+        yt_views: 12,
+        yt_updated_at: new Date(now - 60 * 1000).toISOString()
+      }
+    ];
+    const api = {
+      scheduleStatsRefresh: vi.fn(async () => ({ ok: true, scheduled: true })),
+      saveWork: vi.fn(() => Promise.resolve())
+    };
+    const h = setup({ works, api });
+
+    await h.refresh();
+
+    expect(api.scheduleStatsRefresh).not.toHaveBeenCalled();
+    expect(h.ghs.isRefreshing).toBe(false);
+    expect(h.ghs.lastRefreshAt).toBeGreaterThan(0);
   });
 });
 
 describe('works-stats · failure cleanup', () => {
-  it('restores button and loading state when the IPC result is not ok', async () => {
+  it('restores button and pending state when the schedule ack is not ok', async () => {
     const works = [{ id: 'w1', name: 'Alpha', url: 'https://github.com/acme/alpha' }];
     const card = makeCard('w1');
     const sample = makeCard('sample_w1', { classes: ['wsample'] });
     const api = {
-      refreshGithubStats: vi.fn(async () => ({ ok: false, error: 'socket closed' })),
+      scheduleStatsRefresh: vi.fn(async () => ({ ok: false, error: 'socket closed' })),
       saveWork: vi.fn(() => Promise.resolve())
     };
     const h = setup({ works, cards: [card, sample], api });
@@ -445,15 +554,16 @@ describe('works-stats · failure cleanup', () => {
     expect(h.ghs.isRefreshing).toBe(false);
     expect(h.btn.disabled).toBe(false);
     expect(h.btn.textContent).toBe('↻ 刷新');
+    expect(card.classes.has('ghs-pending')).toBe(false);
     expect(card.classes.has('ghs-loading')).toBe(false);
-    expect(sample.classes.has('ghs-loading')).toBe(false);
+    expect(sample.classes.has('ghs-pending')).toBe(false);
   });
 
-  it('restores button and loading state when refreshGithubStats throws', async () => {
+  it('restores button and pending state when scheduleStatsRefresh rejects', async () => {
     const works = [{ id: 'w1', name: 'Alpha', url: 'https://github.com/acme/alpha' }];
     const card = makeCard('w1');
     const api = {
-      refreshGithubStats: vi.fn(async () => {
+      scheduleStatsRefresh: vi.fn(async () => {
         throw new Error('kaput');
       }),
       saveWork: vi.fn(() => Promise.resolve())
@@ -468,27 +578,70 @@ describe('works-stats · failure cleanup', () => {
     expect(h.ghs.isRefreshing).toBe(false);
     expect(h.btn.disabled).toBe(false);
     expect(h.btn.textContent).toBe('↻ 刷新');
+    expect(card.classes.has('ghs-pending')).toBe(false);
     expect(card.classes.has('ghs-loading')).toBe(false);
+  });
+
+  it('restores button and pending state when scheduleStatsRefresh throws synchronously', async () => {
+    const works = [{ id: 'w1', name: 'Alpha', url: 'https://github.com/acme/alpha' }];
+    const card = makeCard('w1');
+    const api = {
+      scheduleStatsRefresh: vi.fn(() => {
+        throw new Error('boom-sync');
+      }),
+      saveWork: vi.fn(() => Promise.resolve())
+    };
+    const h = setup({ works, cards: [card], api });
+
+    await h.refresh();
+
+    expect(warnSpy).toHaveBeenCalledWith('[GitHubStats] unexpected error:', 'boom-sync');
+    expect(h.toast).toHaveBeenCalledWith('GitHub 刷新异常：boom-sync', 'warn', 3000);
+    expect(h.ghs.isRefreshing).toBe(false);
+    expect(h.btn.disabled).toBe(false);
+    expect(card.classes.has('ghs-pending')).toBe(false);
   });
 
   it('warns without starting a refresh when there are no real works', async () => {
     const works = [{ id: 'sample_w1', isSample: true }];
     const sample = makeCard('sample_w1', { classes: ['wsample'] });
     const api = {
-      refreshGithubStats: vi.fn(async () => ({ ok: true, updates: [] })),
+      scheduleStatsRefresh: vi.fn(async () => ({ ok: true, scheduled: true })),
       saveWork: vi.fn(() => Promise.resolve())
     };
     const h = setup({ works, cards: [sample], api });
 
     await h.refresh();
 
-    expect(api.refreshGithubStats).not.toHaveBeenCalled();
+    expect(api.scheduleStatsRefresh).not.toHaveBeenCalled();
     expect(h.toast).toHaveBeenCalledWith('还没有真实作品，先点「+ 登记新作品」', 'warn');
     expect(h.ghs.isRefreshing).toBe(false);
     expect(h.ghs.lastRefreshAt).toBe(0);
     expect(h.btn.disabled).toBe(false);
     expect(h.btn.textContent).toBe('↻ 刷新');
+    expect(sample.classes.has('ghs-pending')).toBe(false);
     expect(sample.classes.has('ghs-loading')).toBe(false);
+  });
+
+  it('never blocks interaction: ghs-loading is never added by the module', async () => {
+    const works = [{ id: 'w1', name: 'Alpha', url: 'https://github.com/acme/alpha' }];
+    const card = makeCard('w1');
+    const api = {
+      scheduleStatsRefresh: vi.fn(async () => ({ ok: true, scheduled: true })),
+      saveWork: vi.fn(() => Promise.resolve())
+    };
+    const h = setup({ works, cards: [card], api });
+
+    await h.refresh();
+    expect(card.classes.has('ghs-loading')).toBe(false);
+
+    h.applyUpdates([{ id: 'w1', ok: false, error: 'network down', kind: 'network' }], { done: true });
+    expect(card.classes.has('ghs-loading')).toBe(false);
+    expect(card.classes.has('ghs-pending')).toBe(false);
+
+    // 模块源码里不得再出现**添加** ghs-loading 的代码（该类含 pointer-events:none，会挡住用户点击）
+    expect(SOURCE).not.toMatch(/classList\.(add|remove)\(\s*'ghs-loading'\s*\)/);
+    expect(SOURCE).not.toContain("querySelectorAll('.wcard.ghs-loading')");
   });
 });
 
@@ -515,29 +668,30 @@ describe('works-stats · YouTube-only semantics', () => {
       }
     ];
     const api = {
-      refreshGithubStats: vi.fn(async () => ({
-        ok: true,
-        updates: [
-          {
-            id: 'w1',
-            ytOnly: true,
-            yt_views: 42,
-            yt_updated_at: '2026-10-24T00:00:00.000Z'
-          },
-          {
-            id: 'w2',
-            ytOnly: true,
-            yt_views_error: 'unauthorized',
-            yt_reason: 'no-auth',
-            yt_http_status: 401
-          }
-        ]
-      })),
+      scheduleStatsRefresh: vi.fn(async () => ({ ok: true, scheduled: true })),
       saveWork: vi.fn(() => Promise.resolve())
     };
     const h = setup({ works, api });
 
     await h.refresh();
+    h.applyUpdates(
+      [
+        {
+          id: 'w1',
+          ytOnly: true,
+          yt_views: 42,
+          yt_updated_at: '2026-10-24T00:00:00.000Z'
+        },
+        {
+          id: 'w2',
+          ytOnly: true,
+          yt_views_error: 'unauthorized',
+          yt_reason: 'no-auth',
+          yt_http_status: 401
+        }
+      ],
+      { done: true }
+    );
 
     expect(works[0].yt_views).toBe(42);
     expect(works[0].yt_updated_at).toBe('2026-10-24T00:00:00.000Z');
@@ -572,26 +726,48 @@ describe('works-stats · dependency bridge', () => {
       state: { works },
       findWork: (id) => works.find((w) => w.id === id) || null,
       ytViewsText: (w) => `yt:${w.yt_views != null ? w.yt_views : '-'}`,
+      githubStatText,
       toast
     });
 
     // api is looked up at call time, not captured at create() time.
     root.api = {
-      refreshGithubStats: vi.fn(async () => ({
-        ok: true,
-        updates: [{ id: 'w1', ok: true, stars: 4, downloads: 5, visitors: 6 }]
-      })),
+      scheduleStatsRefresh: vi.fn(async () => ({ ok: true, scheduled: true })),
       saveWork: vi.fn(() => Promise.resolve())
     };
 
     await stats.refresh();
 
-    expect(root.api.refreshGithubStats).toHaveBeenCalledTimes(1);
+    expect(root.api.scheduleStatsRefresh).toHaveBeenCalledTimes(1);
+    // 调度后网络结果还没回来 → 作品数据仍是原样
+    expect(works[0].star).toBeUndefined();
+    expect(btn.disabled).toBe(true);
+
+    stats.applyUpdates([{ id: 'w1', ok: true, stars: 4, downloads: 5, visitors: 6 }], { done: true });
+
     expect(works[0]).toMatchObject({ star: 4, dl: 5, visitors: 6 });
     expect(btn.disabled).toBe(false);
     expect(btn.textContent).toBe('↻ 刷新');
     expect(card.boxes.map((b) => b.textContent)).toEqual(['4', '5', 'yt:-']);
     expect(toast).toHaveBeenCalledWith('GitHub 数据刷新完成', 'ok', 1800);
+  });
+
+  it('does not fall back to a blocking refresh when the preload bridge is missing', async () => {
+    const works = [{ id: 'w1', name: 'Alpha', url: 'https://github.com/acme/alpha' }];
+    const card = makeCard('w1');
+    const h = setup({
+      works,
+      cards: [card],
+      api: { saveWork: vi.fn(() => Promise.resolve()) }
+    });
+
+    await h.refresh();
+
+    expect(h.ghs.isRefreshing).toBe(false);
+    expect(card.classes.has('ghs-pending')).toBe(false);
+    expect(warnSpy).toHaveBeenCalledWith(
+      '[GitHubStats] api.scheduleStatsRefresh unavailable, background refresh skipped'
+    );
   });
 });
 
@@ -610,27 +786,64 @@ describe('works-stats · index.html wiring', () => {
     expect(INDEX).not.toContain('refresh already in progress, skip');
   });
 
-  it('keeps the first-entry refresh timing in go(works)', () => {
+  it('injects the shared display helpers and registers the push consumer exactly once', () => {
+    expect(INDEX).toContain('ytViewsText: ytViewsText,');
+    expect(INDEX).toContain('githubStatText: githubStatText,');
+    expect(INDEX).toContain('window.api.onStatsUpdated(');
+    expect(INDEX).toContain('worksStats.applyUpdates(');
+  });
+
+  it('schedules a background refresh on every entry to go(works), with no delay gate', () => {
     const start = INDEX.indexOf("if(r==='works'){");
     expect(start).toBeGreaterThan(-1);
-    const block = INDEX.slice(start, start + 900);
+    const block = INDEX.slice(start, start + 1400);
     expect(block).toContain('renderWorks();');
-    expect(block).toContain('window.__ghs && !window.__ghs.worksFirstLoaded');
-    expect(block).toContain('window.__ghs.worksFirstLoaded = true;');
     expect(block).toContain(
       "if(typeof window.refreshWorksGithubStats==='function') window.refreshWorksGithubStats();"
     );
-    expect(block).toContain('}, 600);');
+    // 旧的「仅一次」门闩 + 600ms 延迟 hack 必须已移除
+    expect(block).not.toContain('!window.__ghs.worksFirstLoaded');
+    expect(block).not.toContain('}, 600);');
     expect(INDEX).toContain('onclick="refreshWorksGithubStats({force:true})"');
   });
 
   it('keeps the refresh entry signature and core invariants in the module', () => {
-    expect(SOURCE).toContain('async function refreshWorksGithubStats(opts)');
+    // 改造后是**调度器**：普通函数、同步返回，绝不 await 网络
+    expect(SOURCE).toContain('function refreshWorksGithubStats(opts)');
+    expect(SOURCE).not.toContain('async function refreshWorksGithubStats(opts)');
+    expect(SOURCE).not.toMatch(/await\s+getApi\(\)/);
+    expect(SOURCE).not.toMatch(/await\s+api\./);
+    expect(SOURCE).not.toMatch(/await\s+Promise\./);
+    expect(SOURCE).not.toMatch(/=\s*await\b/);
+    expect(SOURCE).not.toContain('getApi().refreshGithubStats');
+    expect(SOURCE).toContain('api.scheduleStatsRefresh');
     expect(SOURCE).toContain('6*3600*1000');
+    expect(SOURCE).toContain('60*60*1000');
     expect(SOURCE).toContain('__ghs.isRefreshing');
     expect(SOURCE).toContain('u.ytOnly');
     expect(SOURCE).toContain('getApi().saveWork');
-    expect(SOURCE).toContain('return { refresh: refreshWorksGithubStats, ghs: __ghs };');
+    expect(SOURCE).toContain('refresh: refreshWorksGithubStats');
+    expect(SOURCE).toContain('applyUpdates: applyUpdates');
+    expect(SOURCE).toContain('ghs: __ghs');
     expect(SOURCE).not.toMatch(/^\s*(import|export)\s/m);
+  });
+
+  it('wires the background channel through preload and main', () => {
+    expect(PRELOAD).toContain(
+      "scheduleStatsRefresh: (payload) => ipcRenderer.invoke('works:schedule-stats-refresh', payload),"
+    );
+    expect(PRELOAD).toContain("ipcRenderer.on('works:stats-updated', listener);");
+    // 既有签名必须保持向后兼容
+    expect(PRELOAD).toContain(
+      "refreshGithubStats: (works) => ipcRenderer.invoke('works:refresh-github-stats', works),"
+    );
+
+    expect(MAIN).toContain("ipcMain.handle('works:schedule-stats-refresh'");
+    expect(MAIN).toContain("const STATS_PUSH_CHANNEL = 'works:stats-updated';");
+    expect(MAIN).toContain('const STATS_CONCURRENCY = 3;');
+    expect(MAIN).toContain('const STATS_DEBOUNCE_MS = 30000;');
+    expect(MAIN).toContain('await mapWithConcurrency(targets, STATS_CONCURRENCY,');
+    // 旧的「全并发」写法必须已消失
+    expect(MAIN).not.toContain('await Promise.allSettled(targets.map(');
   });
 });

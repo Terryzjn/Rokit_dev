@@ -197,4 +197,47 @@ describe('caption:save-final · 固定保存到 saved-videos/', function () {
     // 不删除既有目标文件（不覆盖策略）
     expect(body.slice(0, body.indexOf('\n  });'))).not.toMatch(/unlinkSync\(dest\)/);
   });
+
+  // ★ 手动清理（electron/manual-video-cleanup.js）的身份保护：saved-videos/ 里的文件
+  //   必须有 savedVideo: 标记才允许删除。标记的唯一写入点就是本 handler 复制成功之后。
+  it('10. 保存成功后调用注入的 savedVideo: 标记写入器（目标绝对路径 + 目标 stat）', async function () {
+    const calls = [];
+    expect(prod.setSavedVideoMarkerWriter(function (absPath, stat) {
+      calls.push({ absPath: absPath, size: stat && stat.size, mtimeMs: stat && stat.mtimeMs });
+      return { ok: true };
+    })).toBe(true);
+
+    const src = makeSourceFile('final-10.mp4', 2048);
+    const r = await handlers['caption:save-final']({}, { filePath: src, defaultPath: 'marker.mp4' });
+
+    expect(r.ok).toBe(true);
+    expect(calls.length).toBe(1);
+    expect(calls[0].absPath).toBe(r.path);
+    expect(calls[0].size).toBe(2048);
+    expect(typeof calls[0].mtimeMs).toBe('number');
+  });
+
+  it('11. 标记写入器抛错 / 保存失败 / 未注入 ⇒ 保存结果不受影响，失败时不写标记', async function () {
+    let called = 0;
+    prod.setSavedVideoMarkerWriter(function () { called++; throw new Error('db-down'); });
+    const src = makeSourceFile('final-11.mp4', 1024);
+    const r = await handlers['caption:save-final']({}, { filePath: src, defaultPath: 'throw.mp4' });
+    expect(r.ok).toBe(true);          // 标记写失败绝不改变保存结果
+    expect(called).toBe(1);
+    expect(fs.existsSync(r.path)).toBe(true);
+
+    // 保存失败（路径不在白名单）⇒ 不写标记
+    let called2 = 0;
+    prod.setSavedVideoMarkerWriter(function () { called2++; });
+    const outside = path.join(ud, 'outside-11.mp4');
+    fs.writeFileSync(outside, Buffer.alloc(128, 3));
+    const r2 = await handlers['caption:save-final']({}, { filePath: outside, defaultPath: 'no.mp4' });
+    expect(r2.ok).toBe(false);
+    expect(called2).toBe(0);
+
+    // 未注入写入器 ⇒ 保存照常成功（该文件在手动清理中因「无标记」受保护）
+    expect(prod.setSavedVideoMarkerWriter(null)).toBe(false);
+    const r3 = await handlers['caption:save-final']({}, { filePath: src, defaultPath: 'nomarker.mp4' });
+    expect(r3.ok).toBe(true);
+  });
 });

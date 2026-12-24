@@ -925,54 +925,74 @@ describe('E · preload 与设置页 UI 契约', () => {
     expect(HTML_SRC).toContain("cfgNavJump('cfg-sec-cache')");
   });
 
-  it('E50 · 缓存分区提供扫描 / 打开目录 / 清理 / 二次确认', () => {
+  it('E50 · 缓存分区只提供 1 个清理按钮 + 2 个打开文件夹按钮 + 二次确认 / 结果区，且旧 temp 缓存按钮已彻底移除', () => {
+    // ★ 新契约：唯一分区内的真实节点
+    ['cfgCacheOpenRetained', 'cfgCacheOpenSaved', 'cfgCacheCleanAllBtn',
+      'cfgCacheConfirm', 'cfgCacheConfirmText', 'cfgCacheConfirmOkBtn', 'cfgCacheConfirmCancelBtn',
+      'cfgCacheProgress', 'cfgCacheResult', 'cfgCacheSavedStat', 'cfgCacheRetainedStat'
+    ].forEach((id) => { expect(HTML_SRC).toContain('id="' + id + '"'); });
+    // ★ 恰好 2 个打开文件夹按钮、恰好 1 个清理按钮（分区 HTML 内 onclick 计数）
+    const secStart = HTML_SRC.indexOf('id="cfg-sec-cache"');
+    const secEnd = HTML_SRC.indexOf('id="cfgCacheResult"');
+    expect(secStart).toBeGreaterThan(-1);
+    expect(secEnd).toBeGreaterThan(secStart);
+    const sec = HTML_SRC.slice(secStart, secEnd);
+    expect((sec.match(/onclick="[^"]*OpenFolder[^"]*\(/g) || []).length).toBe(2);
+    expect((sec.match(/onclick="[^"]*[Cc]lean[^"]*\(/g) || []).length).toBe(1);
+    // ★ 旧 temp 缓存 UI 的按钮 / 分区 id 必须彻底不存在（不是 display:none、不是注释保留）
     ['cfgCacheScanBtn', 'cfgCacheOpenRecorder', 'cfgCacheOpenFinal', 'cfgCacheCleanRecorder',
-      'cfgCacheCleanFinal', 'cfgCacheConfirm', 'cfgCacheConfirmOk', 'cfgCacheConfirmCancel', 'cfgCacheResult']
-      .forEach((id) => { expect(HTML_SRC).toContain('id="' + id + '"'); });
+      'cfgCacheCleanFinal', 'cfgCacheCleanFinalAssets', 'cfgCacheGroupRecorder', 'cfgCacheGroupFinal',
+      'cfgCacheGroupFinalAssets'].forEach((id) => {
+      expect(HTML_SRC.indexOf('id="' + id + '"')).toBe(-1);
+    });
   });
-
   it('E51 · 不可信文本一律走 textContent', () => {
-    const i = HTML_SRC.indexOf('function __cfgCacheSetText');
+    const i = HTML_SRC.indexOf('function __cfgVideoSetText');
     expect(i).toBeGreaterThan(-1);
     const seg = HTML_SRC.slice(i, i + 400);
     expect(seg).toContain('textContent');
     expect(seg).not.toContain('innerHTML =');
+    // ★ 整个「视频缓存管理」UI 脚本块内不得出现 innerHTML 赋值
+    expect(UI_BLOCK.indexOf('.innerHTML')).toBe(-1);
   });
-
   it('E52 · 取消确认绝不调用 purge', () => {
-    const i = HTML_SRC.indexOf('window.cfgCacheConfirmCancel = ');
-    const j = HTML_SRC.indexOf('window.cfgCacheConfirmOk = ');
-    expect(i).toBeGreaterThan(-1);
-    expect(j).toBeGreaterThan(i);
-    expect(HTML_SRC.slice(i, j)).not.toContain('videoCachePurge');
-  });
-
-  it('E53 · 点击「清理」只弹确认框，不直接 purge', () => {
-    const i = HTML_SRC.indexOf('window.cfgCacheClean = ');
-    const j = HTML_SRC.indexOf('window.cfgCacheConfirmCancel = ');
+    const i = HTML_SRC.indexOf('window.cfgVideoConfirmCancel = ');
+    const j = HTML_SRC.indexOf('window.cfgVideoConfirmOk = ');
     expect(i).toBeGreaterThan(-1);
     expect(j).toBeGreaterThan(i);
     const seg = HTML_SRC.slice(i, j);
-    expect(seg).not.toContain('videoCachePurge');
-    expect(seg).toContain('cfgCacheConfirm');
+    expect(seg).not.toContain('manualCleanupPurge');
+    // ★ 取消必须走统一的确认失效入口（清空快照 + 关闭确认框）
+    expect(seg).toContain('__cfgVideoInvalidateConfirm');
   });
-
+  it('E53 · 点击「清理」只弹确认框，不直接 purge', () => {
+    const i = HTML_SRC.indexOf('window.cfgVideoCleanAskConfirm = ');
+    const j = HTML_SRC.indexOf('window.cfgVideoConfirmCancel = ');
+    expect(i).toBeGreaterThan(-1);
+    expect(j).toBeGreaterThan(i);
+    const seg = HTML_SRC.slice(i, j);
+    expect(seg).not.toContain('manualCleanupPurge');
+    expect(seg).toContain("document.getElementById('cfgCacheConfirm')");
+    expect(seg).toContain('confirmTokens');
+  });
   it('E54 · 确认后才调用 purge，并在完成后重新扫描', () => {
-    const i = HTML_SRC.indexOf('window.cfgCacheConfirmOk = ');
+    const i = HTML_SRC.indexOf('window.cfgVideoConfirmOk = ');
+    const end = HTML_SRC.indexOf('/* ===== 视频缓存管理 END ===== */');
     expect(i).toBeGreaterThan(-1);
-    const seg = HTML_SRC.slice(i, i + 1200);
-    expect(seg).toContain('videoCachePurge');
-    expect(seg).toContain('cfgCacheScan()');
+    expect(end).toBeGreaterThan(i);
+    const seg = HTML_SRC.slice(i, end);
+    expect(seg).toContain('manualCleanupPurge');
+    expect(seg).toContain('cfgVideoCacheScan()');
   });
-
   it('E55 · 扫描失败时明确提示，绝不渲染成空目录', () => {
-    const i = HTML_SRC.indexOf('window.cfgCacheScan = ');
+    const i = HTML_SRC.indexOf('window.cfgVideoCacheScan = ');
+    const j = HTML_SRC.indexOf('window.cfgVideoOpenFolder = ');
     expect(i).toBeGreaterThan(-1);
-    const seg = HTML_SRC.slice(i, i + 2000);
+    expect(j).toBeGreaterThan(i);
+    const seg = HTML_SRC.slice(i, j);
     expect(seg).toContain('扫描失败');
-    expect(seg).toContain('__cfgCacheState.groups = null');
+    expect(seg).toContain('__cfgVideoState.groups = null');
   });
-
   it('E56 · scan 结果不含绝对路径（模块行为）', () => {
     const svc = makeSvc();
     const root = svc.getGroupRoot('recorder');
@@ -985,9 +1005,13 @@ describe('E · preload 与设置页 UI 契约', () => {
   });
 
   it('E57 · 渲染层只向主进程提交 token，绝不提交路径', () => {
-    const i = HTML_SRC.indexOf('window.cfgCacheConfirmOk = ');
-    const seg = HTML_SRC.slice(i, i + 1200);
-    expect(seg).toContain('tokens: tokens');
+    const i = HTML_SRC.indexOf('window.cfgVideoConfirmOk = ');
+    const end = HTML_SRC.indexOf('/* ===== 视频缓存管理 END ===== */');
+    expect(i).toBeGreaterThan(-1);
+    const seg = HTML_SRC.slice(i, end);
+    // ★ 只提交扫描阶段发放的一次性 token 数组
+    expect(seg).toContain('manualCleanupPurge(chunk)');
+    expect(seg).toContain('tokens = snap');
     expect(seg).not.toContain('absPath');
     expect(seg).not.toContain('filePath');
   });
@@ -1273,13 +1297,60 @@ function makeUiDom() {
   };
 }
 
+// ---------- 新 UI 契约测试夹具：真实生产 manual-video-cleanup.js ----------
+//   合并后设置页只剩一个「视频缓存管理」分区，且只通过 manualCleanupScan /
+//   manualCleanupOpenFolder / manualCleanupPurge 三个窄接口与主进程通信；
+//   因此渲染层用例的数据源改为**真实生产** manual-video-cleanup 服务
+//   （只管理 saved-videos/ 与 videos/ 两个真实目录）。
+const MANUAL = require(path.join(ROOT, 'electron', 'manual-video-cleanup.js'));
+
+function makeManualUiSvc(o) {
+  const opt = o || {};
+  const base = newCaseDir('manual');
+  const saved = opt.saved || path.join(base, 'saved-videos');
+  const retained = opt.retained || path.join(base, 'videos');
+  fs.mkdirSync(saved, { recursive: true });
+  fs.mkdirSync(retained, { recursive: true });
+  const markers = opt.markers || [];
+  const svc = MANUAL.createManualVideoCleanup({
+    roots: { savedVideos: saved, retainedVideos: retained },
+    listSavedVideoMarkers: opt.listSavedVideoMarkers || function () { return markers; },
+    assessReferences: opt.assessReferences || function () { return { referenced: false, complete: true, error: '' }; },
+    deleteMarker: opt.deleteMarker || function () { return { ok: true }; },
+    openPath: opt.openPath || function () { return Promise.resolve(''); },
+    fs: fs,
+    now: opt.now
+  });
+  return Object.assign(svc, { __saved: saved, __retained: retained, __markers: markers });
+}
+
+/** 在 saved-videos/ 里放一个**带保存标记**的可清理成品 */
+function manualSavedFile(svc, name, content) {
+  const p = writeFileAt(svc.__saved, name, content, 20);
+  const st = fs.statSync(p);
+  svc.__markers.push({
+    key: MANUAL.savedVideoMarkerKey(p),
+    path: path.resolve(p),
+    bytes: st.size,
+    mtimeMs: Math.round(st.mtimeMs),
+    corrupt: false
+  });
+  return p;
+}
+
+/** 在 videos/ 里放一个**带 .meta.json 身份文件**的可清理录屏 */
+function manualRetainedFile(svc, name, content) {
+  const p = writeFileAt(svc.__retained, name, content, 20);
+  fs.writeFileSync(p + MANUAL.SIDECAR_SUFFIX, JSON.stringify({ id: name }));
+  return p;
+}
+
 /** 把 index.html 中真实的「视频缓存管理」脚本块加载进隔离作用域 */
 function loadUiBlock(dom, win) {
   const factory = new Function(
     'document', 'window', 'state', 'toast',
-    // ★ P1-02 增量：额外暴露真实生产 __cfgCacheRenderGroup，供 H-A2 直接调用
-    //   （既有 75 项只使用 getState，行为完全不变）
-    UI_BLOCK + '\nreturn { getState: function () { return __cfgCacheState; }, render: __cfgCacheRenderGroup };'
+    // ★ 合并后 UI 块只暴露 __cfgVideoState / __cfgVideoRenderGroup
+    UI_BLOCK + '\nreturn { getState: function () { return __cfgVideoState; }, render: __cfgVideoRenderGroup };'
   );
   return factory(dom.document, win, win.__state, win.__toast);
 }
@@ -1299,25 +1370,24 @@ function bootUi(svc, opts) {
   let scanCalls = 0;
   const purgeCalls = [];
   win.api = {
-    videoCacheScan: async function () {
+    // ★ 合并后渲染层只调用 manualCleanup* 三个窄接口（不再调用 videoCache*）
+    manualCleanupScan: async function () {
       scanCalls += 1;
       if (typeof opt.scanFn === 'function') return opt.scanFn(scanCalls);
       return svc.scan({});
     },
-    videoCacheOpenFolder: async function (group) {
+    manualCleanupOpenFolder: async function (group) {
       // ★ Q-03 增量：允许注入传输层行为（失败对象 / Promise reject / deferred）。
-      //   默认行为保持原有 { ok: true } 完全不变，既有测试零影响。
+      //   默认行为保持 { ok: true } 不变。
       if (typeof opt.openFolderFn === 'function') return opt.openFolderFn(group);
-      return { ok: true };
+      return { ok: true, group: String(group || ''), invalidatedTokens: 0 };
     },
-    videoCachePurge: async function (payload) {
-      purgeCalls.push({
-        tokens: payload && Array.isArray(payload.tokens) ? payload.tokens.slice() : [],
-        protectPath: payload ? payload.protectPath : ''
-      });
+    manualCleanupPurge: async function (tokens) {
+      const list = Array.isArray(tokens) ? tokens.slice() : [];
+      purgeCalls.push({ tokens: list });
       // ★ Q-02 增量：允许注入传输层行为（deferred / reject）。
       //   默认行为保持原有 stub 完全不变，既有测试零影响。
-      if (typeof opt.purgeFn === 'function') return opt.purgeFn(payload);
+      if (typeof opt.purgeFn === 'function') return opt.purgeFn(list);
       return { ok: true, removedCount: 0, skippedCount: 0, failedCount: 0, bytesFreed: 0, items: [] };
     }
   };
@@ -1341,88 +1411,77 @@ describe('G · 二次确认与 token 批次一致性（P2-04）', () => {
   const SCAN_INVALIDATE_TOAST = '扫描结果已更新，原清理确认已失效，请重新确认。';
 
   it('G-A1 · 打开确认时固定 token 快照（快照与当时 token 完全一致）', async () => {
-    const svc = makeSvc();
-    const root = svc.getGroupRoot('recorder');
-    oldFile(root, 'abcdef12.webm', 'video');
+    const svc = makeManualUiSvc();
+    manualRetainedFile(svc, 'abcdef12.webm', 'video');
     const ui = bootUi(svc);
-    await ui.win.cfgCacheScan();
+    await ui.win.cfgVideoCacheScan();
     const st = ui.getState();
     expect(st.scanned).toBe(true);
-    expect(st.tokens.recorder.length).toBe(1);
-    expect(ui.win.cfgCacheClean('recorder')).toBe(true);
+    expect(st.tokens.retainedVideos.length).toBe(1);
+    expect(ui.win.cfgVideoCleanAskConfirm()).toBe(true);
     expect(st.confirmValid).toBe(true);
-    expect(st.confirmGroup).toBe('recorder');
     expect(st.confirmCount).toBe(1);
     expect(Array.isArray(st.confirmTokens)).toBe(true);
-    expect(st.confirmTokens).toEqual(st.tokens.recorder);
-    // 快照必须是独立副本，不得引用全局 tokens 数组
-    expect(st.confirmTokens).not.toBe(st.tokens.recorder);
-    st.confirmTokens.push('MUTATED');
-    expect(st.tokens.recorder.length).toBe(1);
-    // 文案展示数量必须与快照一致
+    expect(st.confirmTokens).toEqual(st.tokens.retainedVideos);
+    // ★ 快照必须是独立副本（不是同一个数组引用）
+    expect(st.confirmTokens).not.toBe(st.tokens.retainedVideos);
+    expect(st.tokens.retainedVideos.length).toBe(1);
     expect(ui.text('cfgCacheConfirmText')).toContain('文件数量：1 个');
     expect(ui.display('cfgCacheConfirm')).toBe('block');
   });
-
   it('G-A2 · 重新扫描后旧确认失效，旧确认动作不得提交', async () => {
-    const svc = makeSvc();
-    const root = svc.getGroupRoot('recorder');
-    oldFile(root, 'abcdef12.webm', 'video');
+    const svc = makeManualUiSvc();
+    manualRetainedFile(svc, 'abcdef12.webm', 'video');
     const ui = bootUi(svc);
-    await ui.win.cfgCacheScan();
-    expect(ui.win.cfgCacheClean('recorder')).toBe(true);
+    await ui.win.cfgVideoCacheScan();
+    expect(ui.win.cfgVideoCleanAskConfirm()).toBe(true);
     expect(ui.getState().confirmValid).toBe(true);
     expect(ui.display('cfgCacheConfirm')).toBe('block');
-    // 新增文件后重新扫描（拿到 2 个全新 token）
-    oldFile(root, 'bbbbbbbb.webm', 'video');
-    await ui.win.cfgCacheScan();
+
+    manualRetainedFile(svc, 'bbbbbbbb.webm', 'video');
+    await ui.win.cfgVideoCacheScan();
     const st = ui.getState();
-    expect(st.tokens.recorder.length).toBe(2);
+    expect(st.tokens.retainedVideos.length).toBe(2);
     expect(st.confirmValid).toBe(false);
-    expect(st.confirmGroup).toBe('');
     expect(st.confirmTokens).toEqual([]);
     expect(st.confirmCount).toBe(0);
     expect(st.confirmBytes).toBe(0);
     expect(ui.display('cfgCacheConfirm')).toBe('none');
-    // 旧确认动作不得调用 purge
-    const r = await ui.win.cfgCacheConfirmOk();
+    const r = await ui.win.cfgVideoConfirmOk();
     expect(r).toBe(false);
     expect(ui.purgeCalls.length).toBe(0);
   });
-
   it('G-A3 · 确认只提交打开时的快照，不使用全局最新 tokens', async () => {
-    const svc = makeSvc();
-    const root = svc.getGroupRoot('recorder');
-    oldFile(root, 'abcdef12.webm', 'video');
-    oldFile(root, 'bbbbbbbb.webm', 'video');
+    const svc = makeManualUiSvc();
+    manualRetainedFile(svc, 'abcdef12.webm', 'video');
+    manualRetainedFile(svc, 'bbbbbbbb.webm', 'video');
     const ui = bootUi(svc);
-    await ui.win.cfgCacheScan();
+    await ui.win.cfgVideoCacheScan();
     const st = ui.getState();
-    const snap = st.tokens.recorder.slice();
+    const snap = st.tokens.retainedVideos.slice();
     expect(snap.length).toBe(2);
-    expect(ui.win.cfgCacheClean('recorder')).toBe(true);
+    expect(ui.win.cfgVideoCleanAskConfirm()).toBe(true);
     expect(st.confirmTokens).toEqual(snap);
-    // 人为把全局 tokens 换成另一组 token（模拟被换批）
-    st.tokens.recorder = ['fake-token-1', 'fake-token-2'];
-    await ui.win.cfgCacheConfirmOk();
+
+    // ★ 打开确认后再往全局 tokens 里塞入伪造 token：提交必须只用打开时的快照
+    st.tokens.retainedVideos.push('fake-token-1', 'fake-token-2');
+    await ui.win.cfgVideoConfirmOk();
     expect(ui.purgeCalls.length).toBe(1);
     const submitted = ui.purgeCalls[0].tokens;
     expect(submitted).toEqual(snap);
     expect(submitted).not.toContain('fake-token-1');
     expect(submitted).not.toContain('fake-token-2');
   });
-
   it('G-A4 · 确认文案数量与实际提交数量、token 身份完全一致', async () => {
-    const svc = makeSvc();
-    const root = svc.getGroupRoot('recorder');
-    oldFile(root, 'aaaaaaaa.webm', 'video');
-    oldFile(root, 'bbbbbbbb.webm', 'video');
-    oldFile(root, 'cccccccc.webm', 'video');
+    const svc = makeManualUiSvc();
+    manualRetainedFile(svc, 'aaaaaaaa.webm', 'video');
+    manualRetainedFile(svc, 'bbbbbbbb.webm', 'video');
+    manualRetainedFile(svc, 'cccccccc.webm', 'video');
     const ui = bootUi(svc);
-    await ui.win.cfgCacheScan();
+    await ui.win.cfgVideoCacheScan();
     const st = ui.getState();
-    expect(st.tokens.recorder.length).toBe(3);
-    expect(ui.win.cfgCacheClean('recorder')).toBe(true);
+    expect(st.tokens.retainedVideos.length).toBe(3);
+    expect(ui.win.cfgVideoCleanAskConfirm()).toBe(true);
     const snap = st.confirmTokens.slice();
     const m = ui.text('cfgCacheConfirmText').match(/文件数量：(\d+) 个/);
     expect(m).not.toBeNull();
@@ -1430,211 +1489,180 @@ describe('G · 二次确认与 token 批次一致性（P2-04）', () => {
     expect(shown).toBe(3);
     expect(shown).toBe(st.confirmCount);
     expect(shown).toBe(snap.length);
-    await ui.win.cfgCacheConfirmOk();
+    await ui.win.cfgVideoConfirmOk();
     expect(ui.purgeCalls.length).toBe(1);
     const submitted = ui.purgeCalls[0].tokens;
     expect(submitted.length).toBe(shown);
-    // 身份集合完全一致（顺序无关），不得只比较数量
     expect(submitted.slice().sort()).toEqual(snap.slice().sort());
     expect(new Set(submitted).size).toBe(submitted.length);
     expect(submitted).toEqual(snap);
   });
-
   it('G-A5 · 取消确认清空全部快照字段且绝不调用 purge', async () => {
-    const svc = makeSvc();
-    const root = svc.getGroupRoot('recorder');
-    oldFile(root, 'abcdef12.webm', 'video');
+    const svc = makeManualUiSvc();
+    manualRetainedFile(svc, 'abcdef12.webm', 'video');
     const ui = bootUi(svc);
-    await ui.win.cfgCacheScan();
-    expect(ui.win.cfgCacheClean('recorder')).toBe(true);
+    await ui.win.cfgVideoCacheScan();
+    expect(ui.win.cfgVideoCleanAskConfirm()).toBe(true);
     const st = ui.getState();
     expect(st.confirmValid).toBe(true);
-    expect(ui.win.cfgCacheConfirmCancel()).toBe(false);
+    expect(ui.win.cfgVideoConfirmCancel()).toBe(false);
     expect(ui.display('cfgCacheConfirm')).toBe('none');
     expect(st.confirmValid).toBe(false);
-    expect(st.confirmGroup).toBe('');
     expect(st.confirmTokens).toEqual([]);
     expect(st.confirmCount).toBe(0);
     expect(st.confirmBytes).toBe(0);
     expect(ui.text('cfgCacheConfirmText')).toBe('');
     expect(ui.purgeCalls.length).toBe(0);
-    // 取消后执行确认也必须被拒绝
-    expect(await ui.win.cfgCacheConfirmOk()).toBe(false);
+    // 取消后确认快照已失效：即使再点「确认清理」也不提交
+    expect(await ui.win.cfgVideoConfirmOk()).toBe(false);
     expect(ui.purgeCalls.length).toBe(0);
   });
-
   it('G-A6 · 连续两次确认最多只提交一次（防重入）', async () => {
-    const svc = makeSvc();
-    const root = svc.getGroupRoot('recorder');
-    oldFile(root, 'abcdef12.webm', 'video');
+    const svc = makeManualUiSvc();
+    manualRetainedFile(svc, 'abcdef12.webm', 'video');
     const ui = bootUi(svc);
-    await ui.win.cfgCacheScan();
-    expect(ui.win.cfgCacheClean('recorder')).toBe(true);
-    const results = await Promise.all([ui.win.cfgCacheConfirmOk(), ui.win.cfgCacheConfirmOk()]);
+    await ui.win.cfgVideoCacheScan();
+    expect(ui.win.cfgVideoCleanAskConfirm()).toBe(true);
+    const results = await Promise.all([ui.win.cfgVideoConfirmOk(), ui.win.cfgVideoConfirmOk()]);
     expect(ui.purgeCalls.length).toBe(1);
     expect(results.filter((x) => x !== false).length).toBe(1);
     expect(ui.getState().confirmValid).toBe(false);
     expect(ui.getState().confirmTokens).toEqual([]);
   });
-
   it('G-A7 · 扫描失败同样废弃旧确认，旧确认不得调用 purge', async () => {
-    const svc = makeSvc();
-    const root = svc.getGroupRoot('recorder');
-    oldFile(root, 'abcdef12.webm', 'video');
+    const svc = makeManualUiSvc();
+    manualRetainedFile(svc, 'abcdef12.webm', 'video');
     let mode = 'ok';
     const ui = bootUi(svc, {
-      scanFn: async function () {
+      scanFn: function () {
         if (mode === 'ok') return svc.scan({});
-        // 全局扫描失败（与主进程兜底返回形状一致）
         return { ok: false, error: 'ROKIT_LIST_INTERNAL_ASSETS_FAILED', groups: null };
       }
     });
-    await ui.win.cfgCacheScan();
-    expect(ui.win.cfgCacheClean('recorder')).toBe(true);
+    await ui.win.cfgVideoCacheScan();
+    expect(ui.win.cfgVideoCleanAskConfirm()).toBe(true);
     expect(ui.getState().confirmValid).toBe(true);
+
     mode = 'fail';
-    await ui.win.cfgCacheScan();
+    await ui.win.cfgVideoCacheScan();
     const st = ui.getState();
     expect(st.confirmValid).toBe(false);
-    expect(st.confirmGroup).toBe('');
     expect(st.confirmTokens).toEqual([]);
     expect(st.confirmCount).toBe(0);
     expect(ui.display('cfgCacheConfirm')).toBe('none');
-    expect(await ui.win.cfgCacheConfirmOk()).toBe(false);
+    expect(await ui.win.cfgVideoConfirmOk()).toBe(false);
     expect(ui.purgeCalls.length).toBe(0);
   });
-
   it('G-A8 · 清理完成后自动重新扫描，且必须重新确认才能再次清理', async () => {
-    const svc = makeSvc();
-    const root = svc.getGroupRoot('recorder');
-    oldFile(root, 'abcdef12.webm', 'video');
+    const svc = makeManualUiSvc();
+    manualRetainedFile(svc, 'abcdef12.webm', 'video');
     const ui = bootUi(svc);
-    await ui.win.cfgCacheScan();
-    expect(ui.win.cfgCacheClean('recorder')).toBe(true);
+    await ui.win.cfgVideoCacheScan();
+    expect(ui.win.cfgVideoCleanAskConfirm()).toBe(true);
     const scansBefore = ui.scanCalls();
-    await ui.win.cfgCacheConfirmOk();
+    await ui.win.cfgVideoConfirmOk();
     expect(ui.purgeCalls.length).toBe(1);
-    // 清理完成后必须自动重新扫描
+    // ★ 清理完成后必须自动重新扫描（token 已一次性消费）
     expect(ui.scanCalls()).toBe(scansBefore + 1);
-    // 原确认快照已被消费
     expect(ui.getState().confirmValid).toBe(false);
     expect(ui.getState().confirmTokens).toEqual([]);
-    // 重新扫描后必须重新打开确认才能再次清理
-    expect(await ui.win.cfgCacheConfirmOk()).toBe(false);
+    // ★ 未重新确认就再次点「确认清理」绝不提交
+    expect(await ui.win.cfgVideoConfirmOk()).toBe(false);
     expect(ui.purgeCalls.length).toBe(1);
   });
-
   it('G-A9 · 打开文件夹期间旧确认立即失效，确认动作不得提交', async () => {
-    const svc = makeSvc();
-    const root = svc.getGroupRoot('recorder');
-    oldFile(root, 'abcdef12.webm', 'video');
+    const svc = makeManualUiSvc();
+    manualRetainedFile(svc, 'abcdef12.webm', 'video');
     const ui = bootUi(svc);
-
-    // ── 先建立有效确认快照 ──
-    await ui.win.cfgCacheScan();
-    expect(ui.win.cfgCacheClean('recorder')).toBe(true);
+    await ui.win.cfgVideoCacheScan();
+    expect(ui.win.cfgVideoCleanAskConfirm()).toBe(true);
     const st = ui.getState();
     expect(st.confirmValid).toBe(true);
     expect(st.confirmTokens.length).toBeGreaterThan(0);
     expect(ui.display('cfgCacheConfirm')).toBe('block');
 
-    // ── 局部 deferred：让 openFolder 保持 pending，制造「打开文件夹」与「旧确认」竞态窗口 ──
-    //    仅覆盖本用例内的 videoCacheOpenFolder stub，不改动 bootUi / makeUiDom / loadUiBlock
+    // ★ 打开文件夹的 IPC 挂起：确认必须在 await 之前同步失效
     let resolveOpen = null;
     const openPending = new Promise((res) => { resolveOpen = res; });
-    ui.win.api.videoCacheOpenFolder = async function () { return openPending; };
+    ui.win.api.manualCleanupOpenFolder = async function () { return openPending; };
 
-    // 调用但不 await：cfgCacheOpenFolder 会同步执行到 await 之前，失效必须已经发生
-    const openPromise = ui.win.cfgCacheOpenFolder('recorder');
-
-    // ── 旧确认快照必须已失效 ──
+    const openPromise = ui.win.cfgVideoOpenFolder('retainedVideos');
     expect(st.confirmValid).toBe(false);
-    expect(st.confirmGroup).toBe('');
     expect(st.confirmTokens).toEqual([]);
     expect(st.confirmCount).toBe(0);
     expect(st.confirmBytes).toBe(0);
     expect(ui.display('cfgCacheConfirm')).toBe('none');
-    // 打开文件夹本身不得产生任何提示，尤其不得误显示「扫描失效」提示
     expect(ui.toasts.length).toBe(0);
 
-    // ── 竞态窗口内确认必须被拒绝，且绝不得提交 purge ──
-    expect(await ui.win.cfgCacheConfirmOk()).toBe(false);
+    expect(await ui.win.cfgVideoConfirmOk()).toBe(false);
     expect(ui.purgeCalls.length).toBe(0);
-    // 确认被拒绝时的既有提示允许存在，但绝不能是「扫描失效」提示
     expect(ui.toasts).not.toContain(SCAN_INVALIDATE_TOAST);
 
-    // ── resolve 并等待 openFolder 内部自动重扫完成，避免悬挂 ──
-    resolveOpen({ ok: true });
+    resolveOpen({ ok: true, group: 'retainedVideos', invalidatedTokens: 1 });
     await openPromise;
     expect(ui.purgeCalls.length).toBe(0);
     expect(ui.toasts).not.toContain(SCAN_INVALIDATE_TOAST);
   });
-
   it('G-A10 · 扫描废弃有效确认时恰好提示一次；首次扫描/取消/自动重扫/打开文件夹均不提示', async () => {
-    const svc = makeSvc();
-    const root = svc.getGroupRoot('recorder');
-    oldFile(root, 'abcdef12.webm', 'video');
+    // ① 首次扫描：没有有效确认 ⇒ 不提示
+    const ui0 = bootUi(makeManualUiSvc());
+    expect(ui0.toasts.length).toBe(0);
+    await ui0.win.cfgVideoCacheScan();
+    expect(ui0.toasts.length).toBe(0);
+    expect(ui0.toasts).not.toContain(SCAN_INVALIDATE_TOAST);
 
-    // ── 负向：首次扫描不提示 ──
-    {
-      const ui = bootUi(svc);
-      expect(ui.toasts.length).toBe(0);
-      await ui.win.cfgCacheScan();
-      expect(ui.toasts.length).toBe(0);
-      expect(ui.toasts).not.toContain(SCAN_INVALIDATE_TOAST);
-    }
-
-    // ── 正向：有效确认被新扫描废弃 → 恰好提示一次，文案严格匹配 ──
+    // ② 打开确认本身不提示；再次扫描废弃有效确认 ⇒ 恰好提示一次
+    const svc = makeManualUiSvc();
+    manualRetainedFile(svc, 'abcdef12.webm', 'video');
     const ui = bootUi(svc);
-    await ui.win.cfgCacheScan();
+    await ui.win.cfgVideoCacheScan();
     expect(ui.toasts.length).toBe(0);
-    expect(ui.win.cfgCacheClean('recorder')).toBe(true);
+    expect(ui.win.cfgVideoCleanAskConfirm()).toBe(true);
     expect(ui.getState().confirmValid).toBe(true);
-    expect(ui.toasts.length).toBe(0);            // 打开确认弹窗本身不提示
-
-    await ui.win.cfgCacheScan();
+    expect(ui.toasts.length).toBe(0);
+    await ui.win.cfgVideoCacheScan();
     expect(ui.getState().confirmValid).toBe(false);
     expect(ui.getState().confirmTokens).toEqual([]);
-    expect(ui.toasts.length).toBe(1);             // 恰好一次：不多不少
+    expect(ui.toasts.length).toBe(1);
     expect(ui.toasts[0]).toBe(SCAN_INVALIDATE_TOAST);
 
-    // ── 负向：用户主动取消确认不提示 ──
-    {
-      const ui2 = bootUi(svc);
-      await ui2.win.cfgCacheScan();
-      expect(ui2.win.cfgCacheClean('recorder')).toBe(true);
-      expect(ui2.getState().confirmValid).toBe(true);
-      expect(ui2.win.cfgCacheConfirmCancel()).toBe(false);
-      expect(ui2.getState().confirmValid).toBe(false);
-      expect(ui2.toasts.length).toBe(0);
-      expect(ui2.toasts).not.toContain(SCAN_INVALIDATE_TOAST);
-    }
+    // ③ 取消确认 ⇒ 不提示
+    const svc2 = makeManualUiSvc();
+    manualRetainedFile(svc2, 'abcdef12.webm', 'video');
+    const ui2 = bootUi(svc2);
+    await ui2.win.cfgVideoCacheScan();
+    expect(ui2.win.cfgVideoCleanAskConfirm()).toBe(true);
+    expect(ui2.getState().confirmValid).toBe(true);
+    expect(ui2.win.cfgVideoConfirmCancel()).toBe(false);
+    expect(ui2.getState().confirmValid).toBe(false);
+    expect(ui2.toasts.length).toBe(0);
+    expect(ui2.toasts).not.toContain(SCAN_INVALIDATE_TOAST);
 
-    // ── 负向：清理完成后的自动重扫不提示 ──
-    {
-      const ui3 = bootUi(svc);
-      await ui3.win.cfgCacheScan();
-      expect(ui3.win.cfgCacheClean('recorder')).toBe(true);
-      expect(ui3.toasts.length).toBe(0);
-      const r = await ui3.win.cfgCacheConfirmOk();
-      expect(r).toBeTruthy();
-      expect(ui3.purgeCalls.length).toBe(1);
-      expect(ui3.getState().confirmValid).toBe(false);
-      expect(ui3.toasts.length).toBe(0);          // 自动重扫不得提示
-      expect(ui3.toasts).not.toContain(SCAN_INVALIDATE_TOAST);
-    }
+    // ④ 清理完成后的自动重扫 ⇒ 不提示
+    const svc3 = makeManualUiSvc();
+    manualRetainedFile(svc3, 'abcdef12.webm', 'video');
+    const ui3 = bootUi(svc3);
+    await ui3.win.cfgVideoCacheScan();
+    expect(ui3.win.cfgVideoCleanAskConfirm()).toBe(true);
+    expect(ui3.toasts.length).toBe(0);
+    const r = await ui3.win.cfgVideoConfirmOk();
+    expect(r).toBeTruthy();
+    expect(ui3.purgeCalls.length).toBe(1);
+    expect(ui3.getState().confirmValid).toBe(false);
+    expect(ui3.toasts.length).toBe(0);
+    expect(ui3.toasts).not.toContain(SCAN_INVALIDATE_TOAST);
 
-    // ── 负向：打开文件夹导致确认失效不提示 ──
-    {
-      const ui4 = bootUi(svc);
-      await ui4.win.cfgCacheScan();
-      expect(ui4.win.cfgCacheClean('recorder')).toBe(true);
-      expect(ui4.getState().confirmValid).toBe(true);
-      await ui4.win.cfgCacheOpenFolder('recorder');
-      expect(ui4.getState().confirmValid).toBe(false);
-      expect(ui4.toasts.length).toBe(0);
-      expect(ui4.toasts).not.toContain(SCAN_INVALIDATE_TOAST);
-    }
+    // ⑤ 打开文件夹 ⇒ 不提示
+    const svc4 = makeManualUiSvc();
+    manualRetainedFile(svc4, 'abcdef12.webm', 'video');
+    const ui4 = bootUi(svc4);
+    await ui4.win.cfgVideoCacheScan();
+    expect(ui4.win.cfgVideoCleanAskConfirm()).toBe(true);
+    expect(ui4.getState().confirmValid).toBe(true);
+    await ui4.win.cfgVideoOpenFolder('retainedVideos');
+    expect(ui4.getState().confirmValid).toBe(false);
+    expect(ui4.toasts.length).toBe(0);
+    expect(ui4.toasts).not.toContain(SCAN_INVALIDATE_TOAST);
   });
 });
 
@@ -1649,134 +1677,128 @@ describe('G · 二次确认与 token 批次一致性（P2-04）', () => {
 describe('H · P1-02 部分失败保留正常组', () => {
 
   it('H-A1 · 真实生产 svc 部分失败时保留正常组数据、token 与可清理能力', async () => {
-    // ── 真实生产路径：assessFinalVideo 抛 ROKIT_STORE_UNAVAILABLE
-    //    ⇒ 生产 scanFinal 命中 thrown.code === STORE_UNAVAILABLE_CODE 分支
-    const svc = makeSvc({
-      assessFinalVideo: function () {
-        const e = new Error('store-unavailable');
-        e.code = 'ROKIT_STORE_UNAVAILABLE';
-        throw e;
-      }
+    // ★ 真实生产 manual-video-cleanup：标记来源抛错 ⇒ savedVideos 整组禁止删除（fail-closed），
+    //   retainedVideos 组完全正常 ⇒ 整体 ok:false 但 groups 可用（部分失败）
+    const svc = makeManualUiSvc({
+      listSavedVideoMarkers: function () { throw new Error('store-unavailable'); }
     });
-    oldFile(svc.getGroupRoot('recorder'), 'abcdef12.webm', 'video');
-    oldFile(svc.getGroupRoot('final'), 'final-abc.mp4', 'video');
+    manualRetainedFile(svc, 'abcdef12.webm', 'video');
 
-    // ── 真实生产 svc.scan({})：顶层 ok=false，但 groups 完整 ──
     const raw = svc.scan({});
     expect(raw.ok).toBe(false);
     expect(raw.groups).toBeTruthy();
-    expect(raw.groups.recorder).toBeTruthy();
-    expect(raw.groups.final).toBeTruthy();
-    expect(raw.groups.recorder.error).toBe('');
-    expect(raw.groups.recorder.blocked).toBe(false);
-    expect(raw.groups.recorder.eligibleCount).toBeGreaterThan(0);
-    expect(raw.groups.final.blocked).toBe(true);
-    expect(raw.groups.final.blockedReason).toBe('store-unavailable');
-    expect(raw.groups.final.error).toBe('store-unavailable');
+    expect(raw.groups.savedVideos).toBeTruthy();
+    expect(raw.groups.retainedVideos).toBeTruthy();
+    expect(raw.groups.retainedVideos.error).toBe('');
+    expect(raw.groups.retainedVideos.blocked).toBe(false);
+    expect(raw.groups.retainedVideos.eligibleCount).toBeGreaterThan(0);
+    expect(raw.groups.savedVideos.blocked).toBe(true);
+    expect(raw.groups.savedVideos.blockedReason).toBe('marker-enumeration-failed');
 
-    // ── 真实生产 Renderer：bootUi 的 videoCacheScan 返回真实 svc.scan({}) ──
     const ui = bootUi(svc);
-    await ui.win.cfgCacheScan();
+    await ui.win.cfgVideoCacheScan();
     const st = ui.getState();
-
-    // ── 不得丢弃 groups，也不得整体判定为失败 ──
     expect(st.scanned).toBe(true);
     expect(st.groups).not.toBe(null);
-    expect(st.groups.recorder).toBeTruthy();
-    expect(st.groups.recorder.error).toBe('');
-    expect(st.groups.recorder.eligibleCount).toBeGreaterThan(0);
-    expect(st.tokens.recorder.length).toBeGreaterThan(0);
+    expect(st.groups.retainedVideos).toBeTruthy();
+    expect(st.groups.retainedVideos.error).toBe('');
+    expect(st.groups.retainedVideos.eligibleCount).toBeGreaterThan(0);
+    expect(st.tokens.retainedVideos.length).toBeGreaterThan(0);
+    // ★ 整组禁止删除的分组绝不发 token
+    expect(st.tokens.savedVideos).toEqual([]);
 
-    // ── 页面呈现：正常组统计可见；失败组显示 blocked 真实原因；绝不出现「未知错误」 ──
     const status = ui.text('cfgCacheScanStatus');
     expect(status).not.toBe('扫描失败');
     expect(status).toContain('部分完成');
-    expect(ui.text('cfgCacheRecorderStat')).toContain('待清理');
-    expect(ui.text('cfgCacheFinalStat')).not.toContain('扫描失败');
-    expect(ui.text('cfgCacheFinalReasons')).toContain('整组禁止删除');
-    expect(ui.text('cfgCacheFinalReasons')).toContain('数据库未就绪');
+    expect(ui.text('cfgCacheRetainedStat')).toContain('待清理');
+    expect(ui.text('cfgCacheSavedStat')).not.toContain('扫描失败');
+    expect(ui.text('cfgCacheSavedReasons')).toContain('整组禁止删除');
+    expect(ui.text('cfgCacheSavedReasons')).toContain('标记读取失败');
     const result = ui.text('cfgCacheResult');
-    expect(result).toContain('store-unavailable');
-    expect(result).toContain('数据库未就绪');
+    expect(result).toContain('marker-enumeration-failed');
+    expect(result).toContain('标记读取失败');
     expect(result).not.toContain('未知错误');
 
-    // ── 正常组仍可清理：必须走既有 token 快照 + 二次确认机制，绝不绕过确认 ──
-    expect(ui.win.cfgCacheClean('recorder')).toBe(true);
+    // ★ 正常组仍可清理：确认快照只包含正常组的 token
+    expect(ui.win.cfgVideoCleanAskConfirm()).toBe(true);
     expect(st.confirmValid).toBe(true);
-    expect(st.confirmCount).toBe(st.tokens.recorder.length);
-    expect(st.confirmTokens).toEqual(st.tokens.recorder);
+    expect(st.confirmCount).toBe(st.tokens.retainedVideos.length);
+    expect(st.confirmTokens).toEqual(st.tokens.retainedVideos);
     expect(ui.purgeCalls.length).toBe(0);              // 打开确认绝不直接 purge
     expect(ui.display('cfgCacheConfirm')).toBe('block');
-    const recTokens = st.tokens.recorder.slice();
+    const retainedTokens = st.tokens.retainedVideos.slice();
 
-    // ── blocked 组不得被清理，也不得发起 purge ──
-    expect(ui.win.cfgCacheClean('final')).toBe(false);
-    expect(ui.purgeCalls.length).toBe(0);
-    expect(ui.toasts.join('|')).toContain('禁止删除');
-
-    // ── 确认提交只提交 recorder 的 token，绝不含 blocked 组 ──
-    await ui.win.cfgCacheConfirmOk();
+    await ui.win.cfgVideoConfirmOk();
     expect(ui.purgeCalls.length).toBe(1);
-    expect(ui.purgeCalls[0].tokens).toEqual(recTokens);
-  });
+    expect(ui.purgeCalls[0].tokens).toEqual(retainedTokens);
 
+    // ★ 没有任何可清理项（唯一分组整组禁止删除）⇒ 清理入口必须拒绝，绝不触发 purge
+    const svc2 = makeManualUiSvc({
+      listSavedVideoMarkers: function () { throw new Error('store-unavailable'); }
+    });
+    const ui2 = bootUi(svc2);
+    await ui2.win.cfgVideoCacheScan();
+    expect(ui2.win.cfgVideoCleanAskConfirm()).toBe(false);
+    expect(ui2.purgeCalls.length).toBe(0);
+    expect(ui2.text('cfgCacheResult')).toContain('禁止删除');
+    expect(ui2.display('cfgCacheConfirm')).toBe('none');
+  });
   it('H-A2 · blocked 与 error 并存时显示 blocked 真实原因，绝不显示「无法读取该目录」', async () => {
-    const svc = makeSvc();
+    const svc = makeManualUiSvc();
     const ui = bootUi(svc);
     const st = ui.getState();
-
-    // 生产层等价形状：blocked=true 且 error='store-unavailable'（二者必然并存）
-    st.scanned = true;
+    // ★ 与生产层完全一致的形状：blocked 与 error 同时存在
     st.groups = {
-      recorder: {
-        group: 'recorder', root: 'recorder', exists: true,
-        blocked: true, blockedReason: 'store-unavailable', error: 'store-unavailable',
-        totalCount: 2, totalBytes: 200, eligibleCount: 0, eligibleBytes: 0,
-        protectedCount: 2, protectedBytes: 200, orphanSidecarCount: 0, items: []
+      savedVideos: {
+        group: 'savedVideos', ok: false, root: null, exists: true,
+        blocked: true, blockedReason: 'marker-store-unavailable',
+        error: 'marker-store-unavailable:deleteMarker 未注入',
+        totalCount: 2, totalBytes: 20, eligibleCount: 0, eligibleBytes: 0,
+        protectedCount: 2, protectedBytes: 20, sidecarCount: 0, orphanSidecarCount: 0,
+        items: []
       },
-      final: null
+      retainedVideos: null
     };
-    st.tokens = { recorder: [], final: [] };
-
-    // ── 调用真实生产 __cfgCacheRenderGroup ──
-    ui.render('recorder');
-    const stat = ui.text('cfgCacheRecorderStat');
-    const reasons = ui.text('cfgCacheRecorderReasons');
+    st.tokens = { savedVideos: [], retainedVideos: [] };
+    st.scanned = true;
+    ui.render('savedVideos');
+    const stat = ui.text('cfgCacheSavedStat');
+    const reasons = ui.text('cfgCacheSavedReasons');
     expect(stat).not.toContain('扫描失败');
     expect(stat).not.toContain('无法读取该目录');
     expect(reasons).toContain('整组禁止删除');
-    expect(reasons).toContain('数据库未就绪');
+    expect(reasons).toContain('标记存储不可用');
     expect(reasons).not.toContain('无法读取该目录');
 
-    // ── blocked 组不得产生可清理 token，也不得触发 purge ──
-    expect(ui.win.cfgCacheClean('recorder')).toBe(false);
+    // ★ 整组禁止删除 ⇒ 清理入口绝不产生可清理 token，也绝不触发 purge
+    expect(ui.win.cfgVideoCleanAskConfirm()).toBe(false);
     expect(ui.purgeCalls.length).toBe(0);
-    expect(ui.toasts.join('|')).toContain('禁止删除');
+    expect(ui.text('cfgCacheResult')).toContain('禁止删除');
     expect(ui.toasts.join('|')).not.toContain('扫描失败');
   });
-
   it('H-A3 · groups:null 的主进程兜底响应仍走整体失败路径，绝不被当成部分失败', async () => {
-    const svc = makeSvc();
+    const svc = makeManualUiSvc();
     const ui = bootUi(svc, {
-      // 与 electron/main.js:5678 的兜底返回形状完全一致
+      // 与 electron/main.js 的兜底返回形状完全一致
       scanFn: async function () { return { ok: false, error: 'X', groups: null }; }
     });
-    await ui.win.cfgCacheScan();
+    const r = await ui.win.cfgVideoCacheScan();
+    expect(r).toBe(null);
     const st = ui.getState();
 
     // ── 整体失败路径：scanned=false、groups=null、两组 token 清空 ──
     expect(st.scanned).toBe(false);
     expect(st.groups).toBe(null);
-    expect(st.tokens.recorder).toEqual([]);
-    expect(st.tokens.final).toEqual([]);
+    expect(st.tokens.savedVideos).toEqual([]);
+    expect(st.tokens.retainedVideos).toEqual([]);
     expect(ui.text('cfgCacheScanStatus')).toBe('扫描失败');
     const result = ui.text('cfgCacheResult');
     expect(result).toContain('X');
     expect(result).not.toContain('部分完成');
     expect(result).not.toContain('未知错误');
 
-    // ── 不得被识别为部分失败 ⇒ 不得保留任何分组数据，也不得发起 purge ──
-    expect(ui.win.cfgCacheClean('recorder')).toBe(false);
+    // ── 整体失败后不得进入确认，更不得触发 purge ──
+    expect(ui.win.cfgVideoCleanAskConfirm()).toBe(false);
     expect(ui.purgeCalls.length).toBe(0);
   });
 });
@@ -2000,7 +2022,7 @@ describe('J · Q-02 扫描请求合并补偿 与 Q-03 打开目录后旧状态�
   }
 
   it('Q02-A · 扫描期间的多个请求合并为一次补偿扫描，且绝不并发发起第二个 IPC scan', async () => {
-    const svc = makeSvc();
+    const svc = makeManualUiSvc();
     const gate = deferred();
     const order = [];
     let inFlight = 0;
@@ -2011,10 +2033,10 @@ describe('J · Q-02 扫描请求合并补偿 与 Q-03 打开目录后旧状态�
         inFlight += 1;
         maxInFlight = Math.max(maxInFlight, inFlight);
         if (n === 1) {
-          return gate.promise.then(function (v) {
+          return gate.promise.then(function () {
             inFlight -= 1;
             order.push('scan1:end');
-            return v;
+            return svc.scan({});
           });
         }
         inFlight -= 1;
@@ -2022,162 +2044,142 @@ describe('J · Q-02 扫描请求合并补偿 与 Q-03 打开目录后旧状态�
         return svc.scan({});
       }
     });
-
-    const p1 = ui.win.cfgCacheScan();
+    const p1 = ui.win.cfgVideoCacheScan();
     await waitFor(function () { return ui.scanCalls() === 1; }, '第一次扫描进入');
     const st = ui.getState();
     expect(st.busy).toBe(true);
     expect(st.pendingScan).toBe(false);
 
-    // busy 期间到达 3 个扫描请求
-    expect(await ui.win.cfgCacheScan()).toBe(null);
-    expect(await ui.win.cfgCacheScan()).toBe(null);
-    expect(await ui.win.cfgCacheScan()).toBe(null);
-
-    // ★ 请求不得被静默丢弃：登记为 pending
+    // ★ busy 期间到达的请求合并为一次补偿扫描，绝不并发发起第二个 IPC scan
+    expect(await ui.win.cfgVideoCacheScan()).toBe(null);
+    expect(await ui.win.cfgVideoCacheScan()).toBe(null);
+    expect(await ui.win.cfgVideoCacheScan()).toBe(null);
     expect(st.pendingScan).toBe(true);
-    // ★ 绝不并发发起第二个 IPC scan
     expect(ui.scanCalls()).toBe(1);
     expect(maxInFlight).toBe(1);
 
-    gate.resolve(svc.scan({}));
+    gate.resolve();
     await p1;
     await waitFor(function () { return ui.scanCalls() === 2; }, '补偿扫描执行');
-
-    // ★ 多个请求只补偿执行一次
     expect(ui.scanCalls()).toBe(2);
     expect(st.busy).toBe(false);
     expect(st.pendingScan).toBe(false);
-    // ★ 全程串行：旧扫描必然先于新扫描结束
     expect(maxInFlight).toBe(1);
     expect(order).toEqual(['scan1:start', 'scan1:end', 'scan2:start', 'scan2:end']);
   });
-
   it('Q02-B · 清理成功后的自动扫描遇到 busy 时不丢失，最终由补偿扫描补上', async () => {
-    const svc = makeSvc();
-    const root = svc.getGroupRoot('recorder');
-    oldFile(root, 'abcdef12.webm', 'video');
+    const svc = makeManualUiSvc();
+    manualRetainedFile(svc, 'abcdef12.webm', 'video');
     const purgeGate = deferred();
     const scanGate = deferred();
     const ui = bootUi(svc, {
       purgeFn: function () { return purgeGate.promise; },
       scanFn: function (n) {
-        if (n === 1) return svc.scan({});
         if (n === 2) return scanGate.promise.then(function () { return svc.scan({}); });
         return svc.scan({});
       }
     });
-
-    await ui.win.cfgCacheScan();
+    await ui.win.cfgVideoCacheScan();
     const st = ui.getState();
-    expect(st.tokens.recorder.length).toBe(1);
-    expect(ui.win.cfgCacheClean('recorder')).toBe(true);
+    expect(st.tokens.retainedVideos.length).toBe(1);
+    expect(ui.win.cfgVideoCleanAskConfirm()).toBe(true);
     expect(st.confirmValid).toBe(true);
 
-    // 提交清理（purge 挂起）
-    const pOk = ui.win.cfgCacheConfirmOk();
+    const pOk = ui.win.cfgVideoConfirmOk();
     await waitFor(function () { return ui.purgeCalls.length === 1; }, 'purge 已提交');
 
-    // 清理挂起期间用户点「重新扫描」⇒ busy = true
-    const pScan = ui.win.cfgCacheScan();
+    const pScan = ui.win.cfgVideoCacheScan();
     await waitFor(function () { return ui.scanCalls() === 2; }, '第二次扫描进入');
     expect(st.busy).toBe(true);
 
-    // 释放 purge ⇒ confirmOk 走到自动重扫 ⇒ 该请求被 busy 合并
-    purgeGate.resolve({ ok: true, removedCount: 1, skippedCount: 0, failedCount: 0, bytesFreed: 10, items: [] });
+    purgeGate.resolve({ ok: true, removedCount: 1, skippedCount: 0, failedCount: 0, bytesFreed: 5, items: [] });
     const r = await pOk;
-    // ★ 返回值语义不变：仍是 purge 的结果对象
     expect(r).toBeTruthy();
-    expect(r.ok).toBe(true);
-    // ★ 自动扫描请求没有被丢弃，而是登记为 pending
+    // ★ 清理结果如实汇总（成功 1 个）
+    expect(r.removed).toBe(1);
+    // ★ 清理后的自动扫描遇到 busy 不得丢失
     expect(st.pendingScan).toBe(true);
-    // ★ 未并发发起第三个 IPC scan
     expect(ui.scanCalls()).toBe(2);
 
-    // 释放用户扫描 ⇒ 由它的 finally 触发补偿扫描
     scanGate.resolve();
     await pScan;
     await waitFor(function () { return ui.scanCalls() === 3; }, '补偿扫描执行');
-
     expect(ui.scanCalls()).toBe(3);
     expect(st.busy).toBe(false);
     expect(st.pendingScan).toBe(false);
   });
-
   it('Q02-C · 补偿扫描整体失败时 busy 与 pendingScan 均正确恢复', async () => {
-    const svc = makeSvc();
+    const svc = makeManualUiSvc();
     const gate = deferred();
     const ui = bootUi(svc, {
       scanFn: function (n) {
-        if (n === 1) return gate.promise.then(function () { return svc.scan({}); });
-        // 补偿扫描：主进程兜底形状 ⇒ 整体失败
+        if (n === 1) return gate.promise.then(function () { return { ok: false, error: 'boom', groups: null }; });
         return { ok: false, error: 'boom', groups: null };
       }
     });
-
-    const p1 = ui.win.cfgCacheScan();
+    const p1 = ui.win.cfgVideoCacheScan();
     await waitFor(function () { return ui.scanCalls() === 1; }, '第一次扫描进入');
-    await ui.win.cfgCacheScan();
+    await ui.win.cfgVideoCacheScan();
     expect(ui.getState().pendingScan).toBe(true);
 
-    gate.resolve(svc.scan({}));
+    gate.resolve();
     await p1;
     await waitFor(function () { return ui.scanCalls() === 2; }, '补偿扫描执行');
-
     const st = ui.getState();
-    // ★ busy / pending 必须复位，不能卡死
     expect(st.busy).toBe(false);
     expect(st.pendingScan).toBe(false);
-    // ★ L1 整体失败行为保持不变
     expect(st.scanned).toBe(false);
     expect(st.groups).toBe(null);
-    expect(st.tokens.recorder).toEqual([]);
-    expect(st.tokens.final).toEqual([]);
+    expect(st.tokens.savedVideos).toEqual([]);
+    expect(st.tokens.retainedVideos).toEqual([]);
     expect(ui.text('cfgCacheScanStatus')).toBe('扫描失败');
     expect(ui.text('cfgCacheResult')).toContain('boom');
     expect(ui.text('cfgCacheResult')).not.toContain('部分完成');
   });
-
   it('Q02-C2 · 补偿扫描部分失败时 busy 与 pendingScan 正确恢复，且正常组数据保留', async () => {
-    const svc = makeSvc();
-    const root = svc.getGroupRoot('recorder');
-    oldFile(root, 'abcdef12.webm', 'video');
+    const svc = makeManualUiSvc();
+    manualRetainedFile(svc, 'abcdef12.webm', 'video');
     const gate = deferred();
+    const build = function () {
+      const base = svc.scan({});
+      return {
+        ok: false,
+        groups: {
+          savedVideos: { error: 'read-failed' },
+          retainedVideos: base.groups.retainedVideos
+        }
+      };
+    };
     const ui = bootUi(svc, {
       scanFn: function (n) {
-        if (n === 1) return gate.promise.then(function () { return svc.scan({}); });
-        // 补偿扫描：recorder 正常、final 组失败 ⇒ 顶层 ok !== true
-        const base = svc.scan({});
-        return { ok: false, groups: { recorder: base.groups.recorder, final: { error: 'read-failed' } } };
+        if (n === 1) return gate.promise.then(build);
+        return build();
       }
     });
-
-    const p1 = ui.win.cfgCacheScan();
+    const p1 = ui.win.cfgVideoCacheScan();
     await waitFor(function () { return ui.scanCalls() === 1; }, '第一次扫描进入');
-    await ui.win.cfgCacheScan();
+    await ui.win.cfgVideoCacheScan();
     expect(ui.getState().pendingScan).toBe(true);
 
-    gate.resolve(svc.scan({}));
+    gate.resolve();
     await p1;
     await waitFor(function () { return ui.scanCalls() === 2; }, '补偿扫描执行');
-
     const st = ui.getState();
     expect(st.busy).toBe(false);
     expect(st.pendingScan).toBe(false);
-    // ★ L2 部分失败行为保持不变：正常组数据与 token 必须保留
+    // ★ 部分失败：正常组数据与 token 完整保留
     expect(st.scanned).toBe(true);
-    expect(st.groups.recorder).toBeTruthy();
-    expect(st.groups.recorder.eligibleCount).toBe(1);
-    expect(st.tokens.recorder.length).toBe(1);
-    expect(st.groups.final).toBeTruthy();
-    expect(st.groups.final.error).toBe('read-failed');
+    expect(st.groups.retainedVideos).toBeTruthy();
+    expect(st.groups.retainedVideos.eligibleCount).toBe(1);
+    expect(st.tokens.retainedVideos.length).toBe(1);
+    expect(st.groups.savedVideos).toBeTruthy();
+    expect(st.groups.savedVideos.error).toBe('read-failed');
     expect(ui.text('cfgCacheScanStatus')).toBe('部分完成（存在失败分组）');
     expect(ui.text('cfgCacheResult')).toContain('部分完成（存在失败分组）');
     expect(ui.text('cfgCacheResult')).toContain('read-failed');
   });
-
   it('Q02-D · 补偿扫描串行执行，旧扫描结果不会覆盖更新的扫描结果', async () => {
-    const svc = makeSvc();
+    const svc = makeManualUiSvc();
     const gate = deferred();
     const order = [];
     const ui = bootUi(svc, {
@@ -2186,34 +2188,30 @@ describe('J · Q-02 扫描请求合并补偿 与 Q-03 打开目录后旧状态�
         if (n === 1) {
           return gate.promise.then(function () {
             order.push('scan1:end');
-            return { ok: true, groups: { recorder: mkGroup(1), final: mkGroup(0) } };   // 旧数据
+            return { ok: true, groups: { savedVideos: mkGroup(1), retainedVideos: mkGroup(0) } };   // 旧数据
           });
         }
-        order.push('scan' + n + ':end');
-        return { ok: true, groups: { recorder: mkGroup(7), final: mkGroup(0) } };        // 新数据
+        order.push('scan2:end');
+        return { ok: true, groups: { savedVideos: mkGroup(7), retainedVideos: mkGroup(0) } };        // 新数据
       }
     });
-
-    const p1 = ui.win.cfgCacheScan();
+    const p1 = ui.win.cfgVideoCacheScan();
     await waitFor(function () { return ui.scanCalls() === 1; }, '第一次扫描进入');
-    await ui.win.cfgCacheScan();
+    await ui.win.cfgVideoCacheScan();
     expect(ui.getState().pendingScan).toBe(true);
 
-    gate.resolve(null);
+    gate.resolve();
     await p1;
     await waitFor(function () { return ui.scanCalls() === 2; }, '补偿扫描执行');
-
     const st = ui.getState();
-    // ★ 最终状态必须来自后发（更新）的补偿扫描
-    expect(st.groups.recorder.eligibleCount).toBe(7);
-    // ★ 严格串行：旧扫描先结束，新扫描后开始 ⇒ 不存在旧结果覆盖新结果的可能
+    // ★ 最终状态必须是补偿扫描的新数据，旧扫描结果不得覆盖
+    expect(st.groups.savedVideos.eligibleCount).toBe(7);
     expect(order).toEqual(['scan1:start', 'scan1:end', 'scan2:start', 'scan2:end']);
     expect(st.busy).toBe(false);
     expect(st.pendingScan).toBe(false);
   });
-
   it('Q02-E · 补偿扫描执行期间到达的新请求不丢失，且无请求时不会无限扫描', async () => {
-    const svc = makeSvc();
+    const svc = makeManualUiSvc();
     const g1 = deferred();
     const g2 = deferred();
     const ui = bootUi(svc, {
@@ -2223,40 +2221,35 @@ describe('J · Q-02 扫描请求合并补偿 与 Q-03 打开目录后旧状态�
         return svc.scan({});
       }
     });
-
-    const p1 = ui.win.cfgCacheScan();
+    const p1 = ui.win.cfgVideoCacheScan();
     await waitFor(function () { return ui.scanCalls() === 1; }, 'scan1 进入');
-    await ui.win.cfgCacheScan();
+    await ui.win.cfgVideoCacheScan();
     expect(ui.getState().pendingScan).toBe(true);
 
-    // 释放 scan1 ⇒ 其 finally 发起补偿 scan2（scan2 继续挂起）
     g1.resolve();
     await waitFor(function () { return ui.scanCalls() === 2; }, '补偿 scan2 进入');
     expect(ui.getState().busy).toBe(true);
 
-    // 补偿扫描进行中又到达一个请求
-    await ui.win.cfgCacheScan();
+    // ★ 补偿扫描执行期间又到达新请求 ⇒ 不能丢
+    await ui.win.cfgVideoCacheScan();
     expect(ui.getState().pendingScan).toBe(true);
 
-    // 释放 scan2 ⇒ 由补偿扫描自己的 finally 再消费一次 pending
     g2.resolve();
     await p1;
     await waitFor(function () { return ui.scanCalls() === 3; }, '第二次补偿 scan3 执行');
-
     expect(ui.scanCalls()).toBe(3);
     expect(ui.getState().pendingScan).toBe(false);
     expect(ui.getState().busy).toBe(false);
 
-    // ★ 没有新请求时不得继续扫描（杜绝无限扫描）
+    // ★ 没有新请求时绝不再扫描
     await drain(20);
     expect(ui.scanCalls()).toBe(3);
     expect(ui.getState().pendingScan).toBe(false);
   });
-
   it('Q03-A · 打开目录成功后，对应组旧 groups 与 tokens 同步清除', async () => {
-    const svc = makeSvc();
-    oldFile(svc.getGroupRoot('recorder'), 'abcdef12.webm', 'video');
-    oldFile(svc.getGroupRoot('final'), 'final-bbbb.mp4', 'mp4');
+    const svc = makeManualUiSvc();
+    manualRetainedFile(svc, 'abcdef12.webm', 'video');
+    manualSavedFile(svc, 'saved-a.mp4', 'video');
     const gate2 = deferred();
     const ui = bootUi(svc, {
       scanFn: function (n) {
@@ -2264,83 +2257,74 @@ describe('J · Q-02 扫描请求合并补偿 与 Q-03 打开目录后旧状态�
         return gate2.promise.then(function () { return svc.scan({}); });   // 自动重扫挂起
       }
     });
-
-    await ui.win.cfgCacheScan();
+    await ui.win.cfgVideoCacheScan();
     const st = ui.getState();
-    expect(st.groups.recorder.eligibleCount).toBe(1);
-    expect(st.tokens.recorder.length).toBe(1);
-    expect(ui.text('cfgCacheRecorderStat')).toContain('待清理 1 个');
+    expect(st.groups.retainedVideos.eligibleCount).toBe(1);
+    expect(st.tokens.retainedVideos.length).toBe(1);
+    expect(ui.text('cfgCacheRetainedStat')).toContain('待清理 1 个');
 
-    const p = ui.win.cfgCacheOpenFolder('recorder');
+    const p = ui.win.cfgVideoOpenFolder('retainedVideos');
     await waitFor(function () { return ui.scanCalls() === 2; }, '自动重扫已发起');
 
-    // ★ 成功路径：对应组 groups / tokens 同步清除
-    expect(st.tokens.recorder.length).toBe(0);
-    expect(st.groups.recorder).toBe(null);
-    // ★ 旧的「待清理 N 个」统计立即消失
-    expect(ui.text('cfgCacheRecorderStat')).toBe('尚未扫描');
-    expect(ui.text('cfgCacheRecorderStat')).not.toContain('待清理');
+    expect(st.tokens.retainedVideos.length).toBe(0);
+    expect(st.groups.retainedVideos).toBe(null);
+    expect(ui.text('cfgCacheRetainedStat')).toBe('尚未扫描');
+    expect(ui.text('cfgCacheRetainedStat')).not.toContain('待清理');
+
     // ★ 另一组不受影响
-    expect(st.tokens.final.length).toBe(1);
-    expect(st.groups.final).toBeTruthy();
-    expect(ui.text('cfgCacheFinalStat')).toContain('待清理 1 个');
+    expect(st.tokens.savedVideos.length).toBe(1);
+    expect(st.groups.savedVideos).toBeTruthy();
+    expect(ui.text('cfgCacheSavedStat')).toContain('待清理 1 个');
 
     gate2.resolve();
     await p;
   });
-
   it('Q03-B · 打开目录返回失败对象时，原 groups 与 tokens 完整保留', async () => {
-    const svc = makeSvc();
-    oldFile(svc.getGroupRoot('recorder'), 'abcdef12.webm', 'video');
+    const svc = makeManualUiSvc();
+    manualRetainedFile(svc, 'abcdef12.webm', 'video');
     const ui = bootUi(svc, {
       openFolderFn: function () { return { ok: false, error: 'open-failed' }; }
     });
-
-    await ui.win.cfgCacheScan();
+    await ui.win.cfgVideoCacheScan();
     const st = ui.getState();
-    const groupBefore = st.groups.recorder;
-    const tokensBefore = st.tokens.recorder.slice();
-    const statBefore = ui.text('cfgCacheRecorderStat');
+    const groupBefore = st.groups.retainedVideos;
+    const tokensBefore = st.tokens.retainedVideos.slice();
+    const statBefore = ui.text('cfgCacheRetainedStat');
 
-    const r = await ui.win.cfgCacheOpenFolder('recorder');
+    const r = await ui.win.cfgVideoOpenFolder('retainedVideos');
     expect(r).toEqual({ ok: false, error: 'open-failed' });
 
-    // ★ 失败路径不得清除任何状态
-    expect(st.groups.recorder).toBe(groupBefore);
-    expect(st.tokens.recorder).toEqual(tokensBefore);
-    expect(ui.text('cfgCacheRecorderStat')).toBe(statBefore);
+    expect(st.groups.retainedVideos).toBe(groupBefore);
+    expect(st.tokens.retainedVideos).toEqual(tokensBefore);
+    expect(ui.text('cfgCacheRetainedStat')).toBe(statBefore);
     expect(ui.text('cfgCacheResult')).toContain('打开文件夹失败');
-    // ★ 失败路径不触发自动重扫
+    // ★ 打开失败绝不触发重新扫描
     expect(ui.scanCalls()).toBe(1);
   });
-
   it('Q03-C · 打开目录 Promise reject 时，原 groups 与 tokens 完整保留', async () => {
-    const svc = makeSvc();
-    oldFile(svc.getGroupRoot('recorder'), 'abcdef12.webm', 'video');
+    const svc = makeManualUiSvc();
+    manualRetainedFile(svc, 'abcdef12.webm', 'video');
     const ui = bootUi(svc, {
-      openFolderFn: function () { return Promise.reject(new Error('ipc down')); }
+      openFolderFn: function () { return Promise.reject(new Error('EOPEN')); }
     });
-
-    await ui.win.cfgCacheScan();
+    await ui.win.cfgVideoCacheScan();
     const st = ui.getState();
-    const groupBefore = st.groups.recorder;
-    const tokensBefore = st.tokens.recorder.slice();
-    const statBefore = ui.text('cfgCacheRecorderStat');
+    const groupBefore = st.groups.retainedVideos;
+    const tokensBefore = st.tokens.retainedVideos.slice();
+    const statBefore = ui.text('cfgCacheRetainedStat');
 
-    const r = await ui.win.cfgCacheOpenFolder('recorder');
+    const r = await ui.win.cfgVideoOpenFolder('retainedVideos');
     expect(r).toBe(null);
 
-    // ★ reject 路径同样不得清除任何状态
-    expect(st.groups.recorder).toBe(groupBefore);
-    expect(st.tokens.recorder).toEqual(tokensBefore);
-    expect(ui.text('cfgCacheRecorderStat')).toBe(statBefore);
+    expect(st.groups.retainedVideos).toBe(groupBefore);
+    expect(st.tokens.retainedVideos).toEqual(tokensBefore);
+    expect(ui.text('cfgCacheRetainedStat')).toBe(statBefore);
     expect(ui.text('cfgCacheResult')).toContain('打开文件夹失败');
     expect(ui.scanCalls()).toBe(1);
   });
-
   it('Q03-D · 打开目录成功后自动扫描因 busy 被合并，该组仍不显示旧的可清理数量', async () => {
-    const svc = makeSvc();
-    oldFile(svc.getGroupRoot('recorder'), 'abcdef12.webm', 'video');
+    const svc = makeManualUiSvc();
+    manualRetainedFile(svc, 'abcdef12.webm', 'video');
     const scanGate = deferred();
     const ui = bootUi(svc, {
       scanFn: function (n) {
@@ -2348,29 +2332,25 @@ describe('J · Q-02 扫描请求合并补偿 与 Q-03 打开目录后旧状态�
         return scanGate.promise.then(function () { return svc.scan({}); });
       }
     });
-
-    await ui.win.cfgCacheScan();
+    await ui.win.cfgVideoCacheScan();
     const st = ui.getState();
-    expect(st.groups.recorder.eligibleCount).toBe(1);
-    expect(ui.text('cfgCacheRecorderStat')).toContain('待清理 1 个');
+    expect(st.groups.retainedVideos.eligibleCount).toBe(1);
+    expect(ui.text('cfgCacheRetainedStat')).toContain('待清理 1 个');
 
-    // 让一次扫描处于飞行中 ⇒ busy = true
-    const pScan = ui.win.cfgCacheScan();
+    const pScan = ui.win.cfgVideoCacheScan();
     await waitFor(function () { return ui.scanCalls() === 2; }, '第二次扫描进入');
     expect(st.busy).toBe(true);
 
-    const pOpen = ui.win.cfgCacheOpenFolder('recorder');
+    const pOpen = ui.win.cfgVideoOpenFolder('retainedVideos');
     await pOpen;
 
-    // ★ 自动重扫被 busy 合并（pending 登记），但旧统计必须已被清除
     expect(st.pendingScan).toBe(true);
     expect(ui.scanCalls()).toBe(2);
-    expect(st.tokens.recorder.length).toBe(0);
-    expect(st.groups.recorder).toBe(null);
-    expect(ui.text('cfgCacheRecorderStat')).toBe('尚未扫描');
-    expect(ui.text('cfgCacheRecorderStat')).not.toContain('待清理');
+    expect(st.tokens.retainedVideos.length).toBe(0);
+    expect(st.groups.retainedVideos).toBe(null);
+    expect(ui.text('cfgCacheRetainedStat')).toBe('尚未扫描');
+    expect(ui.text('cfgCacheRetainedStat')).not.toContain('待清理');
 
-    // 释放飞行中的扫描 ⇒ 由它的 finally 补上补偿扫描
     scanGate.resolve();
     await pScan;
     await waitFor(function () { return ui.scanCalls() === 3; }, '补偿扫描执行');
@@ -2378,11 +2358,10 @@ describe('J · Q-02 扫描请求合并补偿 与 Q-03 打开目录后旧状态�
     expect(st.busy).toBe(false);
     expect(st.pendingScan).toBe(false);
   });
-
   it('Q03-E · 打开一个组时，不得清除另一组的 groups、tokens 或统计', async () => {
-    const svc = makeSvc();
-    oldFile(svc.getGroupRoot('recorder'), 'abcdef12.webm', 'video');
-    oldFile(svc.getGroupRoot('final'), 'final-bbbb.mp4', 'mp4');
+    const svc = makeManualUiSvc();
+    manualRetainedFile(svc, 'abcdef12.webm', 'video');
+    manualSavedFile(svc, 'saved-a.mp4', 'video');
     const gate2 = deferred();
     const ui = bootUi(svc, {
       scanFn: function (n) {
@@ -2390,24 +2369,24 @@ describe('J · Q-02 扫描请求合并补偿 与 Q-03 打开目录后旧状态�
         return gate2.promise.then(function () { return svc.scan({}); });
       }
     });
-
-    await ui.win.cfgCacheScan();
+    await ui.win.cfgVideoCacheScan();
     const st = ui.getState();
-    expect(st.groups.final.eligibleCount).toBe(1);
-    const finalStatBefore = ui.text('cfgCacheFinalStat');
-    const finalTokensBefore = st.tokens.final.slice();
+    expect(st.groups.savedVideos.eligibleCount).toBe(1);
+    const savedStatBefore = ui.text('cfgCacheSavedStat');
+    const savedTokensBefore = st.tokens.savedVideos.slice();
 
-    const p = ui.win.cfgCacheOpenFolder('recorder');
+    const p = ui.win.cfgVideoOpenFolder('retainedVideos');
     await waitFor(function () { return ui.scanCalls() === 2; }, '自动重扫已发起');
 
-    // ★ 打开的是 recorder，final 组必须完好无损
-    expect(st.groups.final).toBeTruthy();
-    expect(st.groups.final.eligibleCount).toBe(1);
-    expect(st.tokens.final).toEqual(finalTokensBefore);
-    expect(ui.text('cfgCacheFinalStat')).toBe(finalStatBefore);
-    // ★ 被打开的那一组确实被清除
-    expect(st.groups.recorder).toBe(null);
-    expect(st.tokens.recorder.length).toBe(0);
+    // ★ 另一组完整保留
+    expect(st.groups.savedVideos).toBeTruthy();
+    expect(st.groups.savedVideos.eligibleCount).toBe(1);
+    expect(st.tokens.savedVideos).toEqual(savedTokensBefore);
+    expect(ui.text('cfgCacheSavedStat')).toBe(savedStatBefore);
+
+    // ★ 被打开的组才被清除
+    expect(st.groups.retainedVideos).toBe(null);
+    expect(st.tokens.retainedVideos.length).toBe(0);
 
     gate2.resolve();
     await p;
@@ -2487,3 +2466,838 @@ describe('S3 · L2 引用来源完整性闸门', () => {
   });
 
 });
+
+/* ==================================================================
+   K · M4-1 字幕与关联资源（final / finalAssets 分组）联动清理
+   ------------------------------------------------------------------
+   覆盖任务书 §4.1 的 T1 ～ T12 全部条目 + UI 契约：
+     K-T1  关联字幕随成品联动删除
+     K-T2  关联静帧随成品联动删除
+     K-T3  不同 stamp 不被误伤
+     K-T4  前缀陷阱（stamp 含 '-'，须完整字符串精确相等）
+     K-T5  孤儿资源单独成组（finalAssets）+ 可拿到 token
+     K-T6  孤儿资源可被清理
+     K-T7  解析失败 fail-closed（unparsable-name）
+     K-T8  关联资源删除失败反馈（failedCount 递增 + items[] 有该条 + 主视频不回滚）
+     K-T9  计数正确（removedCount / failedCount / bytesFreed 与磁盘一致）
+     K-T10 token 机制不变（TTL / 一次性 / 跨组不可混用）
+     K-T11 真实场景（修正恒 true stub）：final 组在 referenceSourcesComplete !== true 时确实被保留
+     K-T12 白名单根不被扩大（六个受保护目录零误删）
+     K-U1  UI：final 组展示关联字幕 / 关联静帧；finalAssets 组单列展示孤儿统计
+     K-U2  UI：新增原因码的中文映射齐备
+     K-U3  UI：finalAssets 组不提供「打开文件夹」按钮；后端 openFolder 安全拒绝
+     K-U4  UI：清理结果如实反映联动删除数量
+     K-U5  UI：不可信文本一律走 textContent（绝不 innerHTML）
+   策略：与既有分组一致 —— 真实生产模块 + 唯一隔离目录 + 真实文件落盘断言。
+   ================================================================== */
+
+describe('K · M4-1 字幕与关联资源联动清理', () => {
+
+  // ---------- 本组专用助手 ----------
+
+  /** 造一份"完整 userData 形状"的隔离目录：只有 temp/videos/{final,recorder} 在白名单内 */
+  function makeUserDataShape() {
+    const base = newCaseDir('ud');
+    const dirs = {
+      base: base,
+      videos: path.join(base, 'videos'),
+      savedVideos: path.join(base, 'saved-videos'),
+      workVideos: path.join(base, 'work-videos'),
+      tempFinal: path.join(base, 'temp', 'videos', 'final'),
+      tempWork: path.join(base, 'temp', 'videos', 'work'),
+      tempSource: path.join(base, 'temp', 'videos', 'source'),
+      tempRecorder: path.join(base, 'temp', 'videos', 'recorder'),
+      voiceProfiles: path.join(base, 'voice-profiles')
+    };
+    Object.keys(dirs).forEach(function (k) { fs.mkdirSync(dirs[k], { recursive: true }); });
+    return dirs;
+  }
+
+  /** 可删除的 final 判定（显式 referenceSourcesComplete=true —— 仅用于"生产可达"之外的对照组） */
+  function eligibleComplete() {
+    return {
+      ok: true, eligible: true, managed: true,
+      latestWorkIds: [], references: [], referenceSourcesComplete: true, reason: ''
+    };
+  }
+
+  /** 造 final 目录下的成品 + 字幕 + 静帧（全部"老"文件，绕开 5 分钟新鲜度窗） */
+  function seedFinal(finalDir, names) {
+    const made = {};
+    names.forEach(function (n) {
+      made[n] = oldFile(finalDir, n, 'B:' + n);
+    });
+    return made;
+  }
+
+  function tokenFor(group, name) {
+    const it = itemByName(group, name);
+    return it ? it.token : null;
+  }
+
+  // =============================================================
+  // K-T1 / K-T2 · 联动删除
+  // =============================================================
+
+  it('K-T1 · 关联字幕随成品联动删除（删 final-A.mp4 ⇒ sub-A.ass 不存在）', () => {
+    const svc = makeSvc();
+    const root = svc.getGroupRoot('final');
+    const fin = oldFile(root, 'final-A.mp4', 'VIDEO');
+    const sub = oldFile(root, 'sub-A.ass', 'SUB');
+
+    const scan = svc.scan({});
+    const t = tokenFor(scan.groups.final, 'final-A.mp4');
+    expect(t).toBeTruthy();
+
+    const r = svc.purge({ tokens: [t] });
+    expect(r.removedCount).toBe(2);
+    expect(r.failedCount).toBe(0);
+    // 主视频与字幕都真的从磁盘消失
+    expect(fs.existsSync(fin)).toBe(false);
+    expect(fs.existsSync(sub)).toBe(false);
+    // items[] 里两条都在
+    const names = (r.items || []).map(function (x) { return x.name; });
+    expect(names).toContain('final-A.mp4');
+    expect(names).toContain('sub-A.ass');
+  });
+
+  it('K-T2 · 关联静帧随成品联动删除（删 final-A.mp4 ⇒ frz-A-0.png 不存在）', () => {
+    const svc = makeSvc();
+    const root = svc.getGroupRoot('final');
+    const fin = oldFile(root, 'final-A.mp4', 'VIDEO');
+    const frz = oldFile(root, 'frz-A-0.png', 'PNG');
+
+    const scan = svc.scan({});
+    const t = tokenFor(scan.groups.final, 'final-A.mp4');
+    expect(t).toBeTruthy();
+
+    const r = svc.purge({ tokens: [t] });
+    expect(r.removedCount).toBe(2);
+    expect(r.failedCount).toBe(0);
+    expect(fs.existsSync(fin)).toBe(false);
+    expect(fs.existsSync(frz)).toBe(false);
+    const names = (r.items || []).map(function (x) { return x.name; });
+    expect(names).toContain('frz-A-0.png');
+  });
+
+  // =============================================================
+  // K-T3 / K-T4 · 不误伤（不同 stamp / 前缀陷阱）
+  // =============================================================
+
+  it('K-T3 · 不同 stamp 的关联资源不被误伤（删 final-A.mp4 ⇒ sub-B.ass 仍存在）', () => {
+    const svc = makeSvc();
+    const root = svc.getGroupRoot('final');
+    oldFile(root, 'final-A.mp4', 'VIDEO');
+    oldFile(root, 'sub-A.ass', 'SUB-A');
+    const subB = oldFile(root, 'sub-B.ass', 'SUB-B');
+    const finB = oldFile(root, 'final-B.mp4', 'VIDEO-B');
+
+    const scan = svc.scan({});
+    const t = tokenFor(scan.groups.final, 'final-A.mp4');
+    expect(t).toBeTruthy();
+
+    svc.purge({ tokens: [t] });
+    // ★ 不同 stamp 的字幕**必须仍在**
+    expect(fs.existsSync(subB)).toBe(true);
+    // 同 stamp 成品本身也未被提交 token，不应被删
+    expect(fs.existsSync(finB)).toBe(true);
+  });
+
+  it('K-T4 · 前缀陷阱：sub-A2.ass 不被 final-A.mp4 的联动删除误伤（stamp 精确比对）', () => {
+    const svc = makeSvc();
+    const root = svc.getGroupRoot('final');
+    oldFile(root, 'final-A.mp4', 'VIDEO');
+    oldFile(root, 'sub-A.ass', 'SUB-A');
+    // ★ 'A2' 与 'A' 是两个不同 stamp（且 stamp 本身含 '-' 时更明显）
+    const subA2 = oldFile(root, 'sub-A2.ass', 'SUB-A2');
+
+    const scan = svc.scan({});
+    const t = tokenFor(scan.groups.final, 'final-A.mp4');
+    expect(t).toBeTruthy();
+
+    const r = svc.purge({ tokens: [t] });
+    expect(fs.existsSync(subA2)).toBe(true);
+    // 它只能出现在 finalAssets 组（stamp A2 的成品不存在 ⇒ 孤儿），绝不在本次联动清单里
+    const linked = (r.items || []).filter(function (x) { return x.name === 'sub-A2.ass'; });
+    expect(linked.length).toBe(0);
+  });
+
+  it('K-T4b · stamp 含 "-" 时仍按完整字符串精确相等比对（final-A-B.mp4 ⇒ 只删 sub-A-B.ass）', () => {
+    const svc = makeSvc();
+    const root = svc.getGroupRoot('final');
+    oldFile(root, 'final-A-B.mp4', 'VIDEO-AB');
+    const subAB = oldFile(root, 'sub-A-B.ass', 'SUB-AB');
+    const subA = oldFile(root, 'sub-A.ass', 'SUB-A');
+
+    const scan = svc.scan({});
+    const t = tokenFor(scan.groups.final, 'final-A-B.mp4');
+    expect(t).toBeTruthy();
+
+    const r = svc.purge({ tokens: [t] });
+    // sub-A-B.ass（完整 stamp 相同）被删
+    expect(fs.existsSync(subAB)).toBe(false);
+    // sub-A.ass（只是前缀相同）必须保留
+    expect(fs.existsSync(subA)).toBe(true);
+    const names = (r.items || []).map(function (x) { return x.name; });
+    expect(names).toContain('sub-A-B.ass');
+    expect(names).not.toContain('sub-A.ass');
+  });
+
+  // =============================================================
+  // K-T5 / K-T6 · 孤儿资源
+  // =============================================================
+
+  it('K-T5 · 孤儿资源单独成组（同 stamp 成品不存在的 sub-C.ass 落在 finalAssets 组并可拿到 token）', () => {
+    const svc = makeSvc();
+    const root = svc.getGroupRoot('final');
+    oldFile(root, 'final-A.mp4', 'VIDEO');
+    oldFile(root, 'sub-A.ass', 'SUB-A');
+    const subC = oldFile(root, 'sub-C.ass', 'SUB-C');
+
+    const scan = svc.scan({});
+    expect(scan.groups.finalAssets).toBeTruthy();
+    const ga = scan.groups.finalAssets;
+    const item = itemByName(ga, 'sub-C.ass');
+    expect(item).toBeTruthy();
+    // 孤儿资源在 finalAssets 组里**不是受保护项**，并且拿到 token
+    expect(item.protected).toBe(false);
+    expect(String(item.reason || '')).toBe('');
+    expect(String(item.token || '')).not.toBe('');
+    expect(ga.orphanSubtitleCount).toBe(1);
+    // 同 stamp 成品仍存在的 sub-A.ass **不得**在 finalAssets 组拿到 token
+    const linkedItem = itemByName(ga, 'sub-A.ass');
+    expect(linkedItem).toBeTruthy();
+    expect(linkedItem.protected).toBe(true);
+    expect(linkedItem.reason).toBe('linked-to-final');
+    expect(String(linkedItem.token || '')).toBe('');
+    // 孤儿文件此刻还在磁盘上
+    expect(fs.existsSync(subC)).toBe(true);
+  });
+
+  it('K-T6 · 孤儿资源可被清理（purge 后孤儿文件真的从磁盘消失）', () => {
+    const svc = makeSvc();
+    const root = svc.getGroupRoot('final');
+    oldFile(root, 'final-A.mp4', 'VIDEO');
+    const subC = oldFile(root, 'sub-C.ass', 'SUB-C');
+    const frzC = oldFile(root, 'frz-C-0.png', 'PNG-C');
+
+    const scan = svc.scan({});
+    const ga = scan.groups.finalAssets;
+    const tSub = tokenFor(ga, 'sub-C.ass');
+    const tFrz = tokenFor(ga, 'frz-C-0.png');
+    expect(tSub).toBeTruthy();
+    expect(tFrz).toBeTruthy();
+    expect(ga.orphanSubtitleCount).toBe(1);
+    expect(ga.orphanFrameCount).toBe(1);
+
+    const r = svc.purge({ tokens: [tSub, tFrz] });
+    expect(r.failedCount).toBe(0);
+    expect(r.removedCount).toBe(2);
+    expect(fs.existsSync(subC)).toBe(false);
+    expect(fs.existsSync(frzC)).toBe(false);
+    // ★ 成品不受影响（本次只提交了 finalAssets 组的 token）
+    expect(fs.existsSync(path.join(root, 'final-A.mp4'))).toBe(true);
+  });
+
+  // =============================================================
+  // K-T7 · 解析失败 fail-closed
+  // =============================================================
+
+  it('K-T7 · 文件名解析失败 fail-closed：sub-.ass / frz-abc.png 不被删除且 reason=unparsable-name', () => {
+    const svc = makeSvc();
+    const root = svc.getGroupRoot('final');
+    oldFile(root, 'final-A.mp4', 'VIDEO');
+    const badSub = oldFile(root, 'sub-.ass', 'BAD-SUB');
+    const badFrz = oldFile(root, 'frz-abc.png', 'BAD-FRZ');
+    // 正常可解析的孤儿，作为对照组
+    const goodSub = oldFile(root, 'sub-C.ass', 'SUB-C');
+
+    const scan = svc.scan({});
+    const ga = scan.groups.finalAssets;
+
+    const badSubItem = itemByName(ga, 'sub-.ass');
+    const badFrzItem = itemByName(ga, 'frz-abc.png');
+    expect(badSubItem).toBeTruthy();
+    expect(badFrzItem).toBeTruthy();
+    // 解析失败 ⇒ 受保护 + 无 token + reason 可见
+    expect(badSubItem.protected).toBe(true);
+    expect(badSubItem.reason).toBe('unparsable-name');
+    expect(String(badSubItem.token || '')).toBe('');
+    expect(badFrzItem.protected).toBe(true);
+    expect(badFrzItem.reason).toBe('unparsable-name');
+    expect(String(badFrzItem.token || '')).toBe('');
+    // 无法解析的计数
+    expect(ga.unknownCount).toBe(2);
+    // ★ 清理后它们**仍在磁盘上**
+    const tokens = tokensOf(ga);
+    const r = svc.purge({ tokens: tokens });
+    expect(fs.existsSync(badSub)).toBe(true);
+    expect(fs.existsSync(badFrz)).toBe(true);
+    // 只删掉了那一个可解析的孤儿
+    expect(fs.existsSync(goodSub)).toBe(false);
+    expect(r.removedCount).toBe(1);
+  });
+
+  // =============================================================
+  // K-T8 · 关联资源删除失败
+  // =============================================================
+
+  it('K-T8 · 关联资源删除失败：failedCount 递增 + items[] 有该条 + 主视频仍已删除（不回滚）', () => {
+    const roots = {
+      recorder: path.join(newCaseDir('k8-rec'), 'recorder'),
+      final: path.join(newCaseDir('k8-fin'), 'final')
+    };
+    fs.mkdirSync(roots.final, { recursive: true });
+    const fin = oldFile(roots.final, 'final-A.mp4', 'VIDEO');
+    const sub = oldFile(roots.final, 'sub-A.ass', 'SUB');
+    // ★ 注入 unlink 失败：只让 sub-A.ass 失败，主视频照常删除
+    const fakeFs = makeFs(function (p) {
+      if (String(p) === sub) {
+        const e = new Error('EPERM: operation not permitted');
+        e.code = 'EPERM';
+        throw e;
+      }
+      return fs.unlinkSync(p);
+    });
+    const svc = makeSvc({ roots: roots, fs: fakeFs });
+
+    const scan = svc.scan({});
+    const t = tokenFor(scan.groups.final, 'final-A.mp4');
+    expect(t).toBeTruthy();
+
+    const r = svc.purge({ tokens: [t] });
+    // 主视频删除成功、关联资源删除失败
+    expect(r.removedCount).toBe(1);
+    expect(r.failedCount).toBe(1);
+    expect(r.skippedCount).toBe(0);
+    // ★ 主视频**已删除且不回滚**
+    expect(fs.existsSync(fin)).toBe(false);
+    // 关联资源仍在（删除失败）
+    expect(fs.existsSync(sub)).toBe(true);
+    // items[] 里必须有这条失败记录
+    const failedItem = (r.items || []).filter(function (x) { return x.status === 'failed'; });
+    expect(failedItem.length).toBe(1);
+    expect(failedItem[0].name).toBe('sub-A.ass');
+    expect(String(failedItem[0].reason)).toBe('linked-asset-delete-failed');
+    // 失败信息不得泄露绝对路径
+    expect(String(failedItem[0].detail || '')).not.toContain(roots.final);
+  });
+
+  // =============================================================
+  // K-T9 · 计数正确
+  // =============================================================
+
+  it('K-T9 · 计数正确：removedCount / failedCount / bytesFreed 与磁盘实际一致', () => {
+    const svc = makeSvc();
+    const root = svc.getGroupRoot('final');
+    const fin = oldFile(root, 'final-A.mp4', 'AAAAA');       // 5 B
+    const sub = oldFile(root, 'sub-A.ass', 'BBB');           // 3 B
+    const frz = oldFile(root, 'frz-A-0.png', 'CCCC');        // 4 B
+    const orphan = oldFile(root, 'sub-C.ass', 'DDD');         // 3 B
+    const expectedFreed = 5 + 3 + 4 + 3;
+
+    const scan = svc.scan({});
+    const tFin = tokenFor(scan.groups.final, 'final-A.mp4');
+    const tOrphan = tokenFor(scan.groups.finalAssets, 'sub-C.ass');
+
+    const r = svc.purge({ tokens: [tFin, tOrphan] });
+    expect(r.failedCount).toBe(0);
+    expect(r.skippedCount).toBe(0);
+    expect(r.removedCount).toBe(4);
+    expect(r.bytesFreed).toBe(expectedFreed);
+    // 磁盘实际：4 个都没了
+    expect(fs.existsSync(fin)).toBe(false);
+    expect(fs.existsSync(sub)).toBe(false);
+    expect(fs.existsSync(frz)).toBe(false);
+    expect(fs.existsSync(orphan)).toBe(false);
+    // 统计口径：final 组 eligibleBytes 只算主视频，finalAssets 组只算孤儿
+    expect(scan.groups.final.eligibleBytes).toBe(5);
+    expect(scan.groups.finalAssets.eligibleBytes).toBe(3);
+    // 关联资源统计
+    expect(scan.groups.final.linkedSubtitleCount).toBe(1);
+    expect(scan.groups.final.linkedFrameCount).toBe(1);
+    expect(scan.groups.final.linkedBytes).toBe(3 + 4);
+  });
+
+  // =============================================================
+  // K-T10 · token 机制不变
+  // =============================================================
+
+  it('K-T10a · finalAssets 组 token 同样是一次性：重复提交第二次不再删除', () => {
+    const svc = makeSvc();
+    const root = svc.getGroupRoot('final');
+    const orphan = oldFile(root, 'sub-C.ass', 'SUB-C');
+
+    const scan = svc.scan({});
+    const t = tokenFor(scan.groups.finalAssets, 'sub-C.ass');
+    expect(t).toBeTruthy();
+
+    const r1 = svc.purge({ tokens: [t] });
+    expect(r1.removedCount).toBe(1);
+    expect(fs.existsSync(orphan)).toBe(false);
+
+    // 二次提交同一 token ⇒ 无效（绝不重复删除任何东西）
+    const r2 = svc.purge({ tokens: [t] });
+    expect(r2.removedCount).toBe(0);
+    expect(r2.skippedCount).toBe(1);
+    expect((r2.items || [])[0].reason).toBe('invalid-or-expired-token');
+  });
+
+  it('K-T10b · finalAssets 组 token 遵守 TTL：过期后被拒绝', () => {
+    let clock = Date.now();
+    const svc = makeSvc({ now: function () { return clock; } });
+    const root = svc.getGroupRoot('final');
+    const orphan = oldFile(root, 'sub-C.ass', 'SUB-C');
+
+    const scan = svc.scan({});
+    const t = tokenFor(scan.groups.finalAssets, 'sub-C.ass');
+    expect(t).toBeTruthy();
+
+    // 推进到 TTL 之后
+    clock += cleanup.TOKEN_TTL_MS + 1000;
+    const r = svc.purge({ tokens: [t] });
+    expect(r.removedCount).toBe(0);
+    expect(r.skippedCount).toBe(1);
+    expect((r.items || [])[0].reason).toBe('token-expired');
+    // 文件仍在
+    expect(fs.existsSync(orphan)).toBe(true);
+  });
+
+  it('K-T10c · 跨组不可混用：finalAssets 的 token 不能在 final 组生效，反之亦然', () => {
+    const svc = makeSvc();
+    const root = svc.getGroupRoot('final');
+    oldFile(root, 'final-A.mp4', 'VIDEO');
+    const orphan = oldFile(root, 'sub-C.ass', 'SUB-C');
+
+    const scan = svc.scan({});
+    const tOrphan = tokenFor(scan.groups.finalAssets, 'sub-C.ass');
+    const tFinal = tokenFor(scan.groups.final, 'final-A.mp4');
+    expect(tOrphan).toBeTruthy();
+    expect(tFinal).toBeTruthy();
+
+    // ★ 孤儿 token 只能删孤儿，成品 token 只能删成品：两者互不越界
+    const r = svc.purge({ tokens: [tOrphan, tFinal] });
+    // 本夹具里 final-A.mp4 没有关联字幕 ⇒ 共删 2 个（成品 + 孤儿字幕）
+    expect(r.removedCount).toBe(2);
+    expect(fs.existsSync(orphan)).toBe(false);
+    expect(fs.existsSync(path.join(root, 'final-A.mp4'))).toBe(false);
+
+    // ★ 关键：finalAssets 的 token **不能**用来删一个 final 成品
+    const svc2 = makeSvc();
+    const root2 = svc2.getGroupRoot('final');
+    const fin2 = oldFile(root2, 'final-A.mp4', 'VIDEO');
+    const orphan2 = oldFile(root2, 'sub-C.ass', 'SUB-C');
+    const scan2 = svc2.scan({});
+    const tOrphan2 = tokenFor(scan2.groups.finalAssets, 'sub-C.ass');
+    // 伪造：把 finalAssets 的 token 提交（唯一的合法用法就是删孤儿）
+    const r2 = svc2.purge({ tokens: [tOrphan2] });
+    expect(r2.removedCount).toBe(1);
+    expect(fs.existsSync(orphan2)).toBe(false);
+    // ★ 成品完全不受影响
+    expect(fs.existsSync(fin2)).toBe(true);
+  });
+
+  // =============================================================
+  // K-T11 · 真实场景（修正恒 true stub）
+  // =============================================================
+
+  it('K-T11 · 真实 store 场景：referenceSourcesComplete !== true 时 final 组确实被保留（修正恒 true stub）', () => {
+    // ★ 既有 eligibleVerdict() 是**恒 true 的 stub**（referenceSourcesComplete 永远为 true），
+    //   钉不住"生产不可达"。本用例改用**真实生产 store** 的 assessFinalVideoCleanup。
+    const H = require('./helpers/plan-store');
+    const tmpDir = H.makeTmpDir();
+    try {
+      const mod = H.loadStoreFresh(false);
+      const store = new mod.Store(path.join(tmpDir, 'test.db'));
+      H.seedWork(store, 'w1');
+
+      const finalDir = path.join(tmpDir, 'final');
+      const recDir = path.join(tmpDir, 'recorder');
+      fs.mkdirSync(finalDir, { recursive: true });
+      fs.mkdirSync(recDir, { recursive: true });
+      const fin = oldFile(finalDir, 'final-real.mp4', 'VIDEO');
+      const sub = oldFile(finalDir, 'sub-real.ass', 'SUB');
+
+      const svc = cleanup.createVideoCacheCleanup({
+        roots: { recorder: recDir, final: finalDir },
+        listInternalAssets: function () { return []; },
+        assessFinalVideo: function (p) {
+          // ★ 真实生产判定
+          return store.assessFinalVideoCleanup(p, { managed: true });
+        },
+        openPath: function () { return Promise.resolve(''); }
+      });
+
+      const scan = svc.scan({});
+      const item = itemByName(scan.groups.final, 'final-real.mp4');
+      expect(item).toBeTruthy();
+      // ★ 生产现状：引用来源无法完整确认 ⇒ final 组必须保留
+      expect(item.protected).toBe(true);
+      expect(String(item.token || '')).toBe('');
+      expect(String(item.reason || '')).toBe('reference-sources-incomplete');
+      // ★ 磁盘上两个文件都还在
+      expect(fs.existsSync(fin)).toBe(true);
+      expect(fs.existsSync(sub)).toBe(true);
+      // ★ 零可清理数量
+      expect(scan.groups.final.eligibleCount).toBe(0);
+      // ★ 真实 purge 也删不掉（即便强行提交任意 token）
+      const r = svc.purge({ tokens: [item.token || 'bogus-token'] });
+      expect(r.removedCount).toBe(0);
+      expect(fs.existsSync(fin)).toBe(true);
+      expect(fs.existsSync(sub)).toBe(true);
+    } finally {
+      H.restoreDrivers();
+      H.rmTmpDir(tmpDir);
+      try {
+        const sid = require.resolve(path.join(H.ROOT, 'electron', 'store'));
+        delete require.cache[sid];
+      } catch (_e) { /* ignore */ }
+    }
+  });
+
+  it('K-T11b · 真实 store 场景：final 组被保留时，其关联字幕 / 静帧也**不会**被当成孤儿单独清理', () => {
+    const H = require('./helpers/plan-store');
+    const tmpDir = H.makeTmpDir();
+    try {
+      const mod = H.loadStoreFresh(false);
+      const store = new mod.Store(path.join(tmpDir, 'test.db'));
+      H.seedWork(store, 'w1');
+
+      const finalDir = path.join(tmpDir, 'final');
+      const recDir = path.join(tmpDir, 'recorder');
+      fs.mkdirSync(finalDir, { recursive: true });
+      fs.mkdirSync(recDir, { recursive: true });
+      const fin = oldFile(finalDir, 'final-real.mp4', 'VIDEO');
+      const sub = oldFile(finalDir, 'sub-real.ass', 'SUB');
+
+      const svc = cleanup.createVideoCacheCleanup({
+        roots: { recorder: recDir, final: finalDir },
+        listInternalAssets: function () { return []; },
+        assessFinalVideo: function (p) { return store.assessFinalVideoCleanup(p, { managed: true }); },
+        openPath: function () { return Promise.resolve(''); }
+      });
+
+      const scan = svc.scan({});
+      // final 组被保留 ⇒ 关联资源**不得**出现在 finalAssets 组的孤儿清单里
+      const ga = scan.groups.finalAssets;
+      const linkedItem = itemByName(ga, 'sub-real.ass');
+      expect(linkedItem).toBeTruthy();
+      expect(linkedItem.protected).toBe(true);
+      expect(linkedItem.reason).toBe('linked-to-final');
+      expect(String(linkedItem.token || '')).toBe('');
+      // 三个文件都在
+      expect(fs.existsSync(fin)).toBe(true);
+      expect(fs.existsSync(sub)).toBe(true);
+    } finally {
+      H.restoreDrivers();
+      H.rmTmpDir(tmpDir);
+      try {
+        const sid = require.resolve(path.join(H.ROOT, 'electron', 'store'));
+        delete require.cache[sid];
+      } catch (_e) { /* ignore */ }
+    }
+  });
+
+  // =============================================================
+  // K-T12 · 白名单根不被扩大
+  // =============================================================
+
+  it('K-T12 · 白名单根不被扩大：六个受保护目录零误删（文件仍存在）', () => {
+    const dirs = makeUserDataShape();
+    // ★ 六个**不在**白名单内的目录，各放一个"诱饵"文件（含与成品同名的诱饵）
+    const protectedDecoys = [
+      { dir: dirs.videos, name: 'final-A.mp4' },
+      { dir: dirs.videos, name: 'sub-A.ass' },
+      { dir: dirs.workVideos, name: 'final-A.mp4' },
+      { dir: dirs.tempSource, name: 'final-A.mp4' },
+      { dir: dirs.tempSource, name: 'sub-A.ass' },
+      { dir: dirs.tempWork, name: 'final-A.mp4' },
+      { dir: dirs.tempWork, name: 'sub-A.ass' },
+      { dir: dirs.voiceProfiles, name: 'final-A.mp4' },
+      { dir: dirs.voiceProfiles, name: 'sub-A.ass' },
+      { dir: dirs.savedVideos, name: 'final-A.mp4' },
+      { dir: dirs.savedVideos, name: 'sub-A.ass' }
+    ];
+    const made = protectedDecoys.map(function (d) { return { p: oldFile(d.dir, d.name, 'DECOY:' + d.name), d: d }; });
+    // ★ 白名单内（temp/videos/final）的同名文件：应当被正常清理（对照组，证明不是假阳性）
+    const inside = {
+      fin: oldFile(dirs.tempFinal, 'final-A.mp4', 'INSIDE'),
+      sub: oldFile(dirs.tempFinal, 'sub-A.ass', 'INSIDE'),
+      frz: oldFile(dirs.tempFinal, 'frz-A-0.png', 'INSIDE')
+    };
+
+    const svc = cleanup.createVideoCacheCleanup({
+      roots: { recorder: dirs.tempRecorder, final: dirs.tempFinal },
+      listInternalAssets: function () { return []; },
+      assessFinalVideo: eligibleComplete,
+      openPath: function () { return Promise.resolve(''); }
+    });
+
+    const scan = svc.scan({});
+    // 白名单根未扩大：final 组根就是 temp/videos/final，recorder 组根就是 temp/videos/recorder
+    expect(svc.getGroupRoot('final')).toBe(dirs.tempFinal);
+    expect(svc.getGroupRoot('recorder')).toBe(dirs.tempRecorder);
+    // ★ finalAssets 组**共用** final 的根（未新增任何目录）
+    expect(svc.getGroupRoot('finalAssets')).toBe(dirs.tempFinal);
+
+    // 把三个分组的 token 全部提交
+    const tokens = []
+      .concat(tokensOf(scan.groups.recorder))
+      .concat(tokensOf(scan.groups.final))
+      .concat(tokensOf(scan.groups.finalAssets));
+    const r = svc.purge({ tokens: tokens });
+
+    // ★ 六个受保护目录里的诱饵文件**一个都不能少**
+    made.forEach(function (m) {
+      expect(fs.existsSync(m.p)).toBe(true);
+    });
+    // ★ 白名单内的文件确实被删了（证明上面不是"什么都没删"的假阳性）
+    expect(fs.existsSync(inside.fin)).toBe(false);
+    expect(fs.existsSync(inside.sub)).toBe(false);
+    expect(fs.existsSync(inside.frz)).toBe(false);
+    expect(r.removedCount).toBe(3);
+    expect(r.failedCount).toBe(0);
+  });
+
+  // =============================================================
+  // K-U1 ～ K-U5 · UI 契约
+  // =============================================================
+
+  it('K-U1 · UI：合并后只展示两个真实目录（saved-videos/ 与 videos/）的统计，页面不存在字幕/静帧孤儿分区', async () => {
+    const svc = makeManualUiSvc();
+    manualSavedFile(svc, 'saved-a.mp4', 'SAVED');
+    manualRetainedFile(svc, 'abcdef12.webm', 'RETAINED');
+
+    const ui = bootUi(svc);
+    await ui.win.cfgVideoCacheScan();
+
+    const savedStat = ui.text('cfgCacheSavedStat');
+    expect(savedStat).toContain('待清理 1 个');
+    expect(savedStat).toContain('受保护 0 个');
+    expect(savedStat).toContain('合计 1 个');
+
+    const retainedStat = ui.text('cfgCacheRetainedStat');
+    expect(retainedStat).toContain('待清理 1 个');
+    expect(retainedStat).toContain('身份文件 1 个');
+
+    // ★ 字幕 / 静帧孤儿分区已彻底移除（DOM id 与文案 0 命中）
+    expect(HTML_SRC.indexOf('cfgCacheGroupFinalAssets')).toBe(-1);
+    expect(HTML_SRC.indexOf('cfgCacheFinalAssetsStat')).toBe(-1);
+    expect(HTML_SRC.indexOf('字幕与静帧孤儿')).toBe(-1);
+    // ★ 新 UI 只管理两个真实目录
+    expect(HTML_SRC).toContain('id="cfgCacheSavedStat"');
+    expect(HTML_SRC).toContain('id="cfgCacheRetainedStat"');
+  });
+  it('K-U2 · UI：新增原因码的中文映射齐备（linked-to-final / unparsable-name / linked-asset-* 等）', () => {
+    const required = [
+      'linked-to-final',
+      'unparsable-name',
+      'linked-asset-changed-since-scan',
+      'linked-asset-delete-failed',
+      'recently-modified',
+      'not-regular-file',
+      'symlink'
+    ];
+    required.forEach(function (code) {
+      const re = new RegExp("'" + code.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + "'\\s*:\\s*'([^']+)'");
+      const m = HTML_SRC.match(re);
+      expect(m).toBeTruthy();
+      expect(String(m[1]).length).toBeGreaterThan(0);
+    });
+    // ★ 'linked-asset-<reason>' 通配：后端会拼出 linked-asset-path-escape 等动态码，
+    //   UI 必须有 linked-asset- 前缀的兜底映射（否则用户会看到裸英文码）
+    const linkedAssetKeys = HTML_SRC.match(/'linked-asset-[a-z-]+'\s*:\s*'[^']+'/g) || [];
+    expect(linkedAssetKeys.length).toBeGreaterThan(0);
+  });
+
+  it('K-U2b · UI：后端可能抛出的每一个原因码都有中文映射（不得漏成裸英文）', () => {
+    // ★ 直接从**真实生产模块源码**里抽取所有字面量原因码，逐一要求 UI 有中文映射。
+    //   动态前缀（linked-asset- / sidecar-）单独处理。
+    const SRC = fs.readFileSync(path.join(ROOT, 'electron', 'video-cache-cleanup.js'), 'utf8').replace(/\r\n/g, '\n');
+    const codes = new Set();
+    let m;
+    const res = [
+      /push\([^,]+,[^,]+,[^,]+,\s*'(?:skipped|failed)',\s*'([^']+)'/g,
+      /\breason\s*=\s*'([^']+)'/g,
+      /\breason:\s*'([^']+)'/g,
+      /\bcode:\s*'([^']+)'/g,
+      /return \{ ok: false, reason: '([^']+)' \}/g
+    ];
+    res.forEach(function (re) {
+      while ((m = re.exec(SRC)) !== null) codes.add(m[1]);
+    });
+    expect(codes.size).toBeGreaterThan(10);
+    const missing = [];
+    codes.forEach(function (code) {
+      if (!code || code === 'linked-asset-' || code === 'sidecar-') return;   // 动态前缀
+      // linked-asset- 前缀的码：要求有对应的完整映射
+      if (code.indexOf('linked-asset-') === 0) {
+        if (!new RegExp("'" + code.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + "'\\s*:").test(HTML_SRC)) missing.push(code);
+        return;
+      }
+      if (!new RegExp("'" + code.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + "'\\s*:").test(HTML_SRC)) missing.push(code);
+    });
+    expect(missing).toEqual([]);
+  });
+
+  it('K-U3 · UI：页面不存在 finalAssets 分组与清理按钮；后端 openFolder 对该组安全拒绝', async () => {
+    // ★ 后端断言：真实生产 temp 缓存服务，原样保留
+    const svc = makeSvc();
+    const ui = bootUi(makeManualUiSvc());
+    await ui.win.cfgVideoCacheScan();
+
+    // ★ 合并后页面彻底不存在 finalAssets 分组 / 按钮（不是隐藏、不是注释保留）
+    expect(HTML_SRC).not.toMatch(/cfgCacheOpenFinalAssets/);
+    expect(HTML_SRC).not.toMatch(/cfgCacheGroupFinalAssets/);
+    expect(HTML_SRC).not.toMatch(/cfgCacheCleanFinalAssets/);
+    expect(HTML_SRC).not.toMatch(/cfgCacheClean\('finalAssets'\)/);
+    // ★ 新 UI 只有两个真实目录的打开文件夹入口
+    expect(HTML_SRC).toMatch(/cfgVideoOpenFolder\('retainedVideos'\)/);
+    expect(HTML_SRC).toMatch(/cfgVideoOpenFolder\('savedVideos'\)/);
+
+    // ★ 后端 openFolder 对 finalAssets 安全拒绝（invalid-group），绝不抛异常
+    const r = await svc.openFolder('finalAssets');
+    expect(r.ok).toBe(false);
+    expect(r.error).toBe('invalid-group');
+
+    // ★ 前端只允许两个真实分组：非法分组绝不发出请求
+    const before = ui.scanCalls();
+    await ui.win.cfgVideoOpenFolder('finalAssets');
+    expect(ui.scanCalls()).toBe(before);
+    expect(ui.text('cfgCacheResult')).toBe('分组无效');
+  });
+  it('K-U4 · UI：清理结果如实反映后端返回的删除数量与逐条结果', async () => {
+    const svc = makeManualUiSvc();
+    manualRetainedFile(svc, 'abcdef12.webm', 'VIDEO');
+    const ui = bootUi(svc, {
+      purgeFn: function (tokens) {
+        // ★ 模拟生产 purge 的真实返回（成功 1 条 + 跳过 1 条 + 失败 1 条）
+        return {
+          ok: true, removedCount: 1, skippedCount: 1, failedCount: 1, bytesFreed: 19,
+          items: [
+            { token: tokens[0], name: 'abcdef12.webm', group: 'retainedVideos', status: 'removed', reason: '', bytes: 5, detail: '' },
+            { token: 't2', name: 'sub-A.ass', group: 'retainedVideos', status: 'skipped', reason: 'changed-since-scan', bytes: 6, detail: '' },
+            { token: 't3', name: 'frz-A-0.png', group: 'retainedVideos', status: 'failed', reason: 'delete-failed', bytes: 8, detail: 'EPERM' }
+          ]
+        };
+      }
+    });
+    await ui.win.cfgVideoCacheScan();
+    expect(ui.win.cfgVideoCleanAskConfirm()).toBe(true);
+    await ui.win.cfgVideoConfirmOk();
+
+    const result = ui.text('cfgCacheResult');
+    // ★ 总数如实反映
+    expect(result).toContain('清理完成：成功 1 个，跳过 1 个，失败 1 个');
+    // ★ 失败项逐条列出（文件名 + 中文原因 + 后端 detail）
+    expect(result).toContain('失败项（未删除或未完全删除）：');
+    expect(result).toContain('frz-A-0.png');
+    expect(result).toContain('删除失败（delete-failed）');
+    expect(result).toContain('EPERM');
+    // ★ 跳过项逐条列出
+    expect(result).toContain('跳过项：');
+    expect(result).toContain('sub-A.ass');
+    expect(result).toContain('changed-since-scan');
+    expect(result).toContain('扫描后文件已变化');
+  });
+  it('K-U5 · UI：不可信文本一律走 textContent（UI 块内绝不出现 innerHTML 拼接），且 finalAssets 分区 id 已彻底移除', () => {
+    const i = HTML_SRC.indexOf('/* ===== 视频缓存管理（设置页 · 第七分区）=====');
+    const j = HTML_SRC.indexOf('/* ===== 视频缓存管理 END ===== */');
+    expect(i).toBeGreaterThan(-1);
+    expect(j).toBeGreaterThan(i);
+    const block = HTML_SRC.slice(i, j);
+    // ★ 整个 UI 块里不得有 innerHTML 赋值
+    expect(block).not.toMatch(/\.innerHTML\s*=/);
+    // ★ 旧 finalAssets 分区 id 必须彻底不存在
+    ['cfgCacheGroupFinalAssets', 'cfgCacheCleanFinalAssets', 'cfgCacheFinalAssetsStat', 'cfgCacheFinalAssetsReasons']
+      .forEach(function (id) {
+        expect(HTML_SRC.indexOf('id="' + id + '"')).toBe(-1);
+      });
+    // ★ 新 UI 的两个真实目录统计节点必须存在
+    ['cfgCacheSavedStat', 'cfgCacheSavedReasons', 'cfgCacheRetainedStat', 'cfgCacheRetainedReasons']
+      .forEach(function (id) {
+        expect(HTML_SRC).toContain('id="' + id + '"');
+      });
+  });
+  it('K-U6 · UI：清理入口一次性收集两个真实目录的可清理 token，确认文案含新目录标签', async () => {
+    const svc = makeManualUiSvc();
+    const savedFile = manualSavedFile(svc, 'saved-a.mp4', 'SAVED');
+    const retainedFile = manualRetainedFile(svc, 'abcdef12.webm', 'RETAINED');
+
+    const ui = bootUi(svc);
+    await ui.win.cfgVideoCacheScan();
+    const st = ui.getState();
+    expect(Array.isArray(st.tokens.savedVideos)).toBe(true);
+    expect(st.tokens.savedVideos.length).toBe(1);
+    expect(st.tokens.retainedVideos.length).toBe(1);
+    // 两者内容不同（不同的 token）
+    expect(st.tokens.savedVideos[0]).not.toBe(st.tokens.retainedVideos[0]);
+
+    // ★ 唯一清理入口：一次性收集两个真实目录的全部可清理项
+    expect(ui.win.cfgVideoCleanAskConfirm()).toBe(true);
+    expect(st.confirmTokens.length).toBe(2);
+    expect(st.confirmTokens).toContain(st.tokens.savedVideos[0]);
+    expect(st.confirmTokens).toContain(st.tokens.retainedVideos[0]);
+    // ★ 确认文案用的是新目录标签（不再是「字幕与静帧孤儿文件」）
+    const confirmText = ui.text('cfgCacheConfirmText');
+    expect(confirmText).toContain('保存的成品（saved-videos/）');
+    expect(confirmText).toContain('保留的录屏（videos/）');
+    expect(confirmText).toContain('文件数量：2 个');
+    expect(confirmText).not.toContain('字幕与静帧孤儿文件');
+    // ★ 打开确认本身绝不删除任何文件
+    expect(fs.existsSync(savedFile)).toBe(true);
+    expect(fs.existsSync(retainedFile)).toBe(true);
+  });
+  it('K-U7 · UI 端到端：走**真实生产 purge**，结果如实反映删除数量', async () => {
+    const svc = makeManualUiSvc();
+    const savedFile = manualSavedFile(svc, 'saved-a.mp4', 'SAVED');
+    const retainedFile = manualRetainedFile(svc, 'abcdef12.webm', 'RETAINED');
+
+    // ★ purge 走**真实生产实现**（真实 unlink），绝不是 stub
+    const ui = bootUi(svc, {
+      purgeFn: function (tokens) { return svc.purge({ tokens: tokens }); }
+    });
+    await ui.win.cfgVideoCacheScan();
+    expect(ui.win.cfgVideoCleanAskConfirm()).toBe(true);
+    await ui.win.cfgVideoConfirmOk();
+
+    const result = ui.text('cfgCacheResult');
+    // ★ 总数如实反映（2 个主目标）
+    expect(result).toContain('成功 2 个');
+    // ★ 磁盘上确实都没了
+    expect(fs.existsSync(savedFile)).toBe(false);
+    expect(fs.existsSync(retainedFile)).toBe(false);
+  });
+  it('K-U8 · UI 端到端：真实 purge 只删除可清理项，受保护文件一个都不动', async () => {
+    const svc = makeManualUiSvc();
+    const eligibleSaved = manualSavedFile(svc, 'saved-a.mp4', 'SAVED');
+    // 无保存标记 ⇒ 受保护（no-marker）
+    const protectedSaved = writeFileAt(svc.__saved, 'saved-b.mp4', 'PROTECTED', 20);
+    // 无 .meta.json 身份文件 ⇒ 受保护（no-sidecar）
+    const protectedRetained = writeFileAt(svc.__retained, 'bbbbbbbb.webm', 'PROTECTED', 20);
+
+    const ui = bootUi(svc, {
+      purgeFn: function (tokens) { return svc.purge({ tokens: tokens }); }
+    });
+    await ui.win.cfgVideoCacheScan();
+    const st = ui.getState();
+    // ★ 确认快照只包含可清理项
+    expect(st.tokens.savedVideos.length).toBe(1);
+    expect(st.tokens.retainedVideos.length).toBe(0);
+    expect(ui.win.cfgVideoCleanAskConfirm()).toBe(true);
+    expect(st.confirmTokens.length).toBe(1);
+    await ui.win.cfgVideoConfirmOk();
+
+    const result = ui.text('cfgCacheResult');
+    expect(result).toContain('成功 1 个');
+    // ★ 可清理项真的从磁盘消失
+    expect(fs.existsSync(eligibleSaved)).toBe(false);
+    // ★ 受保护文件一个都没动
+    expect(fs.existsSync(protectedSaved)).toBe(true);
+    expect(fs.existsSync(protectedRetained)).toBe(true);
+    // ★ 受保护原因如实展示
+    expect(ui.text('cfgCacheSavedReasons')).toContain('缺少保存标记');
+    expect(ui.text('cfgCacheRetainedReasons')).toContain('缺少 .meta.json 身份文件');
+  });
+});
+

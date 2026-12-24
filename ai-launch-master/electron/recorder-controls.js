@@ -2,13 +2,13 @@
 //
 // 目的：
 //   让「开始 / 暂停·恢复 / 停止」三个按钮**位于 Rokit 主窗口之外**，
-//   因此它们永远不会出现在录制画面里（录制对象是主窗口本身）。
+//   因此它们永远不会出现在录制画面里（录制对象是用户选择的目标窗口）。
 //
 // 设计要点：
 //   1) 独立 BrowserWindow（frame:false / 小尺寸 / alwaysOnTop）→ 不是主窗口的一部分。
-//   2) 窗口标题**故意不含 "Rokit"**：捕获源识别（ai-demo.js 的 isRokitWindow）
-//      靠 /rokit/i.test(title) 匹配主窗口；控制条标题若含 Rokit 会被误判成主窗口
-//      → 进而被 desktopCapturer 当成"要录的窗口"，把控制条录进画面。
+//   2) 窗口标题固定为 `Recorder Controls`（**唯一且稳定**）：主进程据此**精确识别并排除**
+//      控制条窗口（目标窗口候选里只排除它，不排除 Rokit 主窗口 —— v1.29 起用户可以录 Rokit 自身）。
+//      控制条是悬浮置顶小窗，选它当录制目标会把控制条录进画面，且置顶会挡住被录内容。
 //   3) 位置跟随主窗口：贴在主窗口**外侧**（默认右侧；右侧放不下时自动改到左侧），
 //      主窗口移动 / 缩放 / 最大化时同步跟随。
 //   4) 控制条只与主进程通信；主进程再把动作转发给主窗口的 renderer。
@@ -27,7 +27,8 @@ const logger = (() => {
   try { return require('./logger'); } catch (_e) { return { info() {}, warn() {}, error() {} }; }
 })();
 
-// 控制条窗口标题：绝不能包含 "Rokit"（会被 isRokitWindow 误判）
+// 控制条窗口标题：唯一且稳定，用于主进程**精确识别并排除**控制条窗口
+// （不是靠「标题不含 Rokit」这种间接推断 —— v1.29 起不再按标题含 Rokit 过滤）
 const CONTROLS_TITLE = 'Recorder Controls';
 
 // 控制条尺寸与间距
@@ -269,11 +270,17 @@ function releaseControlsResources(win, gen) {
 
 // ---------- 窗口创建 ----------
 
-function createControlsWindow(mainWindow) {
+// opts.focus === false ⇒ 只显示、**不抢焦点**（录屏开始前刚把目标窗口激活到前台，
+//   控制条不得把焦点从目标窗口抢回来；其余调用点行为不变）
+function createControlsWindow(mainWindow, opts) {
+  const focus = !(opts && opts.focus === false);
   if (controlsWin && !controlsWin.isDestroyed()) {
     attachedMainWindow = mainWindow || attachedMainWindow;
     syncPosition();
-    try { controlsWin.show(); controlsWin.focus(); } catch (_e) {}
+    try {
+      if (focus) { controlsWin.show(); controlsWin.focus(); }
+      else { controlsWin.showInactive(); }
+    } catch (_e) {}
     return controlsWin;
   }
   attachedMainWindow = mainWindow || attachedMainWindow;
@@ -307,7 +314,7 @@ function createControlsWindow(mainWindow) {
   try { controlsWin.setAlwaysOnTop(true, 'screen-saver'); } catch (_e) {}
   try { controlsWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: false }); } catch (_e) {}
 
-  // 控制条绝不能被当成"要录的主窗口"
+  // 控制条绝不能被当成"要录的窗口"（主进程按标题精确排除本窗口）
   try { controlsWin.setTitle(CONTROLS_TITLE); } catch (_e) {}
 
   // W-2：closed 回调只清理"自己这一代"：
@@ -354,7 +361,8 @@ function createControlsWindow(mainWindow) {
       return;
     }
     syncPosition();
-    win.show();
+    if (focus) { win.show(); }
+    else { try { win.showInactive(); } catch (_e) { win.show(); } }
     // 把当前状态同步给控制条（可能已错过首次推送）
     pushState(currentState, currentDurationSec, gen);
   }).catch(function (err) {
@@ -369,8 +377,8 @@ function createControlsWindow(mainWindow) {
   return controlsWin;
 }
 
-function showControls(mainWindow) {
-  createControlsWindow(mainWindow);
+function showControls(mainWindow, opts) {
+  createControlsWindow(mainWindow, opts);
 }
 
 function hideControls() {
@@ -426,8 +434,10 @@ function registerIpc(ipcMainRef, deps) {
   });
 
   // 主窗口 renderer → 主进程：显示 / 隐藏控制条
-  ipcMainRef.handle('recorder-controls:show', function () {
-    showControls(d.getMainWindow ? d.getMainWindow() : null);
+  ipcMainRef.handle('recorder-controls:show', function (_e, payload) {
+    const p = payload || {};
+    // focus 默认 true（既有行为）；renderer 显式传 { focus:false } 时不抢焦点
+    showControls(d.getMainWindow ? d.getMainWindow() : null, { focus: p.focus !== false });
     return { ok: true };
   });
   ipcMainRef.handle('recorder-controls:hide', function () {
