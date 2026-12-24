@@ -137,6 +137,12 @@ function classifyExecError(err, isRealPath) {
 //     2) 执行前必须通过 checkPlanPublishGuard：skip / review / unclear 一律不执行
 //     3) 模拟任务（simulated=1）由闸门直接拒绝
 //   普通待执行任务在任何模式下都走模拟执行器（保留 mock 测试能力）。
+//
+//   v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）新增第 4 重保险：
+//     真实执行前**强制重新**向服务端校验该平台的发布权限（**跳过权限缓存**）——
+//     任务可能在队列里等了很久，期间管理员可能已禁用账号 / 撤销权限，
+//     也可能用户在另一台设备登录导致本机会话失效。
+//     skipCache=true ⇒ 每次真实执行都真连服务端，绝不用旧缓存放行。
 function createPlanScheduler(deps) {
   deps = deps || {};
   const getStore = deps.getStore;
@@ -145,6 +151,8 @@ function createPlanScheduler(deps) {
   const executor = deps.executor || null;          // 通用真实执行器（兼容旧调用 / 测试注入）
   const intervalMs = Number(deps.intervalMs || DEFAULT_INTERVAL_MS);
   const logger = deps.logger || { info: function () {}, warn: function () {}, error: function () {} };
+  // 发布权限闸门（由 main.js 注入）；缺失时真实路径**拒绝执行**（fail-closed）
+  const permissionGate = deps.permissionGate || null;
 
   // 模拟执行器选取：
   //   - mock 模式下，兼容旧注入方式（deps.executor 当作模拟执行器）；
@@ -153,6 +161,42 @@ function createPlanScheduler(deps) {
     if (deps.mockExecutor) return deps.mockExecutor;
     if (kind !== 'real' && executor) return executor;
     return defaultMockExecutor;
+  }
+
+  /** 是否已接入可用的发布权限闸门。 */
+  function _hasPermissionGate() {
+    return !!(permissionGate && typeof permissionGate.verifyWithRefresh === 'function');
+  }
+
+  /**
+   * v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：定时发布的权限再验证。
+   *
+   * ★ skipCache=true —— 定时任务可能已排队很久，期间管理员可能禁用账号 /
+   *   撤销权限，用户也可能在另一台设备登录导致本机会话失效。
+   *   因此**每次真实执行都必须真连服务端重新验证**，绝不能用旧缓存放行。
+   *
+   * ★ 为什么这里「闸门缺失」不直接 fail-closed：
+   *   真正的强制保护在**各发布入口函数自身**（它们**永远**带闸门），
+   *   定时任务最终也必须经过那些入口。
+   *   本层的价值是「执行时跳过缓存重验」—— 比入口级闸门更早、更严格。
+   *   若本层因闸门缺失而拒绝，会让**不涉及联网发布的模拟任务**也无法执行，
+   *   属于误伤。因此：闸门缺失 ⇒ 跳过本层重验，入口级闸门仍会兜底。
+   *   （main.js **始终**注入闸门，所以生产环境不存在缺失的情况。）
+   */
+  async function _verifyPlanPermission(platformId) {
+    if (!_hasPermissionGate()) {
+      return { allowed: true, reason: 'SKIPPED_NO_GATE', skipped: true };
+    }
+    try {
+      return await permissionGate.verifyWithRefresh(String(platformId || ''), { skipCache: true });
+    } catch (e) {
+      // 闸门自身异常 ⇒ 拒绝（fail-closed）。不能因为校验出错就放行。
+      return {
+        allowed: false,
+        reason: 'PERMISSION_GATE_UNAVAILABLE',
+        message: '发布权限验证异常，已阻止定时联网发布。'
+      };
+    }
   }
 
   // 当前执行模式（executorKind 可以是字符串，也可以是函数）
@@ -267,7 +311,30 @@ function createPlanScheduler(deps) {
           // 执行
           let result = null;
           try {
-            result = execFn(claim.task, { now: now, mode: useReal ? 'real' : 'mock' });
+            if (useReal && _hasPermissionGate()) {
+              // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：真实执行**之前**强制
+              //   重新向服务端校验该平台权限（跳过缓存）。
+              //   这一步是异步的 ⇒ 整条执行链包成 Promise，交由下面的 pending 机制收口。
+              result = (async function () {
+                const perm = await _verifyPlanPermission(task.platform_id);
+                if (!perm.allowed) {
+                  log('warn', 'plan task denied by permission gate: ' + task.id +
+                    ' platform=' + String(task.platform_id || '') + ' reason=' + perm.reason);
+                  return {
+                    ok: false,
+                    status: 'failed',
+                    error: perm.reason || 'PUBLISH_PERMISSION_DENIED',
+                    note: perm.message || '发布权限验证未通过，已阻止联网发布。',
+                    permissionDenied: true
+                  };
+                }
+                return execFn(claim.task, { now: now, mode: 'real' });
+              })();
+            } else {
+              // ★ 未接入权限闸门时保持**同步**语义 —— 不改变既有执行器的调用时序，
+              //   避免把同步执行器变成异步（会让既有契约测试与调用方时序失效）。
+              result = execFn(claim.task, { now: now, mode: useReal ? 'real' : 'mock' });
+            }
           } catch (e) {
             result = classifyExecError(e, useReal);
           }

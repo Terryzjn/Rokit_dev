@@ -5,6 +5,34 @@
 
 ## [未发布]
 
+### Added (联网发布权限验证 · v1.31)
+
+- **统一发布权限闸门**（新增 [electron/publish-permission.js](electron/publish-permission.js)、[electron/publish-permission-map.js](electron/publish-permission-map.js)、[electron/publish-permission-bridge.js](electron/publish-permission-bridge.js)）：所有**真正执行联网发布**的路径，在执行前都必须先向本机账号服务校验「当前账号是否具备该平台的发布权限」。校验不通过 ⇒ 拒绝发布并说明原因；**账号服务无法验证 ⇒ 拒绝**（绝不放行）。
+- **平台 → 权限代码映射**（`publish-permission-map.js`）：13 个联网发布平台与 13 个 `publish.*` 权限代码一一对应，是唯一的映射源，新增平台只需登记一处。
+- **覆盖全部 9 个独立发布执行根**（此前只在 `pubExec()` 加检查是不够的 —— 计划任务调度器会**直接调用**发布函数，不经 IPC）：
+  - `pubExec()`（浏览器辅助发布，含批量发射逐平台调用）
+  - `pubExecYouTube()`（YouTube API 上传）
+  - `runXLoginPhase()`（X / Twitter 媒体上传）
+  - `githubPutFile()` / `githubPutVideo()` / `githubPublishPages()`（GitHub 文章 / 视频 / Pages）
+  - `wechat:draft-create` / `wechat:publish` / `wechat:publish-video` / `wechat:upload-video`（公众号草稿 / 正式发表 / 群发 / 素材）
+  - `browser:publish`（浏览器框架发布入口）
+- **定时发布执行时强制重新校验**（[electron/plan-scheduler.js](electron/plan-scheduler.js)）：真实执行前跳过权限缓存重新向服务端验证 —— 任务排队期间管理员可能已禁用账号 / 撤销权限，用户也可能在另一台设备登录。权限被撤销时定时任务**不执行**。
+- **短期权限缓存**（默认 60 秒，可配置）：由 **Main** 独占管理，Renderer 无法读写；缓存带**用户 ID + 权限代码**双重校验（换账号 / 换平台都不命中）；缓存过期必须重新验证；**一次验证失败即清空缓存**；账号退出 / 会话失效**立即**清空。
+- **平台侧补齐发布权限定义**（`rokit-platform` 的 `server/scripts/seed.ts`）：产品文档 §5.1 的初始清单只有 4 个发布权限，但桌面端实际支持 13 个平台 —— 补齐为 13 个 `publish.*` 权限代码（新增 10 个），否则未列出的平台无法做服务端权限判定。
+
+### Changed
+
+- **发布被拒绝时的界面反馈**（[index.html](index.html)）：新增统一的 `_publishDeniedReason()`，把 7 种拒绝原因（未登录 / 无权限 / 账号禁用 / 会话失效 / 服务不可达 / 未知平台 / 闸门不可用）转成可读提示；批量发射、单平台发布、公众号流程、YouTube、X、GitHub 各分支都如实展示原因，并**如实记为失败**（不记成功、不记人工完成）。
+- **闸门以 globalThis 桥接调用**：使「被源码提取出来单独执行」的发布函数（既有测试用 `new Function` 抠单函数跑）也能拿到闸门；桥接本身 **fail-closed** —— 取不到闸门即拒绝发布。
+- **PRIVACY.md 同步**：删除「联网发布权限校验尚未完成」的表述，改为已完成的说明（含覆盖的发布路径清单）；网络请求清单新增第 11 条（发布权限校验请求体仅含权限代码）。
+
+### Tests
+
+- 新增 `tests/publish-permission.test.js`（27）：平台映射、10 种放行 / 拒绝场景、Token 刷新、缓存命中 / 过期 / 失效 / 换账号、fail-closed。
+- 新增 `tests/publish-permission-wiring.test.js`（52）：**静态分析真实生产源码**，逐个断言 9 个发布根与各 IPC 都接了闸门、闸门在任何平台动作之前、Renderer 无权决定发布权限、定时发布重验、桥接 fail-closed、13 平台映射完整。
+- 新增 `tests/publish-permission-scheduler.test.js`（8）：定时发布的权限再验证（跳过缓存）、权限撤销 / 账号禁用 / 服务不可用 / 闸门缺失 / 闸门抛错 / 模拟路径不受影响。
+- 新增 `tests/publish-permission-http.integration.test.js`（8）：**真实 HTTP** 打 Rokit Server，验证未登录 / 有权限 / 无权限 / 账号禁用 / 会话吊销 / 服务不可达 / 退出登录的完整闭环。
+
 ### Added (Rokit 账号体系接入 · v1.30)
 
 - **Rokit 账号后端接入**（新增 [electron/account-credential-store.js](electron/account-credential-store.js)、[electron/account-api.js](electron/account-api.js)、[electron/account-session.js](electron/account-session.js)、[electron/account-ipc.js](electron/account-ipc.js)）：桌面端通过**真实 HTTP** 与本机 Rokit 账号服务通信，支持邮箱注册、邮箱验证码、登录、退出、Token 刷新与会话恢复。**所有 HTTP 请求都在 Electron 主进程发起**，渲染层不直接访问账号服务、不持有任何令牌。

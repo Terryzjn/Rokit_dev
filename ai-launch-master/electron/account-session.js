@@ -54,6 +54,20 @@ let refreshInFlight = null;
 // 状态变化通知回调（由 main.js 注册，转发给 Renderer）
 let statusListener = null;
 
+/**
+ * v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：本地认证状态被清除时的回调。
+ *
+ * 由 main.js 注册，用来**立即**清空发布权限缓存。
+ * 做成回调而不是直接 require，是为了让 account-session 不依赖发布模块
+ * （保持阶段 3 模块的独立性与可测试性）。
+ */
+let onAuthStateCleared = null;
+
+/** 注册「认证状态被清除」回调（main.js 调用）。 */
+function setAuthStateClearedHandler(fn) {
+  onAuthStateCleared = typeof fn === 'function' ? fn : null;
+}
+
 function logger() {
   try { return require('./logger'); } catch (_e) { return { info() {}, warn() {}, error() {} }; }
 }
@@ -150,6 +164,14 @@ async function clearLocalSession(reason) {
     await credentialStore.clearCredentials();
   } catch (e) {
     logger().warn('[account-session] clear credentials failed', { error: String((e && e.message) || e) });
+  }
+  // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：本地认证状态被清除时
+  //   **立即**清空发布权限缓存 —— 退出登录 / 会话失效 / 账号被禁用后，
+  //   绝不允许旧的权限缓存继续放行联网发布。
+  try {
+    if (typeof onAuthStateCleared === 'function') onAuthStateCleared(reason);
+  } catch (e) {
+    logger().warn('[account-session] auth-cleared hook failed', { error: String((e && e.message) || e) });
   }
   state.status = reason === 'account-disabled' ? 'session-invalid' : (reason === 'logout' ? 'signed-out' : 'session-invalid');
   state.account = null;
@@ -566,6 +588,7 @@ module.exports = {
   loadPermissions,
   getStatusView,
   onStatusChange,
+  setAuthStateClearedHandler,
   currentBaseUrl,
   _resetState
 };

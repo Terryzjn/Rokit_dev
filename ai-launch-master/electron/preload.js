@@ -49,7 +49,8 @@ contextBridge.exposeInMainWorld('api', {
   recorderListSessions: () => ipcRenderer.invoke('recorder:list-sessions'),
   recorderProbe: (path) => ipcRenderer.invoke('recorder:probe', { path: path }),
   // 手动录屏控制条（独立窗口）：主窗口 renderer 显示/隐藏控制条 + 推送录制状态
-  recorderControlsShow: () => ipcRenderer.invoke('recorder-controls:show'),
+  //   payload.focus === false ⇒ 只显示不抢焦点（录屏开始前刚激活目标窗口时使用）
+  recorderControlsShow: (payload) => ipcRenderer.invoke('recorder-controls:show', payload || {}),
   recorderControlsHide: () => ipcRenderer.invoke('recorder-controls:hide'),
   recorderControlsSetState: (payload) => ipcRenderer.invoke('recorder-controls:set-state', payload || {}),
   recorderControlsState: () => ipcRenderer.invoke('recorder-controls:state'),
@@ -71,6 +72,10 @@ contextBridge.exposeInMainWorld('api', {
   captureProbe: (payload) => ipcRenderer.invoke('capture:probe', payload || {}),
   // v1.20：返回 Rokit 主窗口的真实屏幕坐标（用于 preview 与录制边界校验）
   captureGetRokitBounds: () => ipcRenderer.invoke('capture:get-rokit-bounds'),
+  // 目标软件录屏：让用户选定要录制的目标窗口（主进程复用既有选择器，候选已排除 Rokit 自身）
+  captureChooseTargetSource: () => ipcRenderer.invoke('capture:choose-target-source'),
+  // 目标软件录屏：目标窗口是否仍然存在（轻量探测，不取缩略图）
+  captureSourceAlive: (payload) => ipcRenderer.invoke('capture:source-alive', payload || {}),
   // 视频后处理（ffmpeg-static）
   videoProcess: (input, opts) => ipcRenderer.invoke('video:process', { input: input, opts: opts }),
   videoMetadata: (input) => ipcRenderer.invoke('video:metadata', { input: input }),
@@ -114,7 +119,20 @@ contextBridge.exposeInMainWorld('api', {
   setMainWork: (id) => ipcRenderer.invoke('works:set-main', id),
   clearMainWork: (id) => ipcRenderer.invoke('works:clear-main', id),
   // v1.8：我的作品 → GitHub 数据刷新（仅更新 star，全量并发 + 单点失败保留旧数据）
+  //   保留向后兼容（旧签名不变）；新链路请用下面的 scheduleStatsRefresh。
   refreshGithubStats: (works) => ipcRenderer.invoke('works:refresh-github-stats', works),
+  // ROKIT-PRODUCT-METRICS-BACKGROUND-REFRESH-001：后台调度刷新（**不等待网络**）。
+  //   主进程立即返回 { ok:true, scheduled:true|false }，真实统计结果稍后通过
+  //   'works:stats-updated' 推送回渲染层（见 onStatsUpdated）。
+  scheduleStatsRefresh: (payload) => ipcRenderer.invoke('works:schedule-stats-refresh', payload),
+  // 后台统计结果推送（主进程 → renderer）：payload = { updates:[...], done:true }
+  //   返回取消订阅函数。
+  onStatsUpdated: (cb) => {
+    if (typeof cb !== 'function') return function () {};
+    const listener = function (_event, payload) { try { cb(payload); } catch (_e) {} };
+    ipcRenderer.on('works:stats-updated', listener);
+    return function () { ipcRenderer.removeListener('works:stats-updated', listener); };
+  },
   // 发布记录
   listPubs: () => ipcRenderer.invoke('pubs:list'),
   addPub: (r) => ipcRenderer.invoke('pubs:add', r),
@@ -252,6 +270,16 @@ contextBridge.exposeInMainWorld('api', {
       protectPath: String(p.protectPath || '')
     });
   },
+  // ── 手动清理（设置页 · 用户主动保存的视频）────────────────────────────
+  // 三个窄范围 API，与主进程 IPC channel 一一对应：
+  //   manual-cleanup:scan         —— 无参数；不接受任何路径参数
+  //   manual-cleanup:open-folder  —— 只接受 'savedVideos' | 'retainedVideos'
+  //   manual-cleanup:purge        —— 只接受 { tokens: string[] }
+  // ★ 不透传 dryRun（对齐既有 videoCachePurge 的做法），不暴露任何路径 / 文件名参数；
+  //   renderer 只能提交扫描阶段拿到的一次性 token。
+  manualCleanupScan: () => ipcRenderer.invoke('manual-cleanup:scan'),
+  manualCleanupOpenFolder: (group) => ipcRenderer.invoke('manual-cleanup:open-folder', { group: String(group || '') }),
+  manualCleanupPurge: (tokens) => ipcRenderer.invoke('manual-cleanup:purge', { tokens: Array.isArray(tokens) ? tokens.map(String) : [] }),
   // 抓取作品信息（GitHub / 普通网址）
   fetchMeta: (url) => ipcRenderer.invoke('fetch:meta', url),
   // 自动发布浏览器（内置登录态自动填表/发布）
@@ -267,8 +295,10 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.on('youtube:upload-progress', listener);
     return function () { ipcRenderer.removeListener('youtube:upload-progress', listener); };
   },
+  // v1.29（ROKIT-WECHAT-CREDENTIAL-ENCRYPTION-001）：
+  //   `wechatCredentialsLoad` 已移除 —— 它会把明文 AppID / AppSecret 回传给 Renderer。
+  //   Renderer 只能查询「是否已配置」（status）、提交新凭据（save）、删除凭据（clear）。
   wechatCredentialsStatus: () => ipcRenderer.invoke('wechat:credentials-status'),
-  wechatCredentialsLoad: () => ipcRenderer.invoke('wechat:credentials-load'),
   wechatCredentialsSave: (values) => ipcRenderer.invoke('wechat:credentials-save', values),
   wechatCredentialsClear: () => ipcRenderer.invoke('wechat:credentials-clear'),
   wechatDraftCreate: (payload) => ipcRenderer.invoke('wechat:draft-create', payload),

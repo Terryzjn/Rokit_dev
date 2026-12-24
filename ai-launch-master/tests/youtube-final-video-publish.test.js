@@ -57,6 +57,12 @@ function makeResolveFinalVideoFile(userDataDir) {
 }
 
 // ---- 生产实现：pubExecYouTube（只上传最终成品，没有任何原始资产回退）
+//
+// ★ v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：发布前会先过账号权限闸门。
+//   本用例测的是「上传链路」（成品视频解析 / 上传调用），不是权限；
+//   但生产代码里的闸门是 fail-closed 的（取不到闸门 ⇒ 拒绝发布），
+//   所以这里必须显式装一个**放行**的闸门替身，否则测的就不是上传逻辑了。
+//   权限闸门本身由 tests/publish-permission*.test.js 单独覆盖。
 function makePubExecYouTube(deps) {
   const text = extractFn(MAIN_SRC, 'async function pubExecYouTube(payload)');
   const factory = new Function(
@@ -69,6 +75,19 @@ function makePubExecYouTube(deps) {
     deps.logger,
     function () { /* onProgress 替身 */ }
   );
+}
+
+/**
+ * 装一个放行的权限闸门替身（供「提取式执行」的发布函数使用）。
+ * 生产环境由 main.js 装真实闸门；此处只为让上传逻辑用例聚焦自身职责。
+ */
+function installPermissiveGate() {
+  globalThis.__rokitPublishGate = async function (platformId) {
+    return { allowed: true, reason: '', permission: 'publish.' + platformId };
+  };
+  globalThis.__rokitPublishDeniedResult = function (platformId, gate) {
+    return { status: 'denied', ok: false, error: 'DENIED', permission: '', note: '', platformId: platformId };
+  };
 }
 
 function makeLogger() {
@@ -89,10 +108,14 @@ describe('YouTube 发布：只上传字幕 + AI 配音最终成品 MP4', functio
     userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokit-yt-final-'));
     finalDir = path.join(userDataDir, 'temp', 'videos', 'final');
     fs.mkdirSync(finalDir, { recursive: true });
+    // v1.31：装放行的权限闸门替身（见 installPermissiveGate 的说明）
+    installPermissiveGate();
   });
 
   afterAll(function () {
     try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch (_e) {}
+    try { delete globalThis.__rokitPublishGate; } catch (_e) {}
+    try { delete globalThis.__rokitPublishDeniedResult; } catch (_e) {}
   });
 
   function makePublisher() {

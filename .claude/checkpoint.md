@@ -5,7 +5,7 @@
 > 详细过程、测试数据、逐项验收证据 → 独立报告（见 §3 索引）；无报告支撑的历史章节 → `Reports/ROKIT-CHECKPOINT-HISTORY-ARCHIVE-001.md`。
 > **目标 ≤ 300 行 / ≤ 5k token**（超过时优先检查是否混入了应归档的详细资料）。
 
-**最后更新**：2026-12-18（M3 · ROKIT-STAGE3-DESKTOP-ACCOUNT-INTEGRATION-001 **已交付**；Rokit 账号体系接入桌面端完成）
+**最后更新**：2026-12-19（M3 · ROKIT-STAGE4-PUBLISH-PERMISSION-001 **已交付**；联网发布权限验证与统一保护完成）
 
 ---
 
@@ -15,7 +15,7 @@
 |---|---|
 | 项目 | Rokit（`C:\workspace\rokit`），Electron 应用在 `ai-launch-master/` |
 | 数据中心 | `C:\AgentHubData`（权威；`C:\workspace\AgentHubData` 是**历史遗留空目录**，禁止使用） |
-| 当前会话任务 | `ROKIT-STAGE3-DESKTOP-ACCOUNT-INTEGRATION-001` **已完成并交付** |
+| 当前会话任务 | `ROKIT-STAGE4-PUBLISH-PERMISSION-001` **已完成并交付** |
 | **进行中任务** | **无** |
 | **未完成任务** | **无**（详见 §2） |
 | 数据中心登记 | Rokit **未登记**（`PROJECT-REGISTRY.json` 只有 `PRJ-AGENTHUB`）⇒ `projects/ROKIT/` 不存在且**未经授权不得创建** |
@@ -30,6 +30,7 @@
 
 | # | 任务 | 状态 | 报告位置 |
 |---|---|---|---|
+| T-0g | `ROKIT-STAGE4-PUBLISH-PERMISSION-001` 联网发布权限验证与统一保护（统一闸门 + 9 个发布根全覆盖 + 定时发布重验 + 权限缓存） | ✅ 已完成（M3 实施并自验；新增 189 项测试全绿；全量回归 66 失败 = 66 基线，**0 新增**；独立验收脚本 37/37 + 真实 HTTP 8/8） | 本次会话交付报告（闸门模块：`electron/publish-permission*.js`） |
 | T-0f | `ROKIT-STAGE3-DESKTOP-ACCOUNT-INTEGRATION-001` Rokit 账号体系接入桌面端（邮箱注册/验证码/登录/退出、Access+Refresh Token 轮换、单设备会话、账号设置分区） | ✅ 已完成（M3 实施并自验；新增 94 项测试全绿；全量回归 66 失败 = 66 基线，**0 新增**；独立验收脚本 32/32） | 本次会话交付报告（账号模块：`electron/account-*.js` + `renderer-utils/account-panel.js`） |
 | T-0e | `ROKIT-ROKIT-SELF-RECORDING-001` 录屏选窗**取消对 Rokit 自身窗口的排除**（可录 Rokit 自身界面） | ✅ 已完成（M3 独立验收通过；录屏相关 111/111；独立脚本 22/22；全量回归 66 失败 = 66 基线，**0 新增**） | 报告 `Reports/ROKIT-ROKIT-SELF-RECORDING-001-M3-IMPLEMENTATION-001.md` |
 | T-0d | `ROKIT-WECHAT-CREDENTIAL-ENCRYPTION-001` 公众号 AppID/AppSecret **本机加密存储**（safeStorage 主存 + keytar 镜像）+ 移除明文回传 Renderer 的 IPC 通道 | ✅ 已完成（M3 独立验收通过；全量回归 66 失败 = 66 基线，**0 新增**；独立脚本 30/30） | 报告 `Reports/ROKIT-WECHAT-CREDENTIAL-ENCRYPTION-001-M3-IMPLEMENTATION-001.md` |
@@ -83,6 +84,7 @@
 | A-3 | **Electron 真机点检**（T-0d 公众号凭据加密存储） | ❌ **未完成**。代码与自动化验收全部完成（单元 27 + 集成 9 + IPC 28 + 往返 12 + 契约守卫 4 + 独立脚本 30/30；微信相关 294 例全绿；全量回归 66 失败 = 66 基线）。但**未在真实 Electron 运行时**验证 `safeStorage.isEncryptionAvailable()` 实际返回值与设置页观感 —— 本机 Electron 无法启动（退出码 `-2147483645`，与本次改动无关，已用最小无关主进程复现） | 需在真机运行 Rokit → 设置 → 公众号草稿，确认：① 三个「已配置」徽章正确显示、② 三个输入框为空（不回显）、③ 保存后提示正确、④ 清除后徽章复位、⑤「测试连接」可用。**依据见 `Reports/ROKIT-WECHAT-CREDENTIAL-ENCRYPTION-001-M3-IMPLEMENTATION-001.md` §11 L-1** |
 | A-4 | **Electron 真机点检**（T-0e 录屏可选 Rokit 自身） | ❌ **未完成**。代码与自动化验收全部完成（录屏相关 111/111 + 独立脚本 22/22；全量回归 66 失败 = 66 基线）。但**未在真实 Electron 运行时**点检录屏选窗列表 —— 本机 Electron 无法启动（退出码 `-2147483645`，与本次改动无关） | 需在真机运行 Rokit → 手动录屏 → 选窗，确认：① 列表中**能看到** Rokit 主窗口、② 选中后能正常录制 Rokit 界面、③ **选不到**录屏控制条、④ 选其它软件仍正常、⑤ 停止与保存正常。**依据见 `Reports/ROKIT-ROKIT-SELF-RECORDING-001-M3-IMPLEMENTATION-001.md` §8 L-1** |
 | **A-5** | **Electron 真机点检**（T-0f Rokit 账号接入） | ❌ **未完成（环境限制，非代码问题）**。代码 + 自动化验收全部完成：新增 **94 项**测试（单元 + DOM stub + **真实 HTTP** 集成）+ 独立验收脚本 **32/32**；全量回归 66 失败 = 66 基线，**0 新增**。但**未能在真实 Electron 运行时**点检账号界面 —— 本机 `electron.exe .` 退出码 `-2147483645`；**把本次改动全部 stash 掉后仍然同样失败**（已实测复现）⇒ 纯环境问题 | 需在真机运行 Rokit → 设置 → Rokit 账号，确认：① 未登录时显示「未登录」+ 登录/注册表单、② 注册能拿到验证码并注册成功、③ 登录后显示邮箱/ID/权限、④ 退出后回到未登录、⑤ 设置页**其它分区不受影响**、⑥ 账号服务未启动时本地创作/作品/素材照常可用、⑦ 重启应用后登录状态恢复 |
+| **A-6** | **Electron 真机点检**（T-0g 联网发布权限验证） | ❌ **未完成（环境限制，同 A-5）**。代码 + 自动化验收全部完成：新增 **189 项**测试（单元 + **静态源码接线守卫** + 真实 HTTP 集成）+ 独立验收脚本 **37/37** + 真实 HTTP 闭环 **8/8**；全量回归 66 失败 = 66 基线，**0 新增**，失败分布逐文件一致。**静态守卫已逐个证明 9 个发布根 + 各 IPC 都在执行前接入闸门**（`tests/publish-permission-wiring.test.js`）。但**未能在真实 Electron 运行时**点检：① 账号服务未启动时点击发布 → 应被拒绝并提示；② 未登录点击发布 → 应提示先登录；③ 有权限 → 应正常发布；④ 管理员后台撤销该平台权限 → 客户端最迟 60 秒内被拒 | 需在真机运行 Rokit → 设置 → Rokit 账号登录 → 触发发布，观察拒绝提示与「本地功能仍可用」；并在 `rokit-platform` 后台禁用该账号后复测。**用户计划在主要功能基本完成后集中做真机测试** |
 
 ---
 
@@ -206,6 +208,8 @@
 | **P-11** | ⚠️ **行尾陷阱（2026-12-18 T-0f 实测踩坑，必读）** | 本仓库 `core.autocrlf=true` ⇒ **git stash push/pop 会把工作区文件重新检出为 CRLF**。而用户原始未提交状态是 **LF**（用 LF 编辑器改的）。`tests/p02-delete-side-fail-open.test.js` 的「O1-T6 函数首行逐字不变」断言**依赖 LF**（CRLF 时 `lines[0]` 带 `\r` ⇒ 失败）⇒ **一次 stash 往返就会让基线凭空多出 1 条失败**（67 vs 66），且 `git diff --stat` 会出现「整文件重写」（694 insertions / 29 deletions 而非实际改动行数）。**规避**：① 在本仓库**尽量不用 `git stash`**（改用 `git worktree add` 到临时目录做对照实验）；② 若已用 stash，先把受影响文件转回 LF（`fs.readFileSync(f,'utf8').replace(/\r\n/g,'\n')`）再跑测试；③ 判定「是否我引入的回归」时，**必须对照 `git diff --stat` 的增删行数是否与实际改动相符** |
 | **P-12** | ⚠️ **Electron GUI 在本机无法启动（再次确认，2026-12-18 T-0f）** | `electron.exe .` 退出码 **`-2147483645`**，与 `app.whenReady()` 无关（最小无关主进程同样复现）。**用 `git stash` 把本次改动全部撤掉后仍然同样失败** ⇒ 纯环境问题，与任何代码改动无关。⇒ **真机点检必须如实报告为「未完成（环境限制）」，不得报告为已通过**。可用的替代：`ELECTRON_RUN_AS_NODE=1` 下 `require('electron')` 返回**路径字符串**（无 `safeStorage`）⇒ safeStorage 必须走**显式注入**（P-5 ⑧）；`node --check` 做语法校验；DOM 层用**最小 stub** 驱动真实生产模块（见 `tests/account-panel.test.js`） |
 | **P-13** | Rokit 账号模块（v1.30 / T-0f） | `electron/account-credential-store.js`（safeStorage 密文存 Access/Refresh Token；**解密只在 Main 内**；safeStorage 不可用⇒明确失败不降级明文）· `electron/account-api.js`（API 地址**配置化**，默认 `http://127.0.0.1:3001`；错误码→kind 映射）· `electron/account-session.js`（登录/注册/退出/**刷新 single-flight**；会话失效⇒清凭据；**平台不可达⇒保留凭据不登出**）· `electron/account-ipc.js`（7 个 `account:*` 通道，**无任何读凭据通道**）· `renderer-utils/account-panel.js`（设置页账号分区）<br>★ **刷新必须 single-flight** —— 平台 Refresh Token 是**轮换**的，重复刷新会被判**重放**并吊销整条会话链<br>★ 平台 Access Token 是 JWT，同一秒内刷新会签出**字节相同**的 Token（正常行为，**不可**断言 accessToken 变化） |
+| **P-14** | 发布权限闸门（v1.31 / T-0g） | `electron/publish-permission.js`（闸门核心：登录态→Token 刷新→服务端校验→**不可验证即拒绝**；权限缓存 60s，带 userId+permission 双重校验）· `electron/publish-permission-map.js`（13 平台 → 13 个 `publish.*` 权限代码，**唯一映射源**）· `electron/publish-permission-bridge.js`（globalThis 桥接，见 P-15）<br>★ **实际有 9 个独立发布执行根**，只给 `pubExec()` 加检查**不够** —— 计划任务调度器会**直接调用**发布函数（不经 IPC）<br>★ 定时发布每次真实执行前用 `skipCache:true` **强制重验**（任务可能排队很久，期间权限可能已被撤销）<br>★ 平台侧权限定义已补齐到 13 个 `publish.*`（`rokit-platform/server/scripts/seed.ts`） |
+| **P-15** | ⚠️ **源码提取式测试与「函数内 require/globalThis 标识符」冲突** | 项目有一批测试用 `new Function` 把**单个函数**从 main.js 源码里抠出来单独执行（`tests/youtube-final-video-publish.test.js`、`tests/xiaohongshu-publisher.test.js` 等）。那种上下文里**没有 `require`**、**没有 main.js 的模块级变量** ⇒ 函数体内直接 `require('...')` 或引用裸模块变量都会 `ReferenceError`。**解法**：把跨模块能力挂到 `globalThis`（本项目用 `__rokitPublishGate` / `__rokitPublishDeniedResult` 桥接），并在调用点做 `typeof` 守卫 + fail-closed 默认值；测试侧显式装替身（见 `installPermissiveGate()`）。<br>★ 副作用：这类测试的**失败会级联**（一个 `ReferenceError` 会让同文件后续多个用例一起挂）⇒ 看到「某文件失败数突然变多」要先查**第一个**失败的真实原因 |
 | P-8 | **作品 / 发布记录 / 看板的真实数据关系**（T-0c 实测，后续勿重新推导） | ① `store.deleteWork()`（`electron/store.js:1577`）**物理删除**作品行 + 级联删 `plan_stages`/`plan_tasks` + 自身 `finalVideo:` 映射；**不删** `pubs`（既有裁定 U-A/Q1）。② 发布历史独立于作品生命周期 ⇒ 删作品后**总发布次数 / 各渠道发布次数 / 最近发布保持不变**（正确行为，非 bug）；**只有「首发作品数」与作品趋势减少**。③ 看板无持久化汇总表，`state.kpis` 只是**内存缓存快照**；全部指标从 `state.works` / `state.pubLog` 实时计算 ⇒ 删作品后必须**显式 `renderDash()`** 才刷新（`index.html:24766`）。④ 已删作品在发布详情页/看板记录表显示「作品已删除」，**不渲染可点击链接**，且**不加 `work_deleted` 列**（Q1 禁止） |
 | P-9 | **视频引用的四类来源**（`electron/store.js:203-208`） | `mapping`（`settings_kv`/`finalVideo:<workId>`）｜`plan`（`plan_stages.copy[平台].videoPath` + `plan_tasks`）｜`pubs`（`pubs.video_path`）｜`active`（`video-source.listInternalAssets()`）。**统一枚举入口 = `store.collectAssetReferences()`**（`store.js:4228`）⇒ 返回 `{references[], unconfirmed, error, sourcesComplete}`。`store.assessFinalVideoCleanup()`（`store.js:4379`）是其上层闸门 |
 | P-10 | **★ `sourcesComplete` 恒为 false（重要）** | `pubs.video_path` 列**不存在**（`store.js:533` 那个 `video_path TEXT PRIMARY KEY` 属于 `asset_locks` 表，不是 pubs）⇒ `available.pubs=false`；`active` 需调用方注入 `opts.listInternalAssets`（`main.js:80` 有现成写法）⇒ `sourcesComplete` 恒 false。⇒ **在「显式用户删除」链路中不可用 `sourcesComplete===false` 作保留条件**（会让视频永远删不掉）；正确判据是 `unconfirmed===true`/`error` 非空 + plan/pubs/active **实际命中引用**。这与 `assessFinalVideoCleanup`（**自动清理**链路，`sourcesComplete` 是硬闸门）语义不同，勿照搬 |

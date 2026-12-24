@@ -657,7 +657,12 @@ describe('W7 · 结果不明确 → needs_review', () => {
     const src = fs.readFileSync(path.join(H.ROOT, 'electron', 'main.js'), 'utf8');
     const i = src.indexOf('wechat: createWechatPlanExecutor');
     expect(i).toBeGreaterThan(-1);
-    const block = src.slice(i, i + 1600);
+    // ★ 窗口按「下一个 executor 块的起点」截取，而不是固定长度 ——
+    //   否则任何在附近新增代码（如 v1.31 的权限闸门）都会把这个契约测试
+    //   变成"字符串位置断言"，与被测行为脱钩。
+    const nextBlock = src.indexOf('\n        }', i + 40);
+    const end = nextBlock > i ? nextBlock + 12 : i + 4000;
+    const block = src.slice(i, end);
     // 只针对草稿接口判定传输层不确定
     expect(block).toContain('/draft/add');
     expect(block).toContain('transportUncertain');

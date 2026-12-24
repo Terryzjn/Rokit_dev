@@ -10,6 +10,41 @@
 
 const logger = require('../logger');
 const PublisherRegistry = require('./PublisherRegistry');
+// v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：联网发布权限闸门。
+//   browser:publish 会打开平台发布页并填入内容（写入对方平台的编辑器），
+//   属对外写操作 ⇒ 必须先过闸门。闸门模块由 main.js 在注册时注入。
+let publishPermissionGate = null;
+
+/** 注入发布权限闸门（main.js 调用；测试可注入假实现）。 */
+function setPublishPermissionGate(mod) {
+  publishPermissionGate = mod;
+}
+
+/**
+ * 权限闸门检查（fail-closed）。
+ * @returns {Promise<{allowed:boolean, reason?:string, permission?:string, message?:string}>}
+ */
+async function _gate(platformId, source) {
+  if (!publishPermissionGate || typeof publishPermissionGate.verifyWithRefresh !== 'function') {
+    // 闸门未注入 ⇒ **拒绝**（fail-closed）。绝不能因为闸门缺失就放行发布。
+    return {
+      allowed: false,
+      reason: 'PERMISSION_GATE_UNAVAILABLE',
+      permission: '',
+      message: '发布权限校验模块不可用，已阻止联网发布。'
+    };
+  }
+  try {
+    return await publishPermissionGate.verifyWithRefresh(String(platformId || ''), {});
+  } catch (e) {
+    return {
+      allowed: false,
+      reason: 'PERMISSION_GATE_UNAVAILABLE',
+      permission: '',
+      message: '发布权限验证异常，已阻止联网发布。'
+    };
+  }
+}
 
 // 构造一个统一的发布流程入口（openPlatform → navigate publishUrl → 登录等待（首次） → prepareContent → banner）
 // 不再点击最终发布按钮（与需求文档第十五条对应）。
@@ -141,6 +176,22 @@ function registerBrowserIpc(ipcMain, opts) {
 
   // 8) browser:publish —— 完整流程入口
   ipcMain.handle('browser:publish', async (_e, platformId, fillData) => {
+    // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：浏览器框架发布入口的权限闸门。
+    var g = await _gate(platformId, 'browser:publish');
+    if (!g.allowed) {
+      logger.warn('[browser:publish] 发布被权限闸门拒绝', {
+        platformId: String(platformId || ''),
+        reason: g.reason
+      });
+      return {
+        ok: false,
+        status: 'denied',
+        stage: 'permission',
+        error: g.reason || 'PUBLISH_PERMISSION_DENIED',
+        note: g.message || '发布权限验证未通过，已阻止联网发布。',
+        platformId: String(platformId || '')
+      };
+    }
     try {
       var r = await runPublish(browserManager, String(platformId || ''), fillData || {});
       return r;
@@ -168,5 +219,7 @@ function registerBrowserIpc(ipcMain, opts) {
 
 module.exports = {
   registerBrowserIpc: registerBrowserIpc,
-  runPublish: runPublish
+  runPublish: runPublish,
+  // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：注入发布权限闸门
+  setPublishPermissionGate: setPublishPermissionGate
 };

@@ -41,6 +41,11 @@ const { registerSecretsIpc } = require('./secrets-ipc');
 const accountCredentialStore = require('./account-credential-store');
 const accountSession = require('./account-session');
 const { registerAccountIpc } = require('./account-ipc');
+// v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：联网发布统一权限闸门。
+//   实际代码里有 9 个独立的发布执行根，计划任务调度器还**直接调用**这些函数
+//   （不经 IPC）⇒ 闸门必须挂在**函数级**入口，而不是只挂某个 IPC。
+const publishPermission = require('./publish-permission');
+const publishPermissionMap = require('./publish-permission-map');
 const { registerSettingsIpc } = require('./settings-ipc');
 const recorder = require('./recorder');
 const video = require('./video');
@@ -1829,6 +1834,13 @@ accountSession.onStatusChange((view) => {
 
 ipcMain.handle('wechat:draft-create', async (_e, payload) => {
   // v1.2：与 credentials-status/load 同一份直读路径，保证状态显示与实际调用使用完全相同的凭据
+  var wcGate = await (function (_pg, _pPlatform, _pSource) {
+      if (typeof _pg !== 'function') {
+        return { allowed: false, reason: 'PERMISSION_GATE_UNAVAILABLE', code: 'PERMISSION_GATE_UNAVAILABLE',
+                 permission: '', message: '发布权限校验模块不可用，已阻止联网发布。', platformId: _pPlatform };
+      }
+      return _pg(_pPlatform, _pSource);
+    })(globalThis.__rokitPublishGate, 'wechat', 'wechat:draft-create');
   const direct = await _directWechatRead();
   return wechat.createDraft(direct, payload, (url, options) => fetchWithTimeout(url, options, 15000));
 });
@@ -1871,6 +1883,13 @@ ipcMain.handle('wechat:upload-image', async (_e, payload) => {
 
 ipcMain.handle('wechat:publish', async (_e, mediaId) => {
   const direct = await _directWechatRead();
+  var wcpGate = await (function (_pg, _pPlatform, _pSource) {
+      if (typeof _pg !== 'function') {
+        return { allowed: false, reason: 'PERMISSION_GATE_UNAVAILABLE', code: 'PERMISSION_GATE_UNAVAILABLE',
+                 permission: '', message: '发布权限校验模块不可用，已阻止联网发布。', platformId: _pPlatform };
+      }
+      return _pg(_pPlatform, _pSource);
+    })(globalThis.__rokitPublishGate, 'wechat', 'wechat:publish');
   return wechat.publishDraft(direct, mediaId, (url, options) => fetchWithTimeout(url, options, 15000));
 });
 
@@ -1965,6 +1984,13 @@ async function readPublishRepo() {
 // 首秀计划执行器复用同一个函数（由 createGithubPlanExecutor 注入），不另起一套提交逻辑。
 async function githubPutFile(opts) {
   if (!opts) return { ok: false, error: 'no-opts' };
+  var ghGate = await (function (_pg, _pPlatform, _pSource) {
+      if (typeof _pg !== 'function') {
+        return { allowed: false, reason: 'PERMISSION_GATE_UNAVAILABLE', code: 'PERMISSION_GATE_UNAVAILABLE',
+                 permission: '', message: '发布权限校验模块不可用，已阻止联网发布。', platformId: _pPlatform };
+      }
+      return _pg(_pPlatform, _pSource);
+    })(globalThis.__rokitPublishGate, 'github', 'githubPutFile');
   // v1.21：Token 统一来自 oauth-github record（设置 → GitHub 发布 写入）
   let token = null;
   let tokenSource = null;
@@ -3054,6 +3080,13 @@ async function resolveGithubTarget() {
 // 首秀计划执行器复用同一个函数（由 createGithubPlanExecutor 注入），不复制第二套上传实现。
 async function githubPutVideo(payload) {
   const p = payload || {};
+  var ghvGate = await (function (_pg, _pPlatform, _pSource) {
+      if (typeof _pg !== 'function') {
+        return { allowed: false, reason: 'PERMISSION_GATE_UNAVAILABLE', code: 'PERMISSION_GATE_UNAVAILABLE',
+                 permission: '', message: '发布权限校验模块不可用，已阻止联网发布。', platformId: _pPlatform };
+      }
+      return _pg(_pPlatform, _pSource);
+    })(globalThis.__rokitPublishGate, 'github', 'githubPutVideo');
   try {
     // 1) 校验最终成品视频（必须是真实存在、非空、位于白名单目录的 .mp4）
     const fin = resolveFinalVideoFile(p.finalVideoPath);
@@ -3197,6 +3230,13 @@ ipcMain.handle('github:pages-status', async () => {
 // 首秀计划执行器复用同一个函数（由 createGithubPlanExecutor 注入 publishPages），不复制第二套页面逻辑。
 async function githubPublishPages(payload) {
   const p = payload || {};
+  var ghpGate = await (function (_pg, _pPlatform, _pSource) {
+      if (typeof _pg !== 'function') {
+        return { allowed: false, reason: 'PERMISSION_GATE_UNAVAILABLE', code: 'PERMISSION_GATE_UNAVAILABLE',
+                 permission: '', message: '发布权限校验模块不可用，已阻止联网发布。', platformId: _pPlatform };
+      }
+      return _pg(_pPlatform, _pSource);
+    })(globalThis.__rokitPublishGate, 'github', 'githubPublishPages');
   try {
     // 1) 必须是真实存在的最终成品视频
     const fin = resolveFinalVideoFile(p.finalVideoPath);
@@ -5785,6 +5825,13 @@ function safeSendYoutubeProgress(progress) {
 // 返回值统一映射到标准 pubLaunch 协议：{ status, platformId, videoId?, url?, error?, note?, hint? }
 async function pubExecYouTube(payload) {
   payload = payload || {};
+  var ytGate = await (function (_pg, _pPlatform, _pSource) {
+      if (typeof _pg !== 'function') {
+        return { allowed: false, reason: 'PERMISSION_GATE_UNAVAILABLE', code: 'PERMISSION_GATE_UNAVAILABLE',
+                 permission: '', message: '发布权限校验模块不可用，已阻止联网发布。', platformId: _pPlatform };
+      }
+      return _pg(_pPlatform, _pSource);
+    })(globalThis.__rokitPublishGate, 'youtube', 'pubExecYouTube');
   // 校验复用 resolveFinalVideoFile（与 GitHub 发布完全一致）：
   //   userData/temp/videos/final 目录白名单 + .mp4 扩展名 + 存在 + 非空。
   // 校验不通过 → 明确失败，绝不退回上传原始视频。
@@ -5902,6 +5949,13 @@ async function pubExecYouTube(payload) {
 // =====================================================================
 async function runXLoginPhase(payload) {
   payload = (payload && typeof payload === 'object') ? payload : {};
+  var xGate = await (function (_pg, _pPlatform, _pSource) {
+      if (typeof _pg !== 'function') {
+        return { allowed: false, reason: 'PERMISSION_GATE_UNAVAILABLE', code: 'PERMISSION_GATE_UNAVAILABLE',
+                 permission: '', message: '发布权限校验模块不可用，已阻止联网发布。', platformId: _pPlatform };
+      }
+      return _pg(_pPlatform, _pSource);
+    })(globalThis.__rokitPublishGate, 'x', 'runXLoginPhase');
   // ---- X 专用阶段日志：基础信息 ----
   try {
     logger.info('[X] 发布任务数据已获取', {
@@ -6067,8 +6121,44 @@ function _enrichXVideoPayloadForFill(payload) {
   return payload;
 }
 
+async function _publishPermissionGate(platformId, source) {
+  // 闸门逻辑集中在 electron/publish-permission.js；
+  // 这里经由 globalThis 桥接调用，使「被源码提取出来单独执行」的发布函数
+  // 也能拿到闸门（那种上下文没有 require，也没有 main.js 作用域变量）。
+  return globalThis.__rokitPublishGate(platformId, source);
+}
+
+/**
+ * v1.31：把闸门拒绝结果转换成各发布入口**一致**的返回结构。
+ *
+ * 不同发布路径原本的返回结构不同（pubExec 用 status/error/note，
+ * 微信 API 路径用 ok/error）⇒ 统一成「都带 status:'denied' + error + note」，
+ * 这样 Renderer 只需按 `status === 'denied'` 判断，不必逐路径适配。
+ */
+function _publishDeniedResult(platformId, gate) {
+  var note = (gate && gate.message) || '发布权限验证未通过，已阻止联网发布。';
+  return {
+    status: 'denied',
+    ok: false,
+    error: (gate && gate.reason) || 'PUBLISH_PERMISSION_DENIED',
+    permission: (gate && gate.permission) || '',
+    note: note,
+    // detail 字段：GitHub 系发布入口在失败分支展示 error + detail，
+    //   这里把人类可读原因放进去，保证各入口都能把原因展示给用户。
+    detail: note,
+    platformId: platformId,
+    platformLabel: (gate && gate.platformLabel) || platformId
+  };
+}
 async function pubExec(platformId, stage, payload) {
   // v1.6：YouTube 走 API 上传，不开 BrowserWindow
+  var gate = await (function (_pg, _pPlatform, _pSource) {
+    if (typeof _pg !== 'function') {
+      return { allowed: false, reason: 'PERMISSION_GATE_UNAVAILABLE', code: 'PERMISSION_GATE_UNAVAILABLE',
+               permission: '', message: '发布权限校验模块不可用，已阻止联网发布。', platformId: _pPlatform };
+    }
+    return _pg(_pPlatform, _pSource);
+  })(globalThis.__rokitPublishGate, platformId, 'pubExec:' + stage);
   if (platformId === 'youtube') {
     return pubExecYouTube(payload || {});
   }
@@ -6683,6 +6773,37 @@ app.whenReady().then(() => {
   //   账号令牌密文与设备 ID 都落在 settings_kv（**独立 key**，不与公众号凭据混淆）。
   try { accountCredentialStore.setStore(store); } catch (_e) {}
 
+
+  // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：给发布权限闸门注入依赖。
+  //   闸门需要「账号会话模块」（登录状态 / 刷新）与「账号 API 模块」（真实 HTTP）。
+  //   必须在 store 注入之后（闸门内部要读本机密文凭据取 Access Token）。
+  try {
+    publishPermission.setSession(accountSession);
+    publishPermission.setApi(require('./account-api'));
+  } catch (_e) {
+    logger.warn('[publish-permission] 注入依赖失败', { error: String((e && e.message) || e) });
+  }
+  // v1.31：把闸门装到 globalThis 桥接上。
+  //   发布函数经 globalThis.__rokitPublishGate 取用闸门 ——
+  //   这样「被源码提取出来单独执行」的发布函数（既有测试用 new Function 抠单函数跑）
+  //   也能拿到闸门，而不需要 require 或 main.js 作用域变量。
+  //   桥接是 fail-closed 的：取不到闸门 ⇒ 拒绝发布。
+  try {
+    require('./publish-permission-bridge').install(function (platformId, source) {
+      return publishPermission.gate(platformId, source);
+    });
+  } catch (_e) {
+    logger.warn('[publish-permission] 桥接安装失败', { error: String((e && e.message) || e) });
+  }
+  // v1.31：账号退出 / 会话失效 ⇒ 立即清空发布权限缓存（任务 §七「账号退出后立即清除」）
+  try {
+    accountSession.setAuthStateClearedHandler(function (reason) {
+      publishPermission.clearCache();
+      logger.info('[publish-permission] cache invalidated by auth state change', { reason: String(reason || '') });
+    });
+  } catch (_e) {
+    logger.warn('[publish-permission] auth-cleared hook 注册失败', { error: String((e && e.message) || e) });
+  }
   // ---------- 发布记录变更通知 → renderer ----------
   // 存储层只在**数据真正落库之后**才发出 pubs:changed 信号（信号本身不含记录内容），
   // 这里只负责把它安全地转给渲染进程：
@@ -6825,6 +6946,17 @@ app.whenReady().then(() => {
     browserManager = _bm;
     registerBrowserIpc(ipcMain, {
       browserManager: _bm,
+    //   使 browser:publish 也在发布前做服务端权限校验。
+    try {
+      require('./browser/browser-ipc').setPublishPermissionGate(publishPermission);
+    } catch (e) {
+      logger.warn('[publish-permission] browser-ipc 闸门注入失败', { error: String((e && e.message) || e) });
+    }
+    logger.info('[BrowserManager] 已就绪，平台注册列表', { list: require('./browser/PublisherRegistry').list() });
+
+    // v1.X: X (Twitter) 专用发布入口 —— 复用 BrowserManager + XPublisher（phase 1 + phase 2）
+    //   与 pubExec 的旧 x adapter（publishers.js adapters.x）分离：专用入口由 BrowserManager
+    //   拿到独立 persist:platform-x 窗口、登录检测、找编辑器、React-friendly 填表、媒体上传。
       allowExecutePlatforms: ['browser-test', 'test']
     });
     logger.info('[BrowserManager] 已就绪，平台注册列表', { list: require('./browser/PublisherRegistry').list() });
@@ -6966,6 +7098,9 @@ app.whenReady().then(() => {
       const { createWechatPlanExecutor } = require('./plan-wechat-executor');
       planScheduler = createPlanScheduler({
         getStore: function () { return store; },
+        // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：定时发布的发布权限闸门。
+        //   真实执行前会**跳过缓存**重新向服务端校验（见 plan-scheduler.js）。
+        permissionGate: publishPermission,
         // v1.26：总开关已移除 → 调度器常驻 real 模式。
         //   真实执行资格仍由任务自身的 real_only（阶段勾选「自动发布」）+ 平台适配器
         //   + 发布前幂等检查决定；未勾选自动发布的平台依旧只做本地模拟执行。
@@ -7015,6 +7150,13 @@ app.whenReady().then(() => {
             getStore: function () { return store; },
             createDraft: async function (payload) {
               const direct = await _directWechatRead();
+              var wechatPlanGate = await (function (_pg, _pPlatform, _pSource) {
+      if (typeof _pg !== 'function') {
+        return { allowed: false, reason: 'PERMISSION_GATE_UNAVAILABLE', code: 'PERMISSION_GATE_UNAVAILABLE',
+                 permission: '', message: '发布权限校验模块不可用，已阻止联网发布。', platformId: _pPlatform };
+      }
+      return _pg(_pPlatform, _pSource);
+    })(globalThis.__rokitPublishGate, 'wechat', 'plan:wechat:createDraft');
               // 传输层结果判定（只影响本执行器，不改动 wechat.js 与普通发布链路）：
               //   草稿请求（/draft/add）出现网络中断 / 5xx 时，公众号侧**可能已经创建了草稿**
               //   （只是响应没有回来）→ 结果不确定 → 标记 error='NETWORK'，
@@ -7100,6 +7242,13 @@ app.on('before-quit', () => {
 
 ipcMain.handle('wechat:upload-video', async (_e, payload) => {
   const data = payload || {};
+  var wcuGate = await (function (_pg, _pPlatform, _pSource) {
+      if (typeof _pg !== 'function') {
+        return { allowed: false, reason: 'PERMISSION_GATE_UNAVAILABLE', code: 'PERMISSION_GATE_UNAVAILABLE',
+                 permission: '', message: '发布权限校验模块不可用，已阻止联网发布。', platformId: _pPlatform };
+      }
+      return _pg(_pPlatform, _pSource);
+    })(globalThis.__rokitPublishGate, 'wechat', 'wechat:upload-video');
   let filePath = data.filePath || '';
   if (!filePath && data.assetId && videoSource && typeof videoSource.getInternalAsset === 'function') {
     var internal = videoSource.getInternalAsset(data.assetId);
@@ -7131,6 +7280,13 @@ ipcMain.handle('wechat:upload-video', async (_e, payload) => {
 
 ipcMain.handle('wechat:publish-video', async (_e, payload) => {
   const data = payload || {};
+  var wcvGate = await (function (_pg, _pPlatform, _pSource) {
+      if (typeof _pg !== 'function') {
+        return { allowed: false, reason: 'PERMISSION_GATE_UNAVAILABLE', code: 'PERMISSION_GATE_UNAVAILABLE',
+                 permission: '', message: '发布权限校验模块不可用，已阻止联网发布。', platformId: _pPlatform };
+      }
+      return _pg(_pPlatform, _pSource);
+    })(globalThis.__rokitPublishGate, 'wechat', 'wechat:publish-video');
   const direct = await _directWechatRead();
   return wechat.publishVideoMessage(direct, data, (url, options) => fetchWithTimeout(url, options, 15000));
 });

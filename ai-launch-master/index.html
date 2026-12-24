@@ -18839,6 +18839,13 @@ window.testWechatConnection=function(){
             if(typeof logLine==='function') logLine('x confirm: '+xN);
           } else {
             var xF = (xR && xR.note) || (xR && xR.error) || 'X 自动填充未完成';
+          } else if(xR && xR.status==='denied'){
+            // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：被账号权限闸门拒绝。
+            var xDeny=window._publishDeniedReason(xR,'X (Twitter)');
+            box.innerHTML+='<div class="rs fail">✗ '+esc(xDeny)+'</div>';
+            try{ _pubCtxSet(_rocketScope); }catch(_fctx){}
+            markPub('x',{status:'failed',error:xDeny});
+          } else {
             box.innerHTML+='<div class="rs warn">⏸ '+esc(xF)+'</div>';
             // 真实失败记录：平台 = x，不计入成功次数
             try{ _pubCtxSet(_rocketScope); }catch(_fctx){}
@@ -18991,6 +18998,10 @@ window.testWechatConnection=function(){
           }else if(reason==='404'){
             hint='<br><span style="font-size:11.5px;color:var(--muted)">→ 仓库不存在或 Token 无权访问，请检查仓库地址</span>';
           }else if(reason==='422'){
+          }else if(reason==='NOT_LOGGED_IN'||reason==='NO_PERMISSION'||reason==='ACCOUNT_DISABLED'||reason==='SESSION_INVALID'||reason==='SERVICE_UNAVAILABLE'){
+            // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：账号权限闸门拒绝 —— 给出可操作指引。
+            hint='<br><span style="font-size:11.5px;color:var(--muted)">→ '+esc(window._publishDeniedReason({error:reason},'GitHub'))+'</span>';
+          }
             hint='<br><span style="font-size:11.5px;color:var(--muted)">→ GitHub API 参数错误（通常是文件路径或内容）</span>';
           }
           box.innerHTML+='<div class="rs fail">✗ GitHub 失败：'+esc((reason||'unknown')+detail)+hint+'</div>';
@@ -19113,6 +19124,13 @@ window.testWechatConnection=function(){
           markPub(pid,{status:'failed',error:(ytR.note||ytR.error||'需要重新授权')});
         }
         else if(ytR && ytR.status==='need_file'){
+        else if(ytR && ytR.status==='denied'){
+          // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：被账号权限闸门拒绝。
+          var ytDeny=window._publishDeniedReason(ytR,'YouTube');
+          box.innerHTML+='<div class="rs fail">✗ '+esc(ytDeny)+'</div>';
+          try{ _pubCtxSet(_rocketScope); }catch(_fctx){}
+          markPub(pid,{status:'failed',error:ytDeny});
+        }
           box.innerHTML+='<div class="rs fail">✗ YouTube 视频文件问题：'+(ytR.note||ytR.error||'文件不可读')+'</div>';
           try{ _pubCtxSet(_rocketScope); }catch(_fctx){}
           markPub(pid,{status:'failed',error:(ytR.note||ytR.error||'视频文件不可读')});
@@ -19142,6 +19160,15 @@ window.testWechatConnection=function(){
       }
 
       else if(r.status==='filled'||r.status==='confirm'){
+      if(r.status==='denied'){
+        // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：被权限闸门拒绝 —— 如实提示并记为失败。
+        var _denyMsg1=window._publishDeniedReason(r,pObj.name);
+        toast(_denyMsg1,null,9000);
+        if(typeof logLine==='function')logLine('publish denied: '+_denyMsg1);
+        try{ _pubCtxSet(_autoScope); }catch(_fctx){}
+        markPub(id,{status:'failed',error:_denyMsg1});
+      }
+
 
         box.innerHTML+='<div class="rs warn">⏸ '+esc(pf(pid).name)+' 已自动填好'+(r.note?('：'+esc(r.note)):'')+'</div>';
 
@@ -19184,6 +19211,14 @@ window.testWechatConnection=function(){
       }
 
       else if(r.status==='need_login'){
+      else if(r.status==='denied'){
+        // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：被权限闸门拒绝 —— 如实提示并记为失败。
+        var _denyMsg=window._publishDeniedReason(r,pf(pid).name);
+        box.innerHTML+='<div class="rs fail">✗ '+esc(_denyMsg)+'</div>';
+        try{ _pubCtxSet(_rocketScope); }catch(_fctx){}
+        markPub(pid,{status:'failed',error:_denyMsg});
+      }
+
         box.innerHTML+='<div class="rs warn">🔑 '+esc(pf(pid).name)+' 需要登录：请在发布窗口登录后重试</div>';
         // 未发布成功：保留真实状态与原因，不计入成功次数
         try{ _pubCtxSet(_rocketScope); }catch(_fctx){}
@@ -19223,6 +19258,26 @@ window.testWechatConnection=function(){
   };
 
   window.openPlat=function(id){
+  // ===== v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：发布被权限闸门拒绝时的统一处理 =====
+  //   主进程在发布前做服务端权限校验；未通过时返回 { status:'denied', error, note }。
+  //   这里把原因如实展示给用户，并**如实记为失败**（不伪装成成功 / 不记为人工完成）。
+  //   ★ 只在 Main 判定通过后才会真的发布 —— 前端拿不到「放行」的能力。
+  window._publishDeniedReason=function(r, platformName){
+    var n=platformName||'该平台';
+    if(!r) return n+' 发布被拒绝：账号权限校验未通过。';
+    var map={
+      NOT_LOGGED_IN: '请先在「设置 → Rokit 账号」登录后再发布。',
+      NO_PERMISSION: '当前账号没有「'+n+'」的发布权限，请联系 Rokit 管理员开通。',
+      ACCOUNT_DISABLED: '账号已被禁用，已阻止联网发布。请联系 Rokit 管理员。',
+      SESSION_INVALID: '登录会话已失效（可能已在其它设备登录），请重新登录后再发布。',
+      SERVICE_UNAVAILABLE: '无法连接 Rokit 账号服务，无法验证发布权限，已阻止联网发布。本地功能不受影响。',
+      UNKNOWN_PLATFORM: '未知平台，无法确认发布权限，已阻止联网发布。',
+      PERMISSION_GATE_UNAVAILABLE: '发布权限校验模块不可用，已阻止联网发布。'
+    };
+    var base=map[r.error]||map[r.reason]||'';
+    return n+' 发布被拒绝'+(base?('：'+base):(r.note?('：'+r.note):''));
+  };
+
 
     var url=URL_MAP[id]||('https://'+id+'.com');
 
@@ -20486,6 +20541,13 @@ function dedupeLaunchDone(doneIds){
             }
           }
         } else if(r && r.status==='need_file'){
+        } else if(r && r.status==='denied'){
+          // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：被账号权限闸门拒绝。
+          var ytDeny1=window._publishDeniedReason(r,'YouTube');
+          toast(ytDeny1,null,9000);
+          try{ _pubCtxSet(_autoScope); }catch(_fctx){}
+          markPub(id,{status:'failed',error:ytDeny1});
+        } else {
           toast('视频文件问题：'+(r.note||r.error||'文件不可读'));
           try{ _pubCtxSet(_autoScope); }catch(_fctx){}
           markPub(id,{status:'failed',error:(r.note||r.error||'最终成品视频不可读，未发布')});
@@ -20944,6 +21006,9 @@ function dedupeLaunchDone(doneIds){
             task.mediaId = r.mediaId;
             resolve({ ok:true, mediaId: r.mediaId });
           } else if(r.status === 'config_required'){
+          } else if(r.status === 'denied'){
+            // v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：被账号权限闸门拒绝。
+            resolve({ ok:false, status:'perm_denied', note: window._publishDeniedReason(r,'微信公众号') });
             resolve({ ok:false, status:'config_required', note: r.note || '配置缺失' });
           } else {
             resolve({ ok:false, status:'api_error', note: r.note || ('草稿创建失败（status='+r.status+'）') });
