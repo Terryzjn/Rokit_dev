@@ -117,9 +117,9 @@ describe('A · 数据库迁移 v12', () => {
     });
   });
 
-  it('A1b · user_version 推进到 12', () => {
+  it('A1b · user_version 推进到 13', () => {
     const v = store.get('PRAGMA user_version');
-    expect(Number(v && (v.user_version !== undefined ? v.user_version : v))).toBe(12);
+    expect(Number(v && (v.user_version !== undefined ? v.user_version : v))).toBe(13);
   });
 
   it('A2 · 历史记录（无三列的行）保持空值，不被回填', () => {

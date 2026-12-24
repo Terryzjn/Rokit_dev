@@ -20030,12 +20030,44 @@ function dedupeLaunchDone(doneIds){
     if(!window.api||!window.api.addPub)return;
     Promise.resolve(window.api.addPub(payload)).then(function(){
       try{if(typeof onOk==='function')onOk(payload&&payload.pub_key);}catch(_e){}
+      // v1.32（ROKIT-STAGE5-PUBLISH-EVENT-REPORTING-001）：发布记录**确实落库**后
+      //   ⇒ 向 Main 上报「发布成功」统计事件。
+      //   ★ 落库成功是前提：落库失败 ⇒ 这次发布的结果都没记下来，更不该统计。
+      //   ★ 事件由 **Main** 创建（用户 ID 由会话确定），Renderer 只是「告知」。
+      //   ★ 本上报是**尽力而为**：失败绝不影响发布结果（发布记录已经写好了）。
+      //   ★ pub_key 作为关联键 ⇒ 同一次发布重复回调只计一次（幂等）。
+      try{ reportPublishSuccessEvent(payload); }catch(_e){}
     }).catch(function(e){
       try{rollback();}catch(_e){}
       var msg='发布记录写入失败：'+String((e&&e.message)||e||'未知错误');
       try{console.error('[Rokit] 发布记录写入失败',e);}catch(_e){}
       try{toast(msg,'fail',6000);}catch(_e){}
     });
+  }
+
+  // v1.32（阶段 5）：向 Main 上报「发布成功」统计事件。
+  //
+  // ★ 口径：只有 status==='ok'（**平台侧确认成功**）才上报。
+  //   · status==='manual' —— 是「Rokit 填好了 / 用户自行发布」，**不是**平台确认的成功
+  //     ⇒ 不上报（否则会把「人工发布」冒充成「自动发布成功」）。
+  //   · status==='pending' —— 公众号草稿已保存等中间态 ⇒ 不上报。
+  //   · status==='failed' —— 失败 ⇒ 不上报。
+  // ★ 幂等：pub_key 作为关联键 ⇒ 同一次发布被多个回调确认也只计一次。
+  function reportPublishSuccessEvent(payload){
+    try{
+      var p=payload||{};
+      if(String(p.status||'')!=='ok')return;
+      var platform=String(p.platform_id||p.platform||'').trim().toLowerCase();
+      if(!platform)return;
+      if(!window.api||typeof window.api.reportPublishSuccess!=='function')return;
+      var r=window.api.reportPublishSuccess({
+        platform:platform,
+        correlationKey:String(p.pub_key||''),
+        succeededAt:String(p.time||'')
+      });
+      // ★ 绝不 await、绝不阻塞、绝不 reject —— 上报失败不影响发布结果。
+      if(r&&typeof r.catch==='function')r.catch(function(){});
+    }catch(_e){}
   }
 
   // 待关联的发布记录（作品还没落库时）：

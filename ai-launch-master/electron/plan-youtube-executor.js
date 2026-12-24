@@ -290,7 +290,9 @@ function createYoutubePlanExecutor(deps) {
         description: description,
         tags: tags,
         privacyStatus: FIXED_PRIVACY_STATUS,
-        finalVideoPath: finalVideoPath
+        finalVideoPath: finalVideoPath,
+        // ★ v1.32（阶段 5）：关联键 = 本计划任务的 pub_key（幂等去重用）。
+        correlationKey: pubKey
       });
     } catch (e) {
       // 上传过程中抛出异常：**结果未知**（可能已被 YouTube 接收）

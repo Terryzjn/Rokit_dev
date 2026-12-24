@@ -160,7 +160,9 @@ function isDuplicateColumnError(e, columnName) {
 //       publish_account  TEXT ：本次实际发布账号（确定不了就留空，不猜、不编）
 //       ★ 只新增列：不改任何既有行的数据、不删行、不合并记录、不改旧记录 ID、
 //         作品关联、发布结果与发布时间。历史行的三列一律保持空值。
-const CURRENT_VERSION = 12;
+//   v13（ROKIT-STAGE5-PUBLISH-EVENT-REPORTING-001）：新增 publish_event_queue 表
+//       （发布成功统计事件的本地队列；**只存统计元数据，不存作品内容**）
+const CURRENT_VERSION = 13;
 
 // 任务取消原因标记：平台被移出该阶段（区别于「用户主动取消」）
 //   - 用它区分"被配置变更连带取消"与"用户明确取消"：
@@ -610,7 +612,52 @@ const migrations = [
         addCol('publish_mode', "ALTER TABLE pubs ADD COLUMN publish_mode TEXT DEFAULT ''");
         addCol('publish_account', "ALTER TABLE pubs ADD COLUMN publish_account TEXT DEFAULT ''");
       }
+    },
+  {
+    // v13（ROKIT-STAGE5-PUBLISH-EVENT-REPORTING-001）：发布成功统计事件的**本地事件队列**。
+    //
+    //   ★ 这张表只存「统计事件」，**不存任何作品内容**：
+    //     没有 title / body / url / tags / 素材路径 / 第三方账号列。
+    //     隐私边界由表结构本身保证（任务 §八）。
+    //
+    //   列语义：
+    //     event_id        全局唯一事件 ID（客户端生成；与服务端 (user_id,event_id) 唯一索引配合实现幂等）
+    //     user_id         事件所属用户（服务端从会话确定后回填；用于换账号时拒绝上传）
+    //     platform        发布平台代码（github / youtube / wechat / …）
+    //     event_type      事件类型（当前只有 publish.succeeded）
+    //     succeeded_at    发布成功时间（ISO）
+    //     event_version   事件数据版本
+    //     status          队列状态：pending(待上传) / uploading(上传中) / done(已确认) / failed(可重试)
+    //     attempts        已尝试上传次数
+    //     next_attempt_at 下次可尝试上传的时间戳（退避策略）
+    //     last_error      最近一次失败原因（**不含任何凭据**）
+    //     created_at / updated_at
+    //
+    //   迁移幂等：CREATE TABLE IF NOT EXISTS，重复执行不会报错。
+    //   ★ 与 pubs 表**完全独立** —— 不复用 pubs 的 title/body/url 等列，
+    //     避免统计链路携带作品元数据（任务 §八「发布统计与未来标签统计必须保持独立」）。
+    version: 13,
+    up: function (db) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS publish_event_queue (
+          event_id TEXT PRIMARY KEY,
+          user_id TEXT DEFAULT '',
+          platform TEXT NOT NULL,
+          event_type TEXT NOT NULL,
+          succeeded_at TEXT NOT NULL,
+          event_version INTEGER DEFAULT 1,
+          status TEXT DEFAULT 'pending',
+          attempts INTEGER DEFAULT 0,
+          next_attempt_at TEXT DEFAULT '',
+          last_error TEXT DEFAULT '',
+          created_at TEXT,
+          updated_at TEXT
+        );
+      `);
+      try { db.exec('CREATE INDEX IF NOT EXISTS idx_publish_event_queue_status ON publish_event_queue (status, next_attempt_at)'); } catch (_e) {}
+      try { db.exec('CREATE INDEX IF NOT EXISTS idx_publish_event_queue_user ON publish_event_queue (user_id)'); } catch (_e) {}
     }
+  }
   ];
 
 class Store {
@@ -4691,6 +4738,177 @@ class Store {
     if (!ok) return { ok: false, error: 'stage not found for work' };
     return { ok: true, stage: this.listPlanStages(owner).filter(s => String(s.id) === id)[0] || null };
   }
+
+  // ---------- 发布成功统计事件队列（v13）----------
+  //
+  // ★ 这组方法只管理**统计事件**的本地队列。
+  //   队列里**没有**作品标题 / 正文 / 链接 / 素材路径 / 第三方账号名 ——
+  //   隐私边界由表结构本身保证（任务 §八）。
+  //
+  // ★ 幂等：event_id 是主键 ⇒ 同一事件重复入队只会**更新既有行**，绝不新增第二条。
+
+  /** 把一条发布成功事件写入队列（幂等：同 event_id 只更新，不新增）。 */
+  addPublishEvent(ev) {
+    const e = ev || {};
+    const eventId = String(e.event_id || e.eventId || '');
+    if (!eventId) return { ok: false, error: 'missing event id' };
+    const now = new Date().toISOString();
+    const row = {
+      event_id: eventId,
+      user_id: String(e.user_id || e.userId || ''),
+      platform: String(e.platform || ''),
+      event_type: String(e.event_type || e.eventType || 'publish.succeeded'),
+      succeeded_at: String(e.succeeded_at || e.succeededAt || now),
+      event_version: Number(e.event_version || e.eventVersion || 1),
+      status: String(e.status || 'pending'),
+      attempts: Number(e.attempts || 0),
+      next_attempt_at: String(e.next_attempt_at || e.nextAttemptAt || ''),
+      last_error: String(e.last_error || e.lastError || ''),
+      created_at: now,
+      updated_at: now
+    };
+    if (this.mode === 'sqlite') {
+      try {
+        this.run(
+          'INSERT INTO publish_event_queue (event_id, user_id, platform, event_type, succeeded_at, event_version, status, attempts, next_attempt_at, last_error, created_at, updated_at)'
+          + ' VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+          + ' ON CONFLICT(event_id) DO UPDATE SET'
+          + ' user_id = excluded.user_id, platform = excluded.platform, event_type = excluded.event_type,'
+          + ' succeeded_at = excluded.succeeded_at, event_version = excluded.event_version,'
+          + ' status = excluded.status, attempts = excluded.attempts,'
+          + ' next_attempt_at = excluded.next_attempt_at, last_error = excluded.last_error,'
+          + ' updated_at = excluded.updated_at',
+          [row.event_id, row.user_id, row.platform, row.event_type, row.succeeded_at,
+            row.event_version, row.status, row.attempts, row.next_attempt_at, row.last_error,
+            row.created_at, row.updated_at]
+        );
+      } catch (err) {
+        if (isUniqueViolationError(err)) {
+          // 同 event_id 已存在 ⇒ 幂等成功（返回既有行）
+          const same = this.get('SELECT * FROM publish_event_queue WHERE event_id = ? LIMIT 1', [eventId]);
+          if (same) return same;
+        }
+        throw err;
+      }
+      return this.get('SELECT * FROM publish_event_queue WHERE event_id = ? LIMIT 1', [eventId]);
+    }
+    if (!this.data) return { ok: false, error: 'storage unavailable' };
+    if (!this.data.publish_event_queue) this.data.publish_event_queue = [];
+    const list = this.data.publish_event_queue;
+    const exist = list.filter(x => x && String(x.event_id) === eventId)[0];
+    if (exist) {
+      Object.keys(row).forEach(k => { exist[k] = row[k]; });
+      this.saveJson();
+      return exist;
+    }
+    list.push(row);
+    this.saveJson();
+    return row;
+  }
+
+  /** 列出全部队列事件（按创建时间排序）。 */
+  listPublishEvents() {
+    if (this.mode === 'sqlite') {
+      return this.all('SELECT * FROM publish_event_queue ORDER BY created_at ASC');
+    }
+    // ★ mode='error'（原生模块 ABI 不匹配等）时 this.data 不存在 ⇒ 返回空列表，
+    //   **绝不抛异常** —— 统计链路不能因为存储层故障而影响发布结果。
+    if (!this.data) return [];
+    const list = Array.isArray(this.data.publish_event_queue) ? this.data.publish_event_queue : [];
+    return list.slice().sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
+  }
+
+  /** 列出可尝试上传的事件（pending / failed，且已到重试时间）。 */
+  listPendingPublishEvents(nowIso, limit) {
+    const now = String(nowIso || new Date().toISOString());
+    const max = Math.max(1, Math.min(Number(limit) || 50, 200));
+    const all = this.listPublishEvents();
+    const ready = all.filter((r) => {
+      if (!r) return false;
+      const st = String(r.status || '');
+      if (st !== 'pending' && st !== 'failed') return false;
+      const next = String(r.next_attempt_at || '');
+      if (next && next > now) return false;
+      return true;
+    });
+    return ready.slice(0, max);
+  }
+
+  /** 更新队列事件的状态字段（状态机迁移）。 */
+  updatePublishEvent(eventId, patch) {
+    const id = String(eventId || '');
+    if (!id) return { ok: false, error: 'missing event id' };
+    const p = patch || {};
+    const now = new Date().toISOString();
+    const fields = {
+      status: p.status === undefined ? null : String(p.status),
+      attempts: p.attempts === undefined ? null : Number(p.attempts),
+      next_attempt_at: p.next_attempt_at === undefined ? null : String(p.next_attempt_at || ''),
+      last_error: p.last_error === undefined ? null : String(p.last_error || ''),
+      user_id: p.user_id === undefined ? null : String(p.user_id || '')
+    };
+    const sets = [];
+    const args = [];
+    if (fields.status !== null) { sets.push('status=?'); args.push(fields.status); }
+    if (fields.attempts !== null) { sets.push('attempts=?'); args.push(fields.attempts); }
+    if (fields.next_attempt_at !== null) { sets.push('next_attempt_at=?'); args.push(fields.next_attempt_at); }
+    if (fields.last_error !== null) { sets.push('last_error=?'); args.push(fields.last_error); }
+    if (fields.user_id !== null) { sets.push('user_id=?'); args.push(fields.user_id); }
+    if (!sets.length) return { ok: true, skipped: true };
+    sets.push('updated_at=?'); args.push(now);
+
+    if (this.mode === 'sqlite') {
+      const res = this.run('UPDATE publish_event_queue SET ' + sets.join(', ') + ' WHERE event_id=?', args.concat([id]));
+      const changed = !!(res && typeof res.changes === 'number' && res.changes > 0);
+      const row = this.get('SELECT * FROM publish_event_queue WHERE event_id = ? LIMIT 1', [id]);
+      return { ok: true, changed: changed, row: row || null };
+    }
+    const list = Array.isArray(this.data && this.data.publish_event_queue) ? this.data.publish_event_queue : [];
+    const exist = list.filter(x => x && String(x.event_id) === id)[0];
+    if (!exist) return { ok: false, error: 'event not found' };
+    if (fields.status !== null) exist.status = fields.status;
+    if (fields.attempts !== null) exist.attempts = fields.attempts;
+    if (fields.next_attempt_at !== null) exist.next_attempt_at = fields.next_attempt_at;
+    if (fields.last_error !== null) exist.last_error = fields.last_error;
+    if (fields.user_id !== null) exist.user_id = fields.user_id;
+    exist.updated_at = now;
+    this.saveJson();
+    return { ok: true, changed: true, row: exist };
+  }
+
+  /** 删除一条已完成的队列事件（服务端确认后清理）。 */
+  deletePublishEvent(eventId) {
+    const id = String(eventId || '');
+    if (!id) return { ok: false, error: 'missing event id' };
+    if (this.mode === 'sqlite') {
+      const res = this.run('DELETE FROM publish_event_queue WHERE event_id=?', [id]);
+      return { ok: true, deleted: !!(res && typeof res.changes === 'number' && res.changes > 0) };
+    }
+    const list = Array.isArray(this.data && this.data.publish_event_queue) ? this.data.publish_event_queue : [];
+    const idx = list.findIndex(x => x && String(x.event_id) === id);
+    // ★ 与 SQLite 分支语义一致：行不存在时返回 ok:true + deleted:false
+    //   （「没删掉任何东西」不是错误 —— 调用方只需看 deleted）。
+    if (idx < 0) return { ok: true, deleted: false };
+    list.splice(idx, 1);
+    this.saveJson();
+    return { ok: true, deleted: true };
+  }
+
+  /** 队列概览（供诊断 / 测试）。 */
+  publishEventQueueStats() {
+    const all = this.listPublishEvents();
+    const byStatus = {};
+    for (const r of all) {
+      const st = String((r && r.status) || 'unknown');
+      byStatus[st] = (byStatus[st] || 0) + 1;
+    }
+    return { total: all.length, byStatus: byStatus };
+  }
 }
 
-module.exports = { Store, CURRENT_VERSION, migrations, notifyPubsChanged, onPubsChanged };
+module.exports = {
+  Store, CURRENT_VERSION, migrations, notifyPubsChanged, onPubsChanged,
+  // ★ savedVideo: 标记（手动清理身份保护）—— 仅新增导出，不改任何既有导出
+  SAVED_VIDEO_MARKER_PREFIX,
+  savedVideoMarkerKey
+};

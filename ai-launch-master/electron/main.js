@@ -50,6 +50,14 @@ const { registerAccountIpc } = require('./account-ipc');
 //   （不经 IPC）⇒ 闸门必须挂在**函数级**入口，而不是只挂某个 IPC。
 const publishPermission = require('./publish-permission');
 const publishPermissionMap = require('./publish-permission-map');
+// v1.32（ROKIT-STAGE5-PUBLISH-EVENT-REPORTING-001）：发布成功统计事件链路。
+//   · publishEventQueue    本地持久化事件队列（只存统计元数据，不存作品内容）
+//   · publishEventEmitter  事件发射器（Main 内创建事件；用户 ID 由会话确定）
+//   · publishEventReporter 异步上报器（批量上传 + 退避重试 + 补传）
+const publishEventQueue = require('./publish-event-queue');
+const publishEventEmitter = require('./publish-event-emitter');
+const publishEventReporter = require('./publish-event-reporter');
+const { registerSecretsIpc } = require('./secrets-ipc');
 const { registerSettingsIpc } = require('./settings-ipc');
 const recorder = require('./recorder');
 const video = require('./video');
@@ -2046,6 +2054,18 @@ ipcMain.handle('wechat:draft-create', async (_e, payload) => {
       }
       return _pg(_pPlatform, _pSource);
     })(globalThis.__rokitPublishGate, 'wechat', 'wechat:draft-create');
+  if (!wcGate.allowed) {
+    logger.warn('[wechat:draft-create] 发布被权限闸门拒绝', { reason: wcGate.reason, permission: wcGate.permission });
+    return (typeof globalThis.__rokitPublishDeniedResult === 'function'
+        ? globalThis.__rokitPublishDeniedResult('wechat', wcGate)
+        : { status:'denied', ok:false, error:'PERMISSION_GATE_UNAVAILABLE', permission:'',
+            note:'发布权限校验模块不可用，已阻止联网发布。', detail:'发布权限校验模块不可用，已阻止联网发布。',
+            platformId:'wechat' });
+  }
+  // v1.29：凭据走 safeStorage 密文主存（解密只发生在 Main 内），与 status 显示的是同一份数据
+  // v1.32（ROKIT-STAGE5-PUBLISH-EVENT-REPORTING-001）：**草稿创建绝不产生成功事件**。
+  //   /draft/add 只把内容写入公众号「草稿箱」—— 用户还需要到后台手动群发。
+  //   把它统计成「发布成功」会把草稿数冒充成发布数（任务 §五明确要求区分）。
   const direct = await _directWechatRead();
   return wechat.createDraft(direct, payload, (url, options) => fetchWithTimeout(url, options, 15000));
 });
@@ -2097,11 +2117,32 @@ ipcMain.handle('wechat:publish', async (_e, mediaId) => {
       }
       return _pg(_pPlatform, _pSource);
     })(globalThis.__rokitPublishGate, 'wechat', 'wechat:publish');
+  if (!wcpGate.allowed) {
+    logger.warn('[wechat:publish] 发布被权限闸门拒绝', { reason: wcpGate.reason, permission: wcpGate.permission });
+    return (typeof globalThis.__rokitPublishDeniedResult === 'function'
+        ? globalThis.__rokitPublishDeniedResult('wechat', wcpGate)
+        : { status:'denied', ok:false, error:'PERMISSION_GATE_UNAVAILABLE', permission:'',
+            note:'发布权限校验模块不可用，已阻止联网发布。', detail:'发布权限校验模块不可用，已阻止联网发布。',
+            platformId:'wechat' });
+  }
+  const direct = await _directWechatRead();
+  // v1.32（ROKIT-STAGE5-PUBLISH-EVENT-REPORTING-001）：**这里不产生成功事件**。
+  //   publishDraft 返回的 status='publishing' 只表示微信**已受理**这次群发提交，
+  //   最终成败由微信侧异步判定（/freepublish/get 的 publish_status）。
+  //   ⇒ 成功事件只在「状态轮询确认 success」时产生（见 wechat:publish-status），
+  //     否则会把「提交成功但群发失败」误统计成一次成功发布。
   return wechat.publishDraft(direct, mediaId, (url, options) => fetchWithTimeout(url, options, 15000));
 });
 
 ipcMain.handle('wechat:publish-status', async (_e, publishId) => {
   const direct = await _directWechatRead();
+  // v1.32（ROKIT-STAGE5-PUBLISH-EVENT-REPORTING-001）：**这里不直接产生成功事件**。
+  //   原因：公众号群发的成功判定由渲染层完成（它轮询本通道并据 publish_status 判定），
+  //   渲染层确认成功后经 markPub → publish-event:report-success 上报，
+  //   由 Main 统一创建事件（用户 ID 由会话确定、关联键用 pub_key 幂等去重）。
+  //   ⇒ 若这里也发事件，同一次群发会被统计**两次**（关联键不同）。
+  //   ★ 判定依据仍是微信 /freepublish/get 的 publish_status === 0（服务端确认群发成功），
+  //     「提交成功」（status='publishing'）只代表**已受理**，绝不算成功。
   return wechat.getPublishStatus(direct, publishId, (url, options) => fetchWithTimeout(url, options, 15000));
 });
 
@@ -2325,6 +2366,17 @@ async function githubPutFile(opts) {
       r.targetOwner = publishRepo.owner;
       r.targetRepo = publishRepo.repo;
       r.targetFullName = publishRepo.full_name || (publishRepo.owner + '/' + publishRepo.repo);
+    }
+    // v1.32（ROKIT-STAGE5-PUBLISH-EVENT-REPORTING-001）：GitHub 文章提交成功。
+    //   ★ 判定依据 = GitHub Contents API 返回 ok（文件确实写进了仓库）。
+    //   ★ **只在渲染层不可见时**才发事件（首秀计划执行器直接调用本函数）。
+    //     普通自动发布走渲染层 ⇒ 由 markPub 落库后统一上报（避免重复计数）。
+    //   ★ 注意：计划执行器在 createOnly 冲突时会走 needs_review 分支（那里 r.ok !== true），
+    //     因此**不会**被误记为成功。
+    if (r && r.ok && safeOpts.correlationKey) {
+      try {
+        publishEventEmitter.emitPublishSuccess('github', 'githubPutFile', { correlationKey: safeOpts.correlationKey });
+      } catch (_e) { /* 统计异常绝不影响发布结果 */ }
     }
     return r;
   } catch (e) {
@@ -3559,6 +3611,17 @@ async function githubPutVideo(payload) {
       });
     } catch (_e) {}
 
+    // v1.32（ROKIT-STAGE5-PUBLISH-EVENT-REPORTING-001）：GitHub 视频 + 封面都上传成功。
+    //   ★ 判定依据 = MP4 与封面**两次** GitHub Contents API 写入都返回 ok
+    //     （任一失败都会在上面的分支提前 return，因此走到这里说明两者都成功）。
+    //   ★ **只在渲染层不可见时**才发事件（首秀计划执行器直接调用本函数）。
+    //     普通自动发布走渲染层 ⇒ 由 markPub 落库后统一上报（避免重复计数）。
+    if (p.correlationKey) {
+      try {
+        publishEventEmitter.emitPublishSuccess('github', 'githubPutVideo', { correlationKey: p.correlationKey });
+      } catch (_e) { /* 统计异常绝不影响发布结果 */ }
+    }
+
     // 6) 回传仓库内真实路径，供渲染层拼相对引用（不含本地绝对路径）
     return {
       ok: true,
@@ -3768,6 +3831,18 @@ async function githubPublishPages(payload) {
         if (lb.status === 'built') { deploy = 'built'; break; }
         if (lb.status === 'errored') { deploy = 'errored'; break; }
       }
+    }
+
+    // v1.32（ROKIT-STAGE5-PUBLISH-EVENT-REPORTING-001）：GitHub Pages 站点文件全部上传成功。
+    //   ★ 判定依据 = 视频 / 封面 / 文章 HTML / 首页**全部**上传并校验通过（走到这里说明都成功）。
+    //   ★ deployStatus='errored' 表示 Pages 构建失败 —— 文件已写入仓库，
+    //     但站点未上线。这**仍算一次发布动作成功**（内容已发布到仓库），
+    //     与既有 pubs 记录口径一致（publish_mode='browser'）。
+    //   ★ **只在渲染层不可见时**才发事件（首秀计划执行器直接调用本函数）。
+    if (p.correlationKey) {
+      try {
+        publishEventEmitter.emitPublishSuccess('github', 'githubPublishPages', { correlationKey: p.correlationKey });
+      } catch (_e) { /* 统计异常绝不影响发布结果 */ }
     }
 
     return {
@@ -6287,6 +6362,17 @@ async function pubExecYouTube(payload) {
       privacyMismatch: !!(result.privacyStatus && payload.privacyStatus && result.privacyStatus !== payload.privacyStatus),
       durationMs: Date.now() - startedAt
     });
+    // v1.32（ROKIT-STAGE5-PUBLISH-EVENT-REPORTING-001）：YouTube API 上传成功。
+    //   ★ 判定依据 = YouTube Data API 返回 ok + videoId（视频确实落到平台上了）。
+    //   ★ **只在渲染层不可见时**才发事件（调用方显式传了 correlationKey）：
+    //     首秀计划执行器**直接调用本函数**（不经渲染层）⇒ 那里没有 markPub，
+    //     必须由本函数发事件，否则定时发布会漏统计。
+    //     普通自动发布走渲染层 ⇒ 由 markPub 落库后统一上报（避免重复计数）。
+    if (payload && payload.correlationKey) {
+      try {
+        publishEventEmitter.emitPublishSuccess('youtube', 'pubExecYouTube', { correlationKey: payload.correlationKey });
+      } catch (_e) { /* 统计异常绝不影响发布结果 */ }
+    }
     return {
       status: 'ok',
       platformId: 'youtube',
@@ -6790,6 +6876,20 @@ async function pubExec(platformId, stage, payload) {
           platformId: platformId
         };
       }
+      // v1.32（ROKIT-STAGE5-PUBLISH-EVENT-REPORTING-001）：浏览器发布成功 → **不在这里**记录事件。
+      //   ★ 原因：**避免重复计数**。
+      //     本函数（pubExec）的返回值会被渲染层读到，渲染层据此调用 markPub(status:'ok')
+      //     → markPub 落库成功后经 publish-event:report-success 上报 ⇒ 事件由 Main 创建。
+      //     若这里也发一次，同一次发布会被统计**两次**（关联键不同）。
+      //   ★ 因此本函数**只在渲染层不可见的场景**才发事件：
+      //     调用方显式传入 correlationKey（首秀计划执行器直接调用本函数、不经渲染层）。
+      if (r2 && r2.status === 'ok' && payload && payload.correlationKey) {
+        try {
+          publishEventEmitter.emitPublishSuccess(platformId, 'pubExec:submit', {
+            correlationKey: payload.correlationKey
+          });
+        } catch (_e) { /* 统计异常绝不影响发布结果 */ }
+      }
       return Object.assign({ platformId: platformId }, r2);
     }
   } catch (e) {
@@ -6839,6 +6939,58 @@ async function pubExec(platformId, stage, payload) {
 }
 ipcMain.handle('pub:launch', (_e, arg) => pubExec(String(arg && arg.platformId || ''), 'fill', arg && arg.payload || {}));
 ipcMain.handle('pub:submit', (_e, arg) => pubExec(String(arg && arg.platformId || ''), 'submit', arg && arg.payload || {}));
+
+// v1.32（ROKIT-STAGE5-PUBLISH-EVENT-REPORTING-001）：渲染层上报「发布已确认成功」。
+//
+// ═══ 为什么需要这个通道 ═══
+//   有些发布路径的**成功判定只存在于渲染层**：
+//     · 浏览器自动发布（pubExec 的 fill 阶段）—— 平台页面上的 submit 脚本返回 'confirm'
+//       时，需要用户在平台页面点确认，渲染层才知道最终结果；
+//     · 「标记已发布」（手动确认）—— 用户在 Rokit 之外完成发布后回来标记；
+//     · 半自动平台（jike / 知乎 / 掘金 / V2EX / 小红书）—— 用户在平台页面点发布后确认。
+//   这些路径的 Main 侧**看不到**最终成功，因此由渲染层上报成功。
+//
+// ═══ 安全边界 ═══
+//   · ★ 事件仍然**由 Main 创建**（本通道只是「告知」），Renderer 不能直接写队列；
+//   · ★ 用户 ID **由 Main 从有效会话确定**，绝不接受渲染层提交的 userId；
+//   · ★ 平台代码必须在本模块的白名单内，否则拒绝；
+//   · ★ 幂等：渲染层传 pub_key 作为关联键 ⇒ 同一次发布重复上报只计一次。
+//
+// ★ 本通道**永不 reject**：统计故障绝不能影响发布结果或让 UI 报错。
+ipcMain.handle('publish-event:report-success', (_e, payload) => {
+  try {
+    const p = payload || {};
+    const platform = String(p.platform || '').trim().toLowerCase();
+    if (!publishEventQueue.isKnownPlatform(platform)) {
+      logger.warn('[publish-event:report-success] unknown platform rejected', { platform: platform });
+      return { ok: false, reason: 'unknown platform' };
+    }
+    // ★ 关联键：优先用渲染层给的 pub_key（幂等去重），否则用一次性键。
+    var corrKey = String(p.correlationKey || p.pub_key || '');
+    if (!corrKey) {
+      // 没有关联键 ⇒ 每次调用都是一个独立事件（一次性键）。
+      corrKey = 'once:' + publishEventQueue.newEventId();
+    }
+    var res = publishEventEmitter.emitPublishSuccess(platform, 'renderer:report-success', {
+      correlationKey: corrKey,
+      succeededAt: p.succeededAt
+    });
+    return res;
+  } catch (e) {
+    // ★ 绝不让统计异常冒到渲染层。
+    try { logger.warn('[publish-event:report-success] failed (ignored)', { error: String((e && e.message) || e) }); } catch (_e) {}
+    return { ok: false, reason: 'exception' };
+  }
+});
+
+// 诊断用：队列概览（不含任何事件内容）。
+ipcMain.handle('publish-event:queue-status', () => {
+  try {
+    return { ok: true, queue: publishEventQueue.stats() };
+  } catch (e) {
+    return { ok: false, queue: { total: 0, byStatus: {} } };
+  }
+});
 ipcMain.handle('pub:open', (_e, url) => {
   if (typeof url === 'string' && /^https?:\/\//i.test(url)) {
     var w = ensurePubWin();
@@ -7469,14 +7621,50 @@ app.whenReady().then(() => {
     logger.warn('[publish-permission] 桥接安装失败', { error: String((e && e.message) || e) });
   }
   // v1.31：账号退出 / 会话失效 ⇒ 立即清空发布权限缓存（任务 §七「账号退出后立即清除」）
+  //
+  // v1.32：同一钩子里**追加**统计上传的暂停处理 ——
+  //   `setAuthStateClearedHandler` 只能注册一个回调（后注册覆盖先注册），
+  //   所以两件事必须合并在同一个函数里，不能各注册一次。
+  //   统计上传暂停时**保留**所有未上报的事件（绝不删除）。
   try {
     accountSession.setAuthStateClearedHandler(function (reason) {
       publishPermission.clearCache();
       logger.info('[publish-permission] cache invalidated by auth state change', { reason: String(reason || '') });
+      try { publishEventReporter.pause('auth-cleared:' + String(reason || '')); } catch (_e) {}
     });
   } catch (_e) {
     logger.warn('[publish-permission] auth-cleared hook 注册失败', { error: String((e && e.message) || e) });
   }
+
+  // ---------- v1.32（ROKIT-STAGE5-PUBLISH-EVENT-REPORTING-001）：发布成功统计事件链路 ----------
+  //
+  //   1) 把 store 注入事件队列（队列落在 SQLite 的 publish_event_queue 表）；
+  //   2) 把账号会话注入发射器与上报器（用户 ID 由会话确定；HTTP 走会话的认证请求）；
+  //   3) 账号退出 / 会话失效 ⇒ **暂停上传**（**不删除**尚未上报的事件）；
+  //   4) 登录成功 / 会话恢复 ⇒ **恢复上传**并立即补传一次。
+  try {
+    publishEventQueue.setStore(store);
+    publishEventEmitter.setSession(accountSession);
+    publishEventReporter.setSession(accountSession);
+    publishEventReporter.setApi(require('./account-api'));
+  } catch (_e) {
+    logger.warn('[publish-event] 注入依赖失败', { error: String((e && e.message) || e) });
+  }
+  // 登录成功 / 会话恢复 ⇒ 恢复上传并立即补传。
+  try {
+    accountSession.onStatusChange(function (view) {
+      try {
+        if (view && view.status === 'signed-in') {
+          publishEventReporter.resume('signed-in');
+        } else if (view && (view.status === 'signed-out' || view.status === 'session-invalid')) {
+          publishEventReporter.pause('status:' + view.status);
+        }
+      } catch (_e) { /* 统计钩子异常不影响账号流程 */ }
+    });
+  } catch (_e) {
+    logger.warn('[publish-event] status hook 注册失败', { error: String((e && e.message) || e) });
+  }
+
   // ---------- 发布记录变更通知 → renderer ----------
   // 存储层只在**数据真正落库之后**才发出 pubs:changed 信号（信号本身不含记录内容），
   // 这里只负责把它安全地转给渲染进程：
@@ -7702,13 +7890,24 @@ app.whenReady().then(() => {
           serviceUnavailable: !!(r && r.serviceUnavailable)
         });
       } catch (_e) {}
+      // v1.32（阶段 5）：启动**恢复队列并继续上报**。
+      //   · 无论登录与否都启动轮询（未登录时轮询只是空转，不发任何请求）；
+      //   · 已登录时第一次轮询会立即补传上次退出前未上报的事件。
+      //   ★ 启动上报器**绝不影响**应用启动（失败静默）。
+      try {
+        publishEventReporter.start({});
+        if (r && r.signedIn) publishEventReporter.resume('session-restored');
+      } catch (_e) {
+        try { logger.warn('[publish-event] 启动上报器失败', { error: String((e && e.message) || e) }); } catch (_e) {}
+      }
     }).catch(function (e) {
       try { logger.warn('[account] session restore failed', { error: String((e && e.message) || e) }); } catch (_e) {}
+      try { publishEventReporter.start({}); } catch (_e) {}
     });
   } catch (e) {
     try { logger.warn('[account] session restore failed', { error: String((e && e.message) || e) }); } catch (_e) {}
+    try { publishEventReporter.start({}); } catch (_e) {}
   }
-  // attachWindowControls 已在 createWindow() 内部挂载（避免 macOS activate 新窗口漏挂）
 
   // v1.5：应用启动后自动跑一次主推队列选择
   try {
@@ -8008,6 +8207,19 @@ ipcMain.handle('wechat:publish-video', async (_e, payload) => {
       }
       return _pg(_pPlatform, _pSource);
     })(globalThis.__rokitPublishGate, 'wechat', 'wechat:publish-video');
+  if (!wcvGate.allowed) {
+    logger.warn('[wechat:publish-video] 发布被权限闸门拒绝', { reason: wcvGate.reason, permission: wcvGate.permission });
+    return (typeof globalThis.__rokitPublishDeniedResult === 'function'
+        ? globalThis.__rokitPublishDeniedResult('wechat', wcvGate)
+        : { status:'denied', ok:false, error:'PERMISSION_GATE_UNAVAILABLE', permission:'',
+            note:'发布权限校验模块不可用，已阻止联网发布。', detail:'发布权限校验模块不可用，已阻止联网发布。',
+            platformId:'wechat' });
+  }
+  const data = payload || {};
   const direct = await _directWechatRead();
+  // v1.32（ROKIT-STAGE5-PUBLISH-EVENT-REPORTING-001）：**这里不产生成功事件**。
+  //   publishVideoMessage 返回的 status='publishing' 只表示微信**已受理**群发请求
+  //   （拿到了 msg_id），不代表群发已完成。
+  //   ⇒ 成功事件只在「状态轮询确认 success」时产生（见 wechat:publish-status）。
   return wechat.publishVideoMessage(direct, data, (url, options) => fetchWithTimeout(url, options, 15000));
 });

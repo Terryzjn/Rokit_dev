@@ -52,7 +52,14 @@ let state = {
 let refreshInFlight = null;
 
 // 状态变化通知回调（由 main.js 注册，转发给 Renderer）
-let statusListener = null;
+//
+// ★ v1.32（ROKIT-STAGE5-PUBLISH-EVENT-REPORTING-001）：改为**多监听器**。
+//   原实现只有一个 `statusListener` 槽位 ⇒ 后注册者会**覆盖**先注册者。
+//   阶段 5 需要在「登录成功 / 退出登录」时启停统计上传（第二个监听器），
+//   若沿用单槽位实现，就会把阶段 3 的「转发状态给 Renderer」监听器冲掉
+//   ⇒ 账号面板不再刷新状态（真实回归）。
+//   ⇒ 这里改成监听器**数组**：多次注册都生效，且**保持注册顺序**。
+let statusListeners = [];
 
 /**
  * v1.31（ROKIT-STAGE4-PUBLISH-PERMISSION-001）：本地认证状态被清除时的回调。
@@ -72,17 +79,26 @@ function logger() {
   try { return require('./logger'); } catch (_e) { return { info() {}, warn() {}, error() {} }; }
 }
 
-/** 注册状态变化监听（main.js 注入）。 */
+/**
+ * 注册状态变化监听（main.js 注入）。
+ *
+ * ★ 可**多次注册**（每个监听器都会被调用）。
+ *   向后兼容：既有调用点（main.js 转发状态给 Renderer）行为不变。
+ */
 function onStatusChange(fn) {
-  statusListener = typeof fn === 'function' ? fn : null;
+  if (typeof fn !== 'function') return;
+  if (statusListeners.indexOf(fn) < 0) statusListeners.push(fn);
 }
 
-/** 把当前状态推给 Renderer（**只含非凭据字段**）。 */
+/** 把当前状态推给所有监听器（**只含非凭据字段**）。 */
 function notifyStatus() {
-  if (!statusListener) return;
-  try {
-    statusListener(getStatusView());
-  } catch (_e) { /* 监听器异常不影响主流程 */ }
+  if (!statusListeners.length) return;
+  const view = getStatusView();
+  for (const listener of statusListeners.slice()) {
+    try {
+      listener(view);
+    } catch (_e) { /* 监听器异常不影响主流程 */ }
+  }
 }
 
 /**
@@ -574,7 +590,7 @@ function _resetState() {
     serviceUnavailable: false
   };
   refreshInFlight = null;
-  statusListener = null;
+  statusListeners = [];
 }
 
 module.exports = {

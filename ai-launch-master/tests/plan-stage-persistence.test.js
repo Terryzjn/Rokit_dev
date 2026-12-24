@@ -141,9 +141,9 @@ function stage(id, o) {
    L1 · SQLite 迁移
    ================================================================== */
 describe('L1 · SQLite 迁移与重复迁移安全', () => {
-  it('CURRENT_VERSION 提升到 12（v7 建表，v8 模拟标识，v9 等待真实执行标记，v10 发布键唯一索引，v11 视频清理占用锁，v12 发布批次/方式/账号）', () => {
+  it('CURRENT_VERSION 提升到 13（v7 建表，v8 模拟标识，v9 等待真实执行标记，v10 发布键唯一索引，v11 视频清理占用锁，v12 发布批次/方式/账号，v13 发布成功统计事件队列）', () => {
     const { CURRENT_VERSION, migrations } = require('../electron/store');
-    expect(CURRENT_VERSION).toBe(12);
+    expect(CURRENT_VERSION).toBe(13);
     const v7 = migrations.filter(function (m) { return m.version === 7; })[0];
     expect(v7).toBeTruthy();
     expect(v7.up.toString()).toContain('plan_stages');
@@ -171,6 +171,17 @@ describe('L1 · SQLite 迁移与重复迁移安全', () => {
     expect(v12.up.toString()).toContain('batch_id');
     expect(v12.up.toString()).toContain('publish_mode');
     expect(v12.up.toString()).toContain('publish_account');
+    // v13（ROKIT-STAGE5-PUBLISH-EVENT-REPORTING-001）：发布成功统计事件队列
+    //   （只建表；**不含**作品内容列 —— 隐私边界由表结构保证）
+    const v13 = migrations.filter(function (m) { return m.version === 13; })[0];
+    expect(v13).toBeTruthy();
+    expect(v13.up.toString()).toContain('publish_event_queue');
+    expect(v13.up.toString()).toContain('event_id');
+    expect(v13.up.toString()).toContain('next_attempt_at');
+    // ★ 队列表**不得**包含作品内容列
+    const v13ddl = v13.up.toString();
+    ['title', 'body', ' url ', 'tags', 'file_path', 'app_secret', 'cookie', 'token']
+      .forEach(function (c) { expect(v13ddl).not.toContain(c); });
   });
 
   it('迁移在真实 SQLite 上执行成功（v7 表存在）', () => {

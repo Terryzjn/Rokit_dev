@@ -286,6 +286,13 @@ contextBridge.exposeInMainWorld('api', {
   pubLaunch: (platformId, payload) => ipcRenderer.invoke('pub:launch', { platformId, payload }),
   pubSubmit: (platformId, payload) => ipcRenderer.invoke('pub:submit', { platformId, payload }),
   pubOpen: (url) => ipcRenderer.invoke('pub:open', url),
+  // v1.32（ROKIT-STAGE5-PUBLISH-EVENT-REPORTING-001）：上报「发布已确认成功」。
+  //   ★ Renderer 只能**告知**成功，**不能**创建 / 修改 / 确认事件本身 ——
+  //     事件由 Main 创建（用户 ID 由 Main 的账号会话确定）。
+  //   ★ 这是一个「尽力而为」的旁路：调用失败不影响发布结果。
+  reportPublishSuccess: (payload) => ipcRenderer.invoke('publish-event:report-success', payload || {}),
+  // 统计事件队列概览（只含计数，不含任何事件内容）—— 诊断用。
+  publishEventQueueStatus: () => ipcRenderer.invoke('publish-event:queue-status'),
   // YouTube 视频发布（v1.6）：走 YouTube Data API v3，不开浏览器
   // 进度通过 youtube:upload-progress 事件推回 renderer（见 onYoutubeUploadProgress）
   youtubePublish: (opts) => ipcRenderer.invoke('youtube:publish-video', opts || {}),

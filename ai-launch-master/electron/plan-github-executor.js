@@ -430,7 +430,10 @@ function createGithubPlanExecutor(deps) {
           finalVideoPath: finalVideoPath,   // main.js githubPutVideo 按 userData/temp/videos/final 白名单校验
           videoPath: videoPath,
           coverPath: coverPath,
-          atSeconds: 0
+          atSeconds: 0,
+          // ★ v1.32（阶段 5）：关联键 = 本计划任务的 pub_key ——
+          //   同一次计划发布的视频 / Pages / 文章三个子步骤共用它 ⇒ 只产生**一个**统计事件。
+          correlationKey: pubKey
         });
       } catch (e) {
         vr = { ok: false, stage: 'exception', error: 'exception', detail: String((e && e.message) || e) };
@@ -476,7 +479,9 @@ function createGithubPlanExecutor(deps) {
             slug: articleBase,
             title: title || body,
             body: body,
-            date: ''
+            date: '',
+            // ★ v1.32（阶段 5）：与视频 / 文章共用同一关联键 ⇒ 只产生一个统计事件。
+            correlationKey: pubKey
           });
         } catch (e) {
           pages = { ok: false, stage: 'exception', error: 'exception', detail: String((e && e.message) || e) };
@@ -506,7 +511,9 @@ function createGithubPlanExecutor(deps) {
         branch: PUBLISH_BRANCH,
         message: 'Publish ' + String(work.name || title || 'plan') + ' via Rokit',
         content: content,
-        createOnly: true
+        createOnly: true,
+        // ★ v1.32（阶段 5）：与视频 / Pages 共用同一关联键 ⇒ 一次计划发布只计一次。
+        correlationKey: pubKey
       });
     } catch (e) {
       pr = { ok: false, error: 'network', uncertain: true, detail: String((e && e.message) || e) };
