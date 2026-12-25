@@ -5,7 +5,7 @@
 > 详细过程、测试数据、逐项验收证据 → 独立报告（见 §3 索引）；无报告支撑的历史章节 → `Reports/ROKIT-CHECKPOINT-HISTORY-ARCHIVE-001.md`。
 > **目标 ≤ 300 行 / ≤ 5k token**（超过时优先检查是否混入了应归档的详细资料）。
 
-**最后更新**：2026-12-24（M3 · ROKIT-STAGE5-PUBLISH-EVENT-REPORTING-001 **已交付**；发布成功统计与事件上报完成）
+**最后更新**：2026-12-25（M3 · ROKIT-STAGE6-MESSAGE-FEEDBACK-001 **已交付**；消息通知中心与用户反馈系统完成）
 
 ---
 
@@ -15,7 +15,7 @@
 |---|---|
 | 项目 | Rokit（`C:\workspace\rokit`），Electron 应用在 `ai-launch-master/` |
 | 数据中心 | `C:\AgentHubData`（权威；`C:\workspace\AgentHubData` 是**历史遗留空目录**，禁止使用） |
-| 当前会话任务 | `ROKIT-STAGE5-PUBLISH-EVENT-REPORTING-001` **已完成并交付** |
+| 当前会话任务 | `ROKIT-STAGE6-MESSAGE-FEEDBACK-001` **已完成并交付** |
 | **进行中任务** | **无** |
 | **未完成任务** | **无**（详见 §2） |
 | 数据中心登记 | Rokit **未登记**（`PROJECT-REGISTRY.json` 只有 `PRJ-AGENTHUB`）⇒ `projects/ROKIT/` 不存在且**未经授权不得创建** |
@@ -30,6 +30,7 @@
 
 | # | 任务 | 状态 | 报告位置 |
 |---|---|---|---|
+| T-0i | `ROKIT-STAGE6-MESSAGE-FEEDBACK-001` 消息通知中心与用户反馈系统（桌面端铃铛 + 三分类消息中心 + 反馈双向沟通 + 服务端 API/MySQL + Admin 管理页） | ✅ 已完成（M3 实施并自验；新增 99 项测试全绿（客户端 50 + 服务端 38 + Admin 11）；全量回归 66 失败 = 66 基线，**0 新增**；端到端闭环验收 28/28 真实 HTTP + 真实 MySQL） | 本次会话交付报告（客户端：`electron/message-*.js` + `renderer-utils/message-center.js`；服务端：`server/src/modules/messages/`；Admin：`admin/src/views/MessagesView.vue` + `FeedbackView.vue`） |
 | T-0h | `ROKIT-STAGE5-PUBLISH-EVENT-REPORTING-001` 发布成功统计与事件上报（9 发布根成功判定 + 本地事件队列 + 异步上报 + 服务端幂等入库） | ✅ 已完成（M3 实施并自验；新增 69 项测试全绿；全量回归 66 失败 = 66 基线，**0 新增**；独立验收脚本 31/31 + 39/39 真实链路） | 本次会话交付报告（客户端：`electron/publish-event-*.js`；服务端：`server/src/modules/stats/`） |
 | T-0g | `ROKIT-STAGE4-PUBLISH-PERMISSION-001` 联网发布权限验证与统一保护（统一闸门 + 9 个发布根全覆盖 + 定时发布重验 + 权限缓存） | ✅ 已完成（M3 实施并自验；新增 189 项测试全绿；全量回归 66 失败 = 66 基线，**0 新增**；独立验收脚本 37/37 + 真实 HTTP 8/8） | 本次会话交付报告（闸门模块：`electron/publish-permission*.js`） |
 | T-0f | `ROKIT-STAGE3-DESKTOP-ACCOUNT-INTEGRATION-001` Rokit 账号体系接入桌面端（邮箱注册/验证码/登录/退出、Access+Refresh Token 轮换、单设备会话、账号设置分区） | ✅ 已完成（M3 实施并自验；新增 94 项测试全绿；全量回归 66 失败 = 66 基线，**0 新增**；独立验收脚本 32/32） | 本次会话交付报告（账号模块：`electron/account-*.js` + `renderer-utils/account-panel.js`） |
@@ -139,6 +140,10 @@
 | **D-24** | ★ **公众号草稿 / 群发「已受理」都不算发布成功**：`wechat:draft-create`（草稿箱）、`wechat:publish`（`status:'publishing'` 仅受理）、`wechat:publish-video`（同）**一律不产生事件**；只有 `wechat:publish-status` 轮询到 `publish_status === 0` 才算 | 公众号群发成功由渲染层 `manualCheckStatus` 判定后走 `markPub` 上报（Main 侧**不**再发事件，否则会统计两次） |
 | **D-25** | ★ **`account-session.onStatusChange` 改为多监听器**（原为单槽位，后注册覆盖先注册） | 阶段 5 要注册「统计上传启停」监听器；沿用单槽位会冲掉阶段 3 的「转发状态给 Renderer」监听器 ⇒ 账号面板不再刷新状态（真实回归，已修） |
 | **D-26** | ★ **统计链路的一切异常都必须被吞掉**：队列写入 / 上报 / 服务端故障**绝不**上抛、**绝不**改写发布结果 | 作品已发布成功时，即使事件写入或上传失败，用户看到的仍是「发布成功」，**不得**提示失败、**不得**自动重发作品 |
+| **D-27** | ★ **消息与反馈的事件由 Main 创建，Renderer 只能「告知」**（阶段 6）：Renderer 走 `message:*` / `feedback:*` 受约束 IPC，**拿不到** Token、**不能**直接读写本地缓存表 | 与阶段 5 的 D-21 同一口径；用户隔离由服务端按会话用户强制执行 |
+| **D-28** | ★ **消息本地缓存按 user_id 分区**（阶段 6）：`cached_messages` / `cached_feedback_tickets` / `cached_feedback_messages` 三张表都带 `user_id` 主键分量 | 退出登录 / 换账号只清**自己**那份（`messageService.pause` 内调用 `store.clearMessageCache(uid)`）⇒ 绝不跨账号串数据 |
+| **D-29** | ★ **「已读」用 `message_recipients.read_at` 行内字段表达，不另建 `message_reads` 表**（偏离基线 §11 表清单，已在交付报告记录理由） | 一条通知对一个用户只有一行投递记录；另建读记录表会产生「读记录与投递记录不一致」的双写问题 |
+| **D-30** | ★ **客服管理员**只有 `admin.feedback.read/write` + `admin.users.read` + `admin.sessions.read`；**没有** `admin.messages.*`（不能发公告），**也没有** `admin.users.write` / `admin.permissions.write` | 基线 §10.4：客服负责「查看反馈、回复用户、处理工单」，运营负责「公告和消息管理」；任务明确禁止因实现方便而扩大客服的账号权限管理能力 |
 
 ---
 
@@ -164,8 +169,12 @@
 
 ## 6. 当前 Git 状态（**全部未提交**）
 
-- 分支 `main`；HEAD **`ac3c284`**（`feat(stats): 发布成功统计与事件上报（阶段 5）`）
-  —— 前一个提交 `4b1d68a`（`chore(v1.32-rc): 归档 T-0b~T-0g 已交付但未提交的既有工作`）
+- 分支 `main`；HEAD **`e2aad98`**（`feat(messages): 桌面端消息通知中心与用户反馈（阶段 6）`）
+  —— 前一个提交 `6eb8fe9`（阶段 5 报告 + 检查点）
+- ★ **2026-12-25 阶段 6 交付结构**：
+  - `rokit`：`e2aad98`（阶段 6 主体，16 文件）· 前置 `6eb8fe9` / `ffe5052` / `ac3c284` / `4b1d68a`（阶段 5）
+  - `rokit-platform`：`24642f7`（Admin 页面）+ `7a6e559`（服务端）+ 前置 `50208b5`（阶段 5）
+  - 两个仓库均**未推送远程**。
 - ★ **2026-12-24 提交结构说明（阶段 5 交付）**：
   - 阶段 5 需要改 `electron/main.js`、`electron/store.js`、`index.html`，
     而这三个文件里**同时**含有 T-0b~T-0g 已交付但未提交的成果。
