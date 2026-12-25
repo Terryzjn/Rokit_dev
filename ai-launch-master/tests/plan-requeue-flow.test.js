@@ -540,7 +540,7 @@ describe('F7 · SQLite / JSON fallback 一致，迁移保留原数据', () => {
     store.run('PRAGMA user_version = 8');
 
     const upgraded = newStore('sqlite');
-    expect(upgraded.version).toBe(13);
+    expect(upgraded.version).toBe(14);
     expect(upgraded.listWorks()).toHaveLength(1);
     expect(upgraded.listPubs()).toHaveLength(1);
     expect(upgraded.listPlanStages('w1')).toHaveLength(1);

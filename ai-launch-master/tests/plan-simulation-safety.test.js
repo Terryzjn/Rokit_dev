@@ -666,7 +666,7 @@ describe('T9 · 新增迁移保留原有工作 / 发布记录 / 计划数据', (
     const beforeTasks = store.listPlanTasks('w1').length;
 
     const upgraded = newStore('sqlite');
-    expect(upgraded.version).toBe(13);
+    expect(upgraded.version).toBe(14);
     expect(upgraded.listWorks()).toHaveLength(beforeWorks);
     expect(upgraded.listPubs()).toHaveLength(beforePubs);
     expect(upgraded.listPlanStages('w1')).toHaveLength(beforeStages);

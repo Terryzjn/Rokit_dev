@@ -162,7 +162,10 @@ function isDuplicateColumnError(e, columnName) {
 //         作品关联、发布结果与发布时间。历史行的三列一律保持空值。
 //   v13（ROKIT-STAGE5-PUBLISH-EVENT-REPORTING-001）：新增 publish_event_queue 表
 //       （发布成功统计事件的本地队列；**只存统计元数据，不存作品内容**）
-const CURRENT_VERSION = 13;
+//   v14（ROKIT-STAGE6-MESSAGE-FEEDBACK-001）：新增 cached_messages /
+//       cached_feedback_tickets / cached_feedback_messages 三张表
+//       （消息与反馈的**本地缓存**，按 user_id 分区，离线可浏览）
+const CURRENT_VERSION = 14;
 
 // 任务取消原因标记：平台被移出该阶段（区别于「用户主动取消」）
 //   - 用它区分"被配置变更连带取消"与"用户明确取消"：
@@ -656,6 +659,73 @@ const migrations = [
       `);
       try { db.exec('CREATE INDEX IF NOT EXISTS idx_publish_event_queue_status ON publish_event_queue (status, next_attempt_at)'); } catch (_e) {}
       try { db.exec('CREATE INDEX IF NOT EXISTS idx_publish_event_queue_user ON publish_event_queue (user_id)'); } catch (_e) {}
+    }
+  },
+  {
+    // v14（ROKIT-STAGE6-MESSAGE-FEEDBACK-001）：消息通知与用户反馈的**本地缓存**。
+    //
+    //   目的：离线时仍可浏览**已经同步过**的消息与反馈（基线 §9.4）。
+    //
+    //   ★ 三张表都按 user_id 分区 —— 退出登录 / 换账号时只清自己那份，
+    //     **绝不**跨账号串数据。
+    //   ★ 缓存里**不含**作品正文 / 标题 / 素材 / 文件路径 / 第三方凭据；
+    //     只缓存服务端返回的通知文本与**用户自己提交的**反馈内容。
+    //
+    //   cached_messages           —— 已同步的系统通知
+    //   cached_feedback_tickets   —— 已同步的反馈摘要
+    //   cached_feedback_messages  —— 已同步的反馈沟通记录
+    //
+    //   迁移幂等：CREATE TABLE IF NOT EXISTS，重复执行不会报错。
+    version: 14,
+    up: function (db) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS cached_messages (
+          user_id TEXT NOT NULL,
+          message_id INTEGER NOT NULL,
+          title TEXT DEFAULT '',
+          summary TEXT DEFAULT '',
+          content TEXT DEFAULT '',
+          type TEXT DEFAULT '',
+          published_at TEXT DEFAULT '',
+          read_at TEXT DEFAULT '',
+          cached_at TEXT,
+          PRIMARY KEY (user_id, message_id)
+        );
+      `);
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS cached_feedback_tickets (
+          user_id TEXT NOT NULL,
+          ticket_id INTEGER NOT NULL,
+          ticket_no TEXT DEFAULT '',
+          category TEXT DEFAULT '',
+          title TEXT DEFAULT '',
+          content TEXT DEFAULT '',
+          status TEXT DEFAULT '',
+          last_reply_at TEXT DEFAULT '',
+          message_count INTEGER DEFAULT 0,
+          unread_reply_count INTEGER DEFAULT 0,
+          created_at TEXT DEFAULT '',
+          updated_at TEXT DEFAULT '',
+          cached_at TEXT,
+          PRIMARY KEY (user_id, ticket_id)
+        );
+      `);
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS cached_feedback_messages (
+          user_id TEXT NOT NULL,
+          message_id INTEGER NOT NULL,
+          ticket_id INTEGER NOT NULL,
+          sender_type TEXT DEFAULT '',
+          content TEXT DEFAULT '',
+          read_at TEXT DEFAULT '',
+          created_at TEXT DEFAULT '',
+          cached_at TEXT,
+          PRIMARY KEY (user_id, message_id)
+        );
+      `);
+      try { db.exec('CREATE INDEX IF NOT EXISTS idx_cached_messages_user ON cached_messages (user_id)'); } catch (_e) {}
+      try { db.exec('CREATE INDEX IF NOT EXISTS idx_cached_feedback_tickets_user ON cached_feedback_tickets (user_id)'); } catch (_e) {}
+      try { db.exec('CREATE INDEX IF NOT EXISTS idx_cached_feedback_messages_ticket ON cached_feedback_messages (user_id, ticket_id)'); } catch (_e) {}
     }
   }
   ];
@@ -4903,6 +4973,214 @@ class Store {
       byStatus[st] = (byStatus[st] || 0) + 1;
     }
     return { total: all.length, byStatus: byStatus };
+  }
+
+  // ---------- 消息与反馈的本地缓存（v14）----------
+  //
+  // ★ 三张缓存表都按 user_id 分区：所有读写都带 user_id 条件 ⇒
+  //   换账号 / 退出登录时**不会**看到别人的缓存。
+  // ★ 缓存内容只有服务端返回的通知文本与用户自己提交的反馈内容 ——
+  //   **不含**作品正文 / 标题 / 素材 / 文件路径 / 第三方凭据。
+
+  /** 写入 / 更新一条系统通知缓存（幂等：同 user_id + message_id 只更新）。 */
+  cacheMessage(userId, msg) {
+    const uid = String(userId || '');
+    if (!uid) return { ok: false, error: 'missing user id' };
+    const m = msg || {};
+    const now = new Date().toISOString();
+    const row = {
+      user_id: uid,
+      message_id: Number(m.id || 0),
+      title: String(m.title || ''),
+      summary: String(m.summary || ''),
+      content: String(m.content || ''),
+      type: String(m.type || ''),
+      published_at: String(m.publishedAt || ''),
+      read_at: String(m.readAt || ''),
+      cached_at: now
+    };
+    if (!row.message_id) return { ok: false, error: 'missing message id' };
+    if (this.mode === 'sqlite') {
+      this.run(
+        'INSERT INTO cached_messages (user_id, message_id, title, summary, content, type, published_at, read_at, cached_at)'
+        + ' VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        + ' ON CONFLICT(user_id, message_id) DO UPDATE SET'
+        + ' title = excluded.title, summary = excluded.summary, content = excluded.content,'
+        + ' type = excluded.type, published_at = excluded.published_at, read_at = excluded.read_at,'
+        + ' cached_at = excluded.cached_at',
+        [row.user_id, row.message_id, row.title, row.summary, row.content, row.type,
+          row.published_at, row.read_at, row.cached_at]
+      );
+      return row;
+    }
+    const list = this._msgCache('cached_messages');
+    const exist = list.filter(x => x && x.user_id === uid && Number(x.message_id) === row.message_id)[0];
+    if (exist) { Object.keys(row).forEach(k => { exist[k] = row[k]; }); this.saveJson(); return exist; }
+    list.push(row); this.saveJson(); return row;
+  }
+
+  /** 列出某用户的系统通知缓存（按发布时间倒序）。 */
+  listCachedMessages(userId) {
+    const uid = String(userId || '');
+    if (!uid) return [];
+    if (this.mode === 'sqlite') {
+      return this.all(
+        'SELECT * FROM cached_messages WHERE user_id = ? ORDER BY published_at DESC, message_id DESC',
+        [uid]
+      );
+    }
+    return this._msgCache('cached_messages')
+      .filter(x => x && x.user_id === uid)
+      .sort((a, b) => String(b.published_at || '').localeCompare(String(a.published_at || '')));
+  }
+
+  /** 列出某用户的系统通知缓存总数。 */
+  countCachedMessages(userId) {
+    return this.listCachedMessages(userId).length;
+  }
+
+  /** 写入 / 更新一条反馈摘要缓存。 */
+  cacheFeedbackTicket(userId, ticket) {
+    const uid = String(userId || '');
+    if (!uid) return { ok: false, error: 'missing user id' };
+    const t = ticket || {};
+    const now = new Date().toISOString();
+    const row = {
+      user_id: uid,
+      ticket_id: Number(t.id || 0),
+      ticket_no: String(t.ticketNo || ''),
+      category: String(t.category || ''),
+      title: String(t.title || ''),
+      content: String(t.content || ''),
+      status: String(t.status || ''),
+      last_reply_at: String(t.lastReplyAt || ''),
+      message_count: Number(t.messageCount || 0),
+      unread_reply_count: Number(t.unreadReplyCount || 0),
+      created_at: String(t.createdAt || ''),
+      updated_at: String(t.updatedAt || ''),
+      cached_at: now
+    };
+    if (!row.ticket_id) return { ok: false, error: 'missing ticket id' };
+    if (this.mode === 'sqlite') {
+      this.run(
+        'INSERT INTO cached_feedback_tickets (user_id, ticket_id, ticket_no, category, title, content, status,'
+        + ' last_reply_at, message_count, unread_reply_count, created_at, updated_at, cached_at)'
+        + ' VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        + ' ON CONFLICT(user_id, ticket_id) DO UPDATE SET'
+        + ' ticket_no = excluded.ticket_no, category = excluded.category, title = excluded.title,'
+        + ' content = excluded.content, status = excluded.status, last_reply_at = excluded.last_reply_at,'
+        + ' message_count = excluded.message_count, unread_reply_count = excluded.unread_reply_count,'
+        + ' created_at = excluded.created_at, updated_at = excluded.updated_at, cached_at = excluded.cached_at',
+        [row.user_id, row.ticket_id, row.ticket_no, row.category, row.title, row.content, row.status,
+          row.last_reply_at, row.message_count, row.unread_reply_count, row.created_at, row.updated_at, row.cached_at]
+      );
+      return row;
+    }
+    const list = this._msgCache('cached_feedback_tickets');
+    const exist = list.filter(x => x && x.user_id === uid && Number(x.ticket_id) === row.ticket_id)[0];
+    if (exist) { Object.keys(row).forEach(k => { exist[k] = row[k]; }); this.saveJson(); return exist; }
+    list.push(row); this.saveJson(); return row;
+  }
+
+  /** 列出某用户的反馈缓存（按更新时间倒序）。 */
+  listCachedFeedbackTickets(userId) {
+    const uid = String(userId || '');
+    if (!uid) return [];
+    if (this.mode === 'sqlite') {
+      return this.all(
+        'SELECT * FROM cached_feedback_tickets WHERE user_id = ? ORDER BY updated_at DESC, ticket_id DESC',
+        [uid]
+      );
+    }
+    return this._msgCache('cached_feedback_tickets')
+      .filter(x => x && x.user_id === uid)
+      .sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+  }
+
+  /** 取某条反馈缓存。 */
+  getCachedFeedbackTicket(userId, ticketId) {
+    const uid = String(userId || '');
+    const tid = Number(ticketId || 0);
+    if (!uid || !tid) return null;
+    return this.listCachedFeedbackTickets(uid).filter(x => Number(x.ticket_id) === tid)[0] || null;
+  }
+
+  /** 写入 / 更新一条反馈沟通记录缓存。 */
+  cacheFeedbackMessage(userId, ticketId, msg) {
+    const uid = String(userId || '');
+    if (!uid) return { ok: false, error: 'missing user id' };
+    const m = msg || {};
+    const now = new Date().toISOString();
+    const row = {
+      user_id: uid,
+      message_id: Number(m.id || 0),
+      ticket_id: Number(ticketId || 0),
+      sender_type: String(m.senderType || ''),
+      content: String(m.content || ''),
+      read_at: String(m.readAt || ''),
+      created_at: String(m.createdAt || ''),
+      cached_at: now
+    };
+    if (!row.message_id || !row.ticket_id) return { ok: false, error: 'missing message id' };
+    if (this.mode === 'sqlite') {
+      this.run(
+        'INSERT INTO cached_feedback_messages (user_id, message_id, ticket_id, sender_type, content, read_at, created_at, cached_at)'
+        + ' VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+        + ' ON CONFLICT(user_id, message_id) DO UPDATE SET'
+        + ' ticket_id = excluded.ticket_id, sender_type = excluded.sender_type, content = excluded.content,'
+        + ' read_at = excluded.read_at, created_at = excluded.created_at, cached_at = excluded.cached_at',
+        [row.user_id, row.message_id, row.ticket_id, row.sender_type, row.content,
+          row.read_at, row.created_at, row.cached_at]
+      );
+      return row;
+    }
+    const list = this._msgCache('cached_feedback_messages');
+    const exist = list.filter(x => x && x.user_id === uid && Number(x.message_id) === row.message_id)[0];
+    if (exist) { Object.keys(row).forEach(k => { exist[k] = row[k]; }); this.saveJson(); return exist; }
+    list.push(row); this.saveJson(); return row;
+  }
+
+  /** 列出某条反馈的沟通记录缓存（按时间正序）。 */
+  listCachedFeedbackMessages(userId, ticketId) {
+    const uid = String(userId || '');
+    const tid = Number(ticketId || 0);
+    if (!uid || !tid) return [];
+    if (this.mode === 'sqlite') {
+      return this.all(
+        'SELECT * FROM cached_feedback_messages WHERE user_id = ? AND ticket_id = ? ORDER BY created_at ASC, message_id ASC',
+        [uid, tid]
+      );
+    }
+    return this._msgCache('cached_feedback_messages')
+      .filter(x => x && x.user_id === uid && Number(x.ticket_id) === tid)
+      .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
+  }
+
+  /** 清除某用户的全部消息与反馈缓存（退出登录 / 换账号时调用）。 */
+  clearMessageCache(userId) {
+    const uid = String(userId || '');
+    if (!uid) return { ok: false, error: 'missing user id' };
+    if (this.mode === 'sqlite') {
+      this.run('DELETE FROM cached_messages WHERE user_id = ?', [uid]);
+      this.run('DELETE FROM cached_feedback_tickets WHERE user_id = ?', [uid]);
+      this.run('DELETE FROM cached_feedback_messages WHERE user_id = ?', [uid]);
+      return { ok: true };
+    }
+    const data = this.data || {};
+    for (const key of ['cached_messages', 'cached_feedback_tickets', 'cached_feedback_messages']) {
+      if (Array.isArray(data[key])) {
+        data[key] = data[key].filter(x => !(x && x.user_id === uid));
+      }
+    }
+    this.saveJson();
+    return { ok: true };
+  }
+
+  /** JSON 兜底模式下的缓存数组（按需初始化）。 */
+  _msgCache(key) {
+    if (!this.data) this.data = {};
+    if (!Array.isArray(this.data[key])) this.data[key] = [];
+    return this.data[key];
   }
 }
 

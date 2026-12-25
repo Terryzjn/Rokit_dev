@@ -143,7 +143,7 @@ function stage(id, o) {
 describe('L1 · SQLite 迁移与重复迁移安全', () => {
   it('CURRENT_VERSION 提升到 13（v7 建表，v8 模拟标识，v9 等待真实执行标记，v10 发布键唯一索引，v11 视频清理占用锁，v12 发布批次/方式/账号，v13 发布成功统计事件队列）', () => {
     const { CURRENT_VERSION, migrations } = require('../electron/store');
-    expect(CURRENT_VERSION).toBe(13);
+    expect(CURRENT_VERSION).toBe(14);
     const v7 = migrations.filter(function (m) { return m.version === 7; })[0];
     expect(v7).toBeTruthy();
     expect(v7.up.toString()).toContain('plan_stages');

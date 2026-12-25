@@ -187,8 +187,8 @@ describe('A · 重复列异常被安全忽略', () => {
     makeV11Pubs(file);
     const mod = loadStore();
     const store = new mod.Store(file);
-    expect(store.version).toBe(13);
-    expect(readUserVersion(file)).toBe(13);
+    expect(store.version).toBe(14);
+    expect(readUserVersion(file)).toBe(14);
   });
 
   it('A4 · 「别的列重复」不被当成「目标列已存在」（仍抛错）', () => {
@@ -375,7 +375,7 @@ describe('C · 迁移失败保护', () => {
     // 修掉故障（不再注入）→ 重新初始化
     const store2 = new mod.Store(file);
     expect(store2.mode).toBe('sqlite');
-    expect(readUserVersion(file)).toBe(13);
+    expect(readUserVersion(file)).toBe(14);
     const cols = readPubCols(file);
     expect(cols).toContain('batch_id');
     expect(cols).toContain('publish_mode');
@@ -443,7 +443,7 @@ describe('D · ensurePubsColumns() 异常处理', () => {
     makeV11Pubs(file);
     const mod = loadStore();
     const store = new mod.Store(file);
-    expect(readUserVersion(file)).toBe(13);
+    expect(readUserVersion(file)).toBe(14);
     // 模拟「历史库：版本已是 12，但三列没建全」
     const db = new DatabaseSync(file);
     db.exec('ALTER TABLE pubs DROP COLUMN batch_id');
@@ -470,7 +470,7 @@ describe('D · ensurePubsColumns() 异常处理', () => {
     makeV11Pubs(file);
     const mod = loadStore();
     const store = new mod.Store(file);
-    expect(readUserVersion(file)).toBe(13);
+    expect(readUserVersion(file)).toBe(14);
 
     // 删掉一列，制造「需要自愈」的状态
     const d = new DatabaseSync(file);
@@ -525,7 +525,7 @@ describe('E · 迁移失败后可重试', () => {
     // ④ 迁移成功
     expect(store2.mode).toBe('sqlite');
     // ⑤ 版本变为 12
-    expect(readUserVersion(file)).toBe(13);
+    expect(readUserVersion(file)).toBe(14);
     // ⑥ 三列全部存在
     const cols = readPubCols(file);
     expect(cols).toContain('batch_id');
@@ -561,7 +561,7 @@ describe('E · 迁移失败后可重试', () => {
     const mod2 = loadStore();
     const store2 = new mod2.Store(file);
     expect(store2.mode).toBe('sqlite');
-    expect(readUserVersion(file)).toBe(13);
+    expect(readUserVersion(file)).toBe(14);
     const cols = readPubCols(file);
     expect(cols).toContain('batch_id');
     expect(cols).toContain('publish_mode');
@@ -581,7 +581,7 @@ describe('F · 驱动与事务', () => {
     expect(store.driver).toBe('node-sqlite');
     expect(store.mode).toBe('sqlite');
     // 结构与版本号同时就位
-    expect(readUserVersion(file)).toBe(13);
+    expect(readUserVersion(file)).toBe(14);
     const cols = readPubCols(file);
     expect(cols).toContain('batch_id');
     expect(cols).toContain('publish_mode');
@@ -610,6 +610,9 @@ describe('F · 驱动与事务', () => {
             cols: db2.prepare('PRAGMA table_info(pubs)').all().map(function (c) { return c.name; }),
             queueExists: !!db2.prepare(
               "SELECT name FROM sqlite_master WHERE type='table' AND name='publish_event_queue'"
+            ).get(),
+            cacheExists: !!db2.prepare(
+              "SELECT name FROM sqlite_master WHERE type='table' AND name='cached_messages'"
             ).get()
           };
         } finally { db2.close(); }
@@ -624,18 +627,28 @@ describe('F · 驱动与事务', () => {
     }
     expect(store.mode).toBe('sqlite');
     // 事务中间态：第二个连接必须看到旧状态
+    //   ★ v1.33（阶段 6）新增 v14 迁移后，最后一次迁移是 v14（消息缓存建表）；
+    //     因此这里观察的是 v14 的提交瞬间 ⇒ 应看到 uv=13、缓存表**尚未**建出。
     expect(observed).toBeTruthy();
-    expect(observed.uv).toBe(12);
-    expect(observed.queueExists).toBe(false);
+    expect(observed.uv).toBe(13);
+    expect(observed.cacheExists).toBe(false);
+    expect(observed.queueExists).toBe(true);
     expect(observed.cols).toContain('batch_id');
     expect(observed.cols).toContain('publish_mode');
     expect(observed.cols).toContain('publish_account');
     // 提交之后：结构与版本号一起就位
-    expect(readUserVersion(file)).toBe(13);
+    expect(readUserVersion(file)).toBe(14);
     const cols = readPubCols(file);
     expect(cols).toContain('batch_id');
     expect(cols).toContain('publish_mode');
     expect(cols).toContain('publish_account');
+    // ★ v14 的三张缓存表都已建出
+    const cacheTables = store.all(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'cached_%'"
+    ).map(function (r) { return r.name; });
+    expect(cacheTables).toContain('cached_messages');
+    expect(cacheTables).toContain('cached_feedback_tickets');
+    expect(cacheTables).toContain('cached_feedback_messages');
   });
 
   it('F2 · node:sqlite：迁移失败时 DDL 与版本号一起回滚', () => {
@@ -682,6 +695,6 @@ describe('F · 驱动与事务', () => {
     const store = new mod.Store(file);
     expect(store.driver).toBe('node-sqlite');   // better-sqlite3 被测试辅助屏蔽
     expect(store.mode).toBe('sqlite');
-    expect(readUserVersion(file)).toBe(13);
+    expect(readUserVersion(file)).toBe(14);
   });
 });

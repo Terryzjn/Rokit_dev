@@ -1660,6 +1660,55 @@
   /* v1.20.x（本轮）：字幕活跃段高亮 — playhead 落在该段（含 frozen 区间内）时加深背景 + 描边 */
   .caption-seg.caption-seg-active{background:rgba(14,124,123,.34)!important;border-color:#0a5d5c!important;box-shadow:0 0 0 2px rgba(14,124,123,.45),0 1px 2px rgba(0,0,0,.05)!important}
 
+
+  /* ===== v1.33（阶段 6）：消息通知中心 ===== */
+  .msg-bell{position:relative}
+  .msg-badge{position:absolute;top:-4px;right:-6px;min-width:16px;height:16px;padding:0 4px;border-radius:9px;background:var(--danger);color:#fff;font-size:10px;line-height:16px;text-align:center;font-weight:700;pointer-events:none}
+  .mc-hint{margin:0 0 10px;padding:7px 10px;border-radius:6px;font-size:12px;background:var(--panel);color:var(--muted)}
+  .mc-hint.fail{background:rgba(220,38,38,.12);color:var(--danger)}
+  .mc-hint.warn{background:rgba(234,179,8,.14);color:#b45309}
+  .mc-hint.ok{background:rgba(16,185,129,.13);color:#047857}
+  .mc-tabs{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap}
+  .mc-tab{position:relative;padding:6px 12px;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--muted);font-size:13px;cursor:pointer}
+  .mc-tab.on{background:var(--primary);border-color:var(--primary);color:#fff}
+  .mc-tab-badge{display:inline-block;min-width:15px;margin-left:5px;padding:0 4px;border-radius:8px;background:var(--danger);color:#fff;font-size:10px;line-height:15px;text-align:center}
+  .mc-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:14px;align-items:start}
+  @media (max-width:900px){.mc-layout{grid-template-columns:1fr}}
+  .mc-list{max-height:520px;overflow:auto}
+  .mc-row{padding:10px 12px;border-bottom:1px solid var(--line);cursor:pointer}
+  .mc-row:hover{background:var(--bg-soft)}
+  .mc-row:focus-visible{outline:2px solid var(--primary);outline-offset:-2px}
+  .mc-row.unread{background:rgba(14,124,123,.06)}
+  .mc-row-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .mc-row-title{font-weight:600;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .mc-row-tags{display:flex;gap:5px;flex-shrink:0}
+  .mc-row-sum{margin-top:4px;font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .mc-row-time{margin-top:4px;font-size:11px;color:var(--muted)}
+  .mc-tag{display:inline-block;padding:1px 6px;border-radius:4px;font-size:11px;background:var(--bg-soft);color:var(--muted)}
+  .mc-tag.unread{background:var(--danger);color:#fff}
+  .mc-tag.info{background:rgba(14,124,123,.14);color:var(--primary-dark)}
+  .mc-tag.ok{background:rgba(16,185,129,.15);color:#047857}
+  .mc-tag.warn{background:rgba(234,179,8,.18);color:#b45309}
+  .mc-tag.muted{background:var(--bg-soft);color:var(--muted)}
+  .mc-empty{padding:22px 10px;text-align:center;color:var(--muted);font-size:13px}
+  .mc-d-title{margin:0 0 6px;font-size:15px;font-weight:600}
+  .mc-d-meta{display:flex;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap}
+  .mc-d-time{font-size:11px;color:var(--muted)}
+  .mc-d-body{font-size:13px;line-height:1.7;white-space:pre-wrap;word-break:break-word;margin-bottom:12px}
+  .mc-thread{max-height:280px;overflow:auto;margin-bottom:12px}
+  .mc-bubble{padding:8px 10px;border-radius:8px;margin-bottom:8px;font-size:13px}
+  .mc-bubble.user{background:var(--bg-soft)}
+  .mc-bubble.admin{background:rgba(14,124,123,.09)}
+  .mc-bubble-who{font-size:11px;color:var(--muted);margin-bottom:3px}
+  .mc-bubble-text{white-space:pre-wrap;word-break:break-word;line-height:1.6}
+  .mc-bubble-time{font-size:10px;color:var(--muted);margin-top:3px}
+  .mc-reply-input{width:100%;box-sizing:border-box;padding:8px;border:1px solid var(--line);border-radius:6px;font-size:13px;font-family:inherit;resize:vertical}
+  .mc-reply-actions{margin-top:8px;display:flex;justify-content:flex-end}
+  .mc-fb-form{margin-top:14px;padding-top:12px;border-top:1px solid var(--line)}
+  .mc-fb-row{display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap}
+  .mc-fb-input{flex:1;min-width:180px;padding:7px 9px;border:1px solid var(--line);border-radius:6px;font-size:13px;background:var(--panel);color:inherit}
+  .mc-fb-area{width:100%;box-sizing:border-box;padding:8px;border:1px solid var(--line);border-radius:6px;font-size:13px;font-family:inherit;background:var(--panel);color:inherit;resize:vertical}
+
 </style>
 
 <!-- v1.X 架构整理（第一批）：renderer-utils 把无副作用纯工具从 index.html 抽出。
@@ -1670,6 +1719,8 @@
 <!-- v1.30（Rokit 账号接入）：账号面板逻辑独立成文件，避免继续膨胀 index.html。
      加载顺序无要求（不依赖 esc()）。 -->
 <script src="renderer-utils/account-panel.js"></script>
+<!-- v1.33（阶段 6）：消息通知中心（Renderer 侧；不持有 Token）。 -->
+<script src="renderer-utils/message-center.js"></script>
 
 </head>
 
@@ -1698,6 +1749,14 @@
       <button class="theme-toggle" id="themeToggle" onclick="toggleTheme()" title="切换暗色 / 亮色模式" aria-label="切换主题"><svg class="icon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
 
       <button class="gear" id="gearBtn" onclick="openSettings()" title="设置" aria-label="打开设置"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
+
+      <!-- v1.33（ROKIT-STAGE6-MESSAGE-FEEDBACK-001）：消息通知入口（铃铛）。
+           ★ 放在「设置」旁，**不新增第五个一级导航**（基线 §9.1）。
+           ★ 没有未读消息时**不显示数字**（徽章隐藏，只保留铃铛本身）。 -->
+      <button class="gear msg-bell" id="msgBellBtn" title="消息通知" aria-label="打开消息通知中心">
+        <svg class="icon" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>
+        <span class="msg-badge" id="msgBadge" style="display:none"></span>
+      </button>
 
     </div>
 
@@ -2207,6 +2266,66 @@
       </div>
 
     </section>
+
+    <!-- v1.33（ROKIT-STAGE6-MESSAGE-FEEDBACK-001）：消息通知中心（应用内部视图，不新增一级导航）
+         三个分类：系统通知 / 我的反馈 / 管理员回复（基线 §9.2）。 -->
+    <section data-route="messages" style="display:none">
+
+      <div class="dash">
+
+        <div class="dash-head">
+          <div class="dh-l">
+            <button class="btn ghost sm" type="button" onclick="go('dashboard')">← 返回</button>
+            <div>
+              <h2 class="dh-title">消息通知中心</h2>
+              <div class="dh-sub" id="msgHintBar">系统通知、我的反馈与管理员回复</div>
+            </div>
+          </div>
+          <div class="dh-sub">
+            <button class="btn ghost sm" type="button" id="msgMarkAllRead">全部标为已读</button>
+          </div>
+        </div>
+
+        <div class="mc-hint" id="msgHint" style="display:none"></div>
+
+        <div class="panel">
+          <div class="mc-tabs" id="msgTabs">
+            <button class="mc-tab on" data-tab="system" type="button">系统通知<span class="mc-tab-badge" style="display:none"></span></button>
+            <button class="mc-tab" data-tab="feedback" type="button">我的反馈<span class="mc-tab-badge" style="display:none"></span></button>
+            <button class="mc-tab" data-tab="reply" type="button">管理员回复<span class="mc-tab-badge" style="display:none"></span></button>
+          </div>
+
+          <div class="mc-layout">
+            <div class="mc-list" id="msgList"></div>
+            <div class="mc-detail" id="msgDetail"></div>
+          </div>
+
+          <div class="mc-fb-form">
+            <div class="mc-fb-row">
+              <strong style="font-size:13px">提交反馈</strong>
+              <select class="mc-fb-input" id="msgFbCategory" style="max-width:160px;flex:0 0 auto">
+                <option value="bug">问题反馈</option>
+                <option value="feature">功能建议</option>
+                <option value="consult">使用咨询</option>
+                <option value="other">其他</option>
+              </select>
+            </div>
+            <div class="mc-fb-row">
+              <input class="mc-fb-input" id="msgFbTitle" type="text" maxlength="200" placeholder="一句话概括你的问题或建议">
+            </div>
+            <div class="mc-fb-row">
+              <textarea class="mc-fb-area" id="msgFbContent" rows="3" maxlength="10000" placeholder="详细描述…（请勿填写密码、验证码等敏感信息）"></textarea>
+            </div>
+            <div class="mc-fb-row" style="justify-content:flex-end">
+              <button class="btn btn-primary sm" id="msgFbSubmit" type="button">提交反馈</button>
+            </div>
+          </div>
+        </div>
+
+      </div>
+
+    </section>
+
 
   </main>
 
@@ -5803,6 +5922,13 @@ window.testWechatConnection=function(){
 
     // v1.25：作品计划详情（应用内部视图，不新增一级导航）
     if(r==='plandetail'){renderWorkPlanDetail();}
+
+    // v1.33（ROKIT-STAGE6-MESSAGE-FEEDBACK-001）：消息通知中心（应用内部视图，不新增一级导航）
+    //   入口是顶栏「设置」旁的铃铛（基线 §9.1）。
+    //   刷新由 renderer-utils/message-center.js 负责（数据全部经 Main 的 IPC 获取）。
+    if(r==='messages'){
+      try{ if(window.messageCenter) window.messageCenter.refresh(); }catch(_e){}
+    }
 
     if(r==='works'){
       renderWorks();

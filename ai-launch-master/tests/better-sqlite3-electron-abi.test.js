@@ -240,7 +240,7 @@ describe('G · better-sqlite3 迁移回归', () => {
     expect(store.mode).toBe('sqlite');
     expect(store.initError).toBe('');
 
-    expect(readUserVersion(file)).toBe(12);
+    expect(readUserVersion(file)).toBe(14);
     const cols = readPubCols(file);
     expect(cols).toContain('batch_id');
     expect(cols).toContain('publish_mode');
@@ -322,7 +322,7 @@ describe('G · better-sqlite3 迁移回归', () => {
     }
     expect(store2.mode).toBe('sqlite');
     expect(store2.driver).toBe('better-sqlite3');
-    expect(readUserVersion(file)).toBe(12);
+    expect(readUserVersion(file)).toBe(14);
     const cols = readPubCols(file);
     expect(cols).toContain('batch_id');
     expect(cols).toContain('publish_mode');
@@ -371,7 +371,7 @@ describe('G · better-sqlite3 迁移回归', () => {
     expect(observed.cols).not.toContain('publish_account');
 
     // 提交后：结构与版本号一起就位
-    expect(readUserVersion(file)).toBe(12);
+    expect(readUserVersion(file)).toBe(14);
     const cols = readPubCols(file);
     expect(cols).toContain('batch_id');
     expect(cols).toContain('publish_mode');

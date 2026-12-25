@@ -382,5 +382,33 @@ contextBridge.exposeInMainWorld('api', {
     const listener = (_event, view) => { try { cb(view || {}); } catch (_e) {} };
     ipcRenderer.on('account:status-changed', listener);
     return function () { ipcRenderer.removeListener('account:status-changed', listener); };
+  },
+
+  // v1.33（ROKIT-STAGE6-MESSAGE-FEEDBACK-001）：消息通知与用户反馈。
+  //
+  // ★ 安全边界（与 account:* 一致）：
+  //   · Renderer **拿不到**任何账号 Token（这里没有 load 类通道）；
+  //   · HTTP 全部由 Main 发起，Renderer 不直接访问账号平台；
+  //   · Renderer **不能**直接读写本地缓存表（缓存读写只在 Main 内）；
+  //   · 用户隔离由服务端按会话用户强制执行。
+  //
+  //   · messageList / messageDetail / unreadCount / feedbackList / feedbackDetail
+  //     —— 读类：**离线可用**（Main 读本地缓存；在线时顺带同步一次）。
+  //   · markRead / submitFeedback / replyFeedback
+  //     —— 写类：**需联网**；失败时如实返回失败，**绝不**显示为已成功。
+  messageList: (payload) => ipcRenderer.invoke('message:list', payload || {}),
+  messageDetail: (payload) => ipcRenderer.invoke('message:detail', payload || {}),
+  messageUnreadCount: () => ipcRenderer.invoke('message:unread-count'),
+  messageMarkRead: (payload) => ipcRenderer.invoke('message:mark-read', payload || {}),
+  messageSync: () => ipcRenderer.invoke('message:sync'),
+  feedbackList: (payload) => ipcRenderer.invoke('feedback:list', payload || {}),
+  feedbackDetail: (payload) => ipcRenderer.invoke('feedback:detail', payload || {}),
+  feedbackSubmit: (payload) => ipcRenderer.invoke('feedback:submit', payload || {}),
+  feedbackReply: (payload) => ipcRenderer.invoke('feedback:reply', payload || {}),
+  // 主进程推送未读数变化（铃铛徽章）
+  onMessageUnreadChanged: (cb) => {
+    const listener = (_event, payload) => { try { cb(payload || {}); } catch (_e) {} };
+    ipcRenderer.on('message:unread-changed', listener);
+    return function () { ipcRenderer.removeListener('message:unread-changed', listener); };
   }
 });

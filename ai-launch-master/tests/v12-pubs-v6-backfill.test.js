@@ -136,7 +136,7 @@ describe('A · 正常 v11 数据库', () => {
     const mod = loadStore();
     const store = new mod.Store(file);
     expect(store.mode).toBe('sqlite');
-    expect(readUserVersion(file)).toBe(13);
+    expect(readUserVersion(file)).toBe(14);
 
     // 迁移后：六字段定义**逐项不变**
     V6_FIELDS.forEach(function (f) {
@@ -180,7 +180,7 @@ describe('A · 正常 v11 数据库', () => {
     expect(store2.mode).toBe('sqlite');
     expect(readPubCols(file)).toEqual(colsAfter1);
     expect(readPubCount(file)).toBe(2);
-    expect(readUserVersion(file)).toBe(13);
+    expect(readUserVersion(file)).toBe(14);
   });
 });
 
@@ -200,7 +200,7 @@ describe('B · 缺失 pubs 表的畸形旧库', () => {
     const store = new mod.Store(file);
     expect(store.mode).toBe('sqlite');
     expect(store.initError).toBe('');
-    expect(readUserVersion(file)).toBe(13);
+    expect(readUserVersion(file)).toBe(14);
 
     const cols = readPubCols(file);
     // v1 基础八列
@@ -345,7 +345,7 @@ describe('D · 补齐逻辑的幂等性', () => {
     const mod = loadStore();
     const store = new mod.Store(file);
     expect(store.mode).toBe('sqlite');
-    expect(readUserVersion(file)).toBe(13);
+    expect(readUserVersion(file)).toBe(14);
 
     const cols = readPubCols(file);
     expect(cols.length).toBe(17);
@@ -477,7 +477,7 @@ describe('E · 补齐过程中的失败回滚', () => {
     // ② 修复故障 → 重新初始化
     const store2 = new mod.Store(file);
     expect(store2.mode).toBe('sqlite');
-    expect(readUserVersion(file)).toBe(13);
+    expect(readUserVersion(file)).toBe(14);
 
     const cols = readPubCols(file);
     V1_FIELDS.concat(V6_FIELDS.map(function (f) { return f.name; }))

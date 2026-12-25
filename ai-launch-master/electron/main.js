@@ -57,6 +57,12 @@ const publishPermissionMap = require('./publish-permission-map');
 const publishEventQueue = require('./publish-event-queue');
 const publishEventEmitter = require('./publish-event-emitter');
 const publishEventReporter = require('./publish-event-reporter');
+// v1.33（ROKIT-STAGE6-MESSAGE-FEEDBACK-001）：消息通知中心与用户反馈。
+//   · messageService 同步逻辑（拉取 → 写本地缓存 → 计算未读 → 通知 Renderer）
+//   · messageIpc     IPC 通道注册（message:* / feedback:*）
+//   ★ 复用阶段 3 的 accountSession 做认证请求，**不**另建 Token 管理机制。
+const messageService = require('./message-service');
+const { registerMessageIpc } = require('./message-ipc');
 const { registerSecretsIpc } = require('./secrets-ipc');
 const { registerSettingsIpc } = require('./settings-ipc');
 const recorder = require('./recorder');
@@ -2042,6 +2048,22 @@ accountSession.onStatusChange((view) => {
       mainWindow.webContents.send('account:status-changed', view);
     }
   } catch (_e) { /* 主窗口可能已关闭 */ }
+});
+
+// v1.33（ROKIT-STAGE6-MESSAGE-FEEDBACK-001）：注册 message:* / feedback:* IPC 通道。
+//   · Renderer 只能表达意图与读取展示数据，**拿不到**任何账号 Token；
+//   · 消息与反馈的本地缓存读写只在 Main 内（Renderer 无法直接访问缓存表）。
+registerMessageIpc(ipcMain, {
+  service: messageService,
+  store: store,
+  // 消息变化 / 未读数变化 → 通知 Renderer（基线 §9.5）
+  notifyRenderer: function (channel, payload) {
+    try {
+      if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
+        mainWindow.webContents.send(channel, payload || {});
+      }
+    } catch (_e) { /* 主窗口可能已关闭 */ }
+  }
 });
 
 ipcMain.handle('wechat:draft-create', async (_e, payload) => {
@@ -7665,6 +7687,39 @@ app.whenReady().then(() => {
     logger.warn('[publish-event] status hook 注册失败', { error: String((e && e.message) || e) });
   }
 
+  // ---------- v1.33（ROKIT-STAGE6-MESSAGE-FEEDBACK-001）：消息通知与反馈同步 ----------
+  //
+  //   1) 把 store 与账号会话注入消息服务（缓存写 SQLite；HTTP 走会话的认证请求）；
+  //   2) 账号退出 / 会话失效 ⇒ **暂停同步 + 清理该用户的运行态缓存**；
+  //   3) 登录成功 / 会话恢复 ⇒ **恢复同步**并立即拉一次。
+  try {
+    messageService.setStore(store);
+    messageService.setSession(accountSession);
+  } catch (_e) {
+    logger.warn('[message-service] 注入依赖失败', { error: String((e && e.message) || e) });
+  }
+  try {
+    accountSession.onStatusChange(function (view) {
+      try {
+        if (view && view.status === 'signed-in') {
+          messageService.resume('signed-in');
+        } else if (view && (view.status === 'signed-out' || view.status === 'session-invalid')) {
+          // ★ 退出登录 / 会话失效 ⇒ 停止同步并清理**该用户**的缓存
+          //   （messageService.pause 内部按 user_id 清理，绝不影响其他账号）。
+          messageService.pause('status:' + view.status);
+          // 通知 Renderer 清空未读徽章
+          try {
+            if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
+              mainWindow.webContents.send('message:unread-changed', { unreadCount: 0 });
+            }
+          } catch (_e2) { /* 主窗口可能已关闭 */ }
+        }
+      } catch (_e) { /* 消息钩子异常不影响账号流程 */ }
+    });
+  } catch (_e) {
+    logger.warn('[message-service] status hook 注册失败', { error: String((e && e.message) || e) });
+  }
+
   // ---------- 发布记录变更通知 → renderer ----------
   // 存储层只在**数据真正落库之后**才发出 pubs:changed 信号（信号本身不含记录内容），
   // 这里只负责把它安全地转给渲染进程：
@@ -7900,13 +7955,25 @@ app.whenReady().then(() => {
       } catch (_e) {
         try { logger.warn('[publish-event] 启动上报器失败', { error: String((e && e.message) || e) }); } catch (_e) {}
       }
+      // v1.33（阶段 6）：启动**消息同步轮询**。
+      //   · 无论登录与否都启动（未登录时轮询只是空转，不发任何请求）；
+      //   · 已登录时第一次轮询会立即拉取消息与反馈，恢复上次退出前的缓存。
+      //   ★ 启动同步器**绝不影响**应用启动（失败静默）。
+      try {
+        messageService.start({});
+        if (r && r.signedIn) messageService.resume('session-restored');
+      } catch (_e) {
+        try { logger.warn('[message-service] 启动同步失败', { error: String((e && e.message) || e) }); } catch (_e) {}
+      }
     }).catch(function (e) {
       try { logger.warn('[account] session restore failed', { error: String((e && e.message) || e) }); } catch (_e) {}
       try { publishEventReporter.start({}); } catch (_e) {}
+      try { messageService.start({}); } catch (_e) {}
     });
   } catch (e) {
     try { logger.warn('[account] session restore failed', { error: String((e && e.message) || e) }); } catch (_e) {}
     try { publishEventReporter.start({}); } catch (_e) {}
+    try { messageService.start({}); } catch (_e) {}
   }
 
   // v1.5：应用启动后自动跑一次主推队列选择
