@@ -63,6 +63,13 @@ const publishEventReporter = require('./publish-event-reporter');
 //   ★ 复用阶段 3 的 accountSession 做认证请求，**不**另建 Token 管理机制。
 const messageService = require('./message-service');
 const { registerMessageIpc } = require('./message-ipc');
+// v1.34（ROKIT-STAGE7-OPERATIONS-STATISTICS-MANAGEMENT-001）：统计授权与客户端版本。
+//   · statConsent  统计授权状态（默认关闭；用户明确同意后启用）
+//   · tagStats     标签使用事件上报（未授权 ⇒ 根本不���请求）
+//   ★ 复用阶段 3 的 account-session，不新建账号认证体系。
+const statConsent = require('./stat-consent');
+const tagStats = require('./tag-stats');
+const { registerStage7Ipc } = require('./stage7-ipc');
 const { registerSecretsIpc } = require('./secrets-ipc');
 const { registerSettingsIpc } = require('./settings-ipc');
 const recorder = require('./recorder');
@@ -2064,6 +2071,14 @@ registerMessageIpc(ipcMain, {
       }
     } catch (_e) { /* 主窗口可能已关闭 */ }
   }
+});
+
+// v1.34（阶段 7）：注册统计授权 / 标签统计 / 客户端版本 IPC 通道。
+//   · Renderer 只能查询 / 切换授权、记录标签使用、查询最新版本；
+//   · **拿不到**任何账号 Token，**不能**绕过授权直接上传标签。
+registerStage7Ipc(ipcMain, {
+  consent: statConsent,
+  tagStats: tagStats
 });
 
 ipcMain.handle('wechat:draft-create', async (_e, payload) => {
@@ -7718,6 +7733,32 @@ app.whenReady().then(() => {
     });
   } catch (_e) {
     logger.warn('[message-service] status hook 注册失败', { error: String((e && e.message) || e) });
+  }
+
+  // ---------- v1.34（阶段 7）：统计授权与客户端版本 ----------
+  //
+  //   1) 把 store 注入授权模块（授权状态本地持久化）；
+  //   2) 恢复本地授权状态（**默认未授权** —— 无记录即拒绝）；
+  //   3) 登录成功 ⇒ 与服务端对齐授权状态。
+  try {
+    statConsent.setStore(store);
+    statConsent.setLogger(logger);
+    tagStats.setLogger(logger);
+    statConsent.restoreConsent();
+  } catch (_e) {
+    logger.warn('[stat-consent] 初始化失败', { error: String((e && e.message) || e) });
+  }
+  try {
+    accountSession.onStatusChange(function (view) {
+      try {
+        if (view && view.status === 'signed-in') {
+          // 登录成功 ⇒ 与服务端对齐授权状态（服务端是权威）
+          statConsent.syncConsent().catch(function () { /* ignore */ });
+        }
+      } catch (_e) { /* 统计钩子异常不影响账号流程 */ }
+    });
+  } catch (_e) {
+    logger.warn('[stat-consent] status hook 注册失败', { error: String((e && e.message) || e) });
   }
 
   // ---------- 发布记录变更通知 → renderer ----------

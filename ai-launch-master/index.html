@@ -1709,6 +1709,10 @@
   .mc-fb-input{flex:1;min-width:180px;padding:7px 9px;border:1px solid var(--line);border-radius:6px;font-size:13px;background:var(--panel);color:inherit}
   .mc-fb-area{width:100%;box-sizing:border-box;padding:8px;border:1px solid var(--line);border-radius:6px;font-size:13px;font-family:inherit;background:var(--panel);color:inherit;resize:vertical}
 
+
+  /* ===== v1.34（阶段 7）：统计与隐私分区 ===== */
+  .stat-mandatory{display:inline-block;margin-left:6px;padding:1px 6px;border-radius:4px;background:rgba(220,38,38,.14);color:var(--danger);font-size:11px}
+
 </style>
 
 <!-- v1.X 架构整理（第一批）：renderer-utils 把无副作用纯工具从 index.html 抽出。
@@ -1721,6 +1725,8 @@
 <script src="renderer-utils/account-panel.js"></script>
 <!-- v1.33（阶段 6）：消息通知中心（Renderer 侧；不持有 Token）。 -->
 <script src="renderer-utils/message-center.js"></script>
+<!-- v1.34（阶段 7）：统计授权与客户端版本面板（Renderer 侧；不持有 Token）。 -->
+<script src="renderer-utils/settings-stats-panel.js"></script>
 
 </head>
 
@@ -2422,6 +2428,7 @@
         <button class="cfg-nav-item" data-section="cfg-sec-wechat" onclick="cfgNavJump('cfg-sec-wechat')"><span class="ni-icon">微</span><span class="ni-text"><div class="ni-title">公众号草稿</div><div class="ni-sub">官方草稿箱 API</div></span></button>
         <!-- v1.30（Rokit 账号接入）：账号入口是**设置页的一个分区**，不新增一级导航。 -->
         <button class="cfg-nav-item" data-section="cfg-sec-account" onclick="cfgNavJump('cfg-sec-account')"><span class="ni-icon">👤</span><span class="ni-text"><div class="ni-title">Rokit 账号</div><div class="ni-sub">登录 · 注册 · 账号信息</div></span></button>
+        <button class="cfg-nav-item" data-section="cfg-sec-stats" onclick="cfgNavJump('cfg-sec-stats')"><span class="ni-icon">📊</span><span class="ni-text"><div class="ni-title">统计与隐私</div><div class="ni-sub">统计授权 · 客户端版本</div></span></button>
         <button class="cfg-nav-item" data-section="cfg-sec-theme" onclick="cfgNavJump('cfg-sec-theme')"><span class="ni-icon">🎨</span><span class="ni-text"><div class="ni-title">主题与显示</div><div class="ni-sub">明/暗主题与字号</div></span></button>
         <button class="cfg-nav-item" data-section="cfg-sec-cache" onclick="cfgNavJump('cfg-sec-cache')"><span class="ni-icon">🧹</span><span class="ni-text"><div class="ni-title">视频缓存管理</div><div class="ni-sub">保存的视频 · 保留的录屏</div></span></button>
       </aside>
@@ -2595,6 +2602,54 @@
           </div>
 
         </div>
+
+        <!-- v1.34（ROKIT-STAGE7-OPERATIONS-STATISTICS-MANAGEMENT-001）：统计与隐私 + 客户端版本
+             ★ 统计授权**默认关闭**（D-08 / D-09）—— 用户明确同意后才上传。
+             ★ 本分区只展示与授权，**不上传**作品标题 / 正文 / 素材 / 路径 / 凭据。 -->
+        <div class="cfg-section" id="cfg-sec-stats" data-section="cfg-sec-stats">
+
+          <div class="cfg-title" style="font-weight:700;font-size:13.5px;margin:8px 0 4px">📊 统计与隐私</div>
+
+          <div class="msub">统计用于帮助改进 Rokit。<b>默认全部关闭</b>，只有你明确开启后才会上传。
+            开启「标签名称统计」时，<b>你自定义的标签名称</b>会上传用于统计分析；
+            <b>作品标题、作品正文、视频、图片、素材、文件路径、第三方平台账号与凭据</b>一律<b>不会</b>上传。
+            你可以随时关闭；关闭后服务端会清除已上传的标签数据。</div>
+
+          <div id="statConsentHint" class="cfg-pat-hint">当前：未开启任何统计上传。</div>
+
+          <div class="field">
+            <label>使用统计</label>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+              <input type="checkbox" id="statAnalyticsToggle">
+              <span class="muted">开启后允许上传不含作品内容的使用统计（例如客户端版本、功能使用次数）。</span>
+            </div>
+          </div>
+
+          <div class="field">
+            <label>标签名称统计</label>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+              <input type="checkbox" id="statTagToggle">
+              <span class="muted">开启后允许上传<b>标签名称</b>。标签可能包含你自定义的信息，请自行判断是否适合开启。</span>
+            </div>
+          </div>
+
+          <div style="display:flex;gap:8px;justify-content:flex-end">
+            <button type="button" class="btn ghost sm" id="statRefreshBtn">刷新授权状态</button>
+          </div>
+
+          <div class="cfg-title" style="font-weight:700;font-size:13.5px;margin:16px 0 4px">🧩 客户端版本</div>
+
+          <div class="msub">可向 Rokit 账号服务查询当前可用的最新版本信息。此功能<b>不会</b>自动下载或安装任何文件。</div>
+
+          <div id="statVersionHint" class="cfg-pat-hint"></div>
+          <div id="statVersionBox" style="font-size:13px;margin-top:6px"></div>
+
+          <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px">
+            <button type="button" class="btn ghost sm" id="statVersionBtn">查询最新版本</button>
+          </div>
+
+        </div>
+
         <div class="cfg-section" id="cfg-sec-theme" data-section="cfg-sec-theme">
 
           <div class="cfg-title" style="font-weight:700;font-size:13.5px;margin:8px 0 4px">🎨 主题与显示</div>

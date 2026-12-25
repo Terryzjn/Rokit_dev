@@ -410,5 +410,25 @@ contextBridge.exposeInMainWorld('api', {
     const listener = (_event, payload) => { try { cb(payload || {}); } catch (_e) {} };
     ipcRenderer.on('message:unread-changed', listener);
     return function () { ipcRenderer.removeListener('message:unread-changed', listener); };
-  }
+  },
+
+  // v1.34（ROKIT-STAGE7-OPERATIONS-STATISTICS-MANAGEMENT-001）：统计授权 / 客户端版本。
+  //
+  // ★ 安全边界（与 account:* / message:* 一致）：
+  //   · Renderer **拿不到**任何账号 Token（这里没有 load 类通道）；
+  //   · HTTP 全部由 Main 发起，Renderer 不直接访问账号平台；
+  //   · ★ 标签统计**默认关闭**，未授权时 Main 直接拒绝（不发请求），
+  //     服务端也会独立校验（未授权 ⇒ 403）—— 双重把关。
+  statConsentGet: () => ipcRenderer.invoke('stat:consent-get'),
+  statConsentSet: (payload) => ipcRenderer.invoke('stat:consent-set', {
+    analyticsEnabled: !!(payload && payload.analyticsEnabled),
+    tagStatsEnabled: !!(payload && payload.tagStatsEnabled)
+  }),
+  statTagRecord: (payload) => ipcRenderer.invoke('stat:tag-record', {
+    tagName: String((payload && payload.tagName) || ''),
+    platform: String((payload && payload.platform) || ''),
+    occurredAt: String((payload && payload.occurredAt) || '')
+  }),
+  // 客户端版本查询（只查版本信息，**不下载任何文件**）
+  clientVersionLatest: (channel) => ipcRenderer.invoke('version:latest', { channel: String(channel || 'stable') })
 });
