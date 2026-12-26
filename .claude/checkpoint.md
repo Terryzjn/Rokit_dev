@@ -5,7 +5,7 @@
 > 详细过程、测试数据、逐项验收证据 → 独立报告（见 §3 索引）；无报告支撑的历史章节 → `Reports/ROKIT-CHECKPOINT-HISTORY-ARCHIVE-001.md`。
 > **目标 ≤ 300 行 / ≤ 5k token**（超过时优先检查是否混入了应归档的详细资料）。
 
-**最后更新**：2026-12-25（M3 · ROKIT-STAGE7-OPERATIONS-STATISTICS-MANAGEMENT-001 **已交付**；后台运营统计与管理完善完成）
+**最后更新**：2026-12-25（M3 · ROKIT-STAGE3-7-REAL-DEVICE-TEST-PREPARATION-001 **准备完成**；实机测试环境诊断结论已出）
 
 ---
 
@@ -15,9 +15,9 @@
 |---|---|
 | 项目 | Rokit（`C:\workspace\rokit`），Electron 应用在 `ai-launch-master/` |
 | 数据中心 | `C:\AgentHubData`（权威；`C:\workspace\AgentHubData` 是**历史遗留空目录**，禁止使用） |
-| 当前会话任务 | `ROKIT-STAGE7-OPERATIONS-STATISTICS-MANAGEMENT-001` **已完成并交付** |
+| 当前会话任务 | `ROKIT-STAGE3-7-REAL-DEVICE-TEST-PREPARATION-001` **准备完成，等待用户开始实机测试** |
 | **进行中任务** | **无** |
-| **未完成任务** | **无**（详见 §2） |
+| **未完成任务** | **等待用户决定**实机测试的 8 项前置事项（见准备报告 §9） |
 | 数据中心登记 | Rokit **未登记**（`PROJECT-REGISTRY.json` 只有 `PRJ-AGENTHUB`）⇒ `projects/ROKIT/` 不存在且**未经授权不得创建** |
 
 ---
@@ -30,6 +30,7 @@
 
 | # | 任务 | 状态 | 报告位置 |
 |---|---|---|---|
+| **T-0k** | `ROKIT-STAGE3-7-REAL-DEVICE-TEST-PREPARATION-001` 阶段 3～7 集中实机测试准备（环境诊断 + 服务检查 + 账号方案 + **40 项**测试清单 + 三批操作指南） | ✅ **准备完成**（**未执行**实机测试；**未提交**代码；**未推送**）<br>★ **诊断结论**：`-2147483645`（`0x80000003`）= **Chromium 沙箱与提权 High 完整性会话不兼容**（`--no-sandbox` 单独可解；GPU 相关开关全部无效；最小无关主进程同样复现 ⇒ 与项目代码无关）<br>★ **另两个阻塞点**：① 单实例锁 `SingletonLock` 需**符号链接**，本会话该特权不可用（`AllowSymlinkCreate`/`EnableDeveloperMode` 均未设置，且 `AdjustTokenPrivileges` 成功但**不传递给子进程**）② ★ **真实代码缺陷**：`feedback:list` 通道**重复注册**（旧 `feedback-ipc.js:43` vs 阶段 6 `message-ipc.js:196`）⇒ 旧功能引用数为 0，改名即可，**零影响**<br>★ **已在沙箱副本验证**：修上述三项后 **真实目录启动成功**（5 进程、`ready-to-show` +13.4s、版本 0.1.5）<br>★ **清单计数更正**：阶段 7 报告 §13 写作「35 项」但实际 **30 行** ⇒ 本次补齐遗漏条目后为 **40 项**（验收标准未放宽） | `Reports/ROKIT-STAGE3-7-REAL-DEVICE-TEST-PREPARATION-001.md`（含 40 项清单、三批指南、数据风险、**8 项待决事项**） |
 | T-0j | `ROKIT-STAGE7-OPERATIONS-STATISTICS-MANAGEMENT-001` 后台运营统计与管理完善（用户/平台/标签/活动统计 + 审计增强 + 公告 + 版本 + 健康状态 + 统计授权隐私机制） | ✅ 已完成（M3 实施并自验；新增 86 项测试全绿（客户端 25 + 服务端 44 + Admin 17）；全量回归 66 失败 = 66 基线，**0 新增**；端到端闭环验收 32/32 真实 HTTP + 真实 MySQL） | 本次会话交付报告（客户端：`electron/stat-consent.js` + `tag-stats.js` + `stage7-ipc.js`；服务端：`server/src/modules/stats/analytics-service.ts` + `modules/system/`；Admin：`admin/src/views/StatisticsView.vue` 等 5 页） |
 | T-0i | `ROKIT-STAGE6-MESSAGE-FEEDBACK-001` 消息通知中心与用户反馈系统（桌面端铃铛 + 三分类消息中心 + 反馈双向沟通 + 服务端 API/MySQL + Admin 管理页） | ✅ 已完成（M3 实施并自验；新增 99 项测试全绿（客户端 50 + 服务端 38 + Admin 11）；全量回归 66 失败 = 66 基线，**0 新增**；端到端闭环验收 28/28 真实 HTTP + 真实 MySQL） | 本次会话交付报告（客户端：`electron/message-*.js` + `renderer-utils/message-center.js`；服务端：`server/src/modules/messages/`；Admin：`admin/src/views/MessagesView.vue` + `FeedbackView.vue`） |
 | T-0h | `ROKIT-STAGE5-PUBLISH-EVENT-REPORTING-001` 发布成功统计与事件上报（9 发布根成功判定 + 本地事件队列 + 异步上报 + 服务端幂等入库） | ✅ 已完成（M3 实施并自验；新增 69 项测试全绿；全量回归 66 失败 = 66 基线，**0 新增**；独立验收脚本 31/31 + 39/39 真实链路） | 本次会话交付报告（客户端：`electron/publish-event-*.js`；服务端：`server/src/modules/stats/`） |
@@ -63,6 +64,8 @@
 | L-4 | `lstat`↔`unlink` 的 TOCTOU 窗口（生产模块已压缩但不声称消除） | 已知设计边界 |
 | L-5 | **测试基线：全量 `npx vitest run` 既有失败 = 66 条 / 11 个文件 + 1 unhandled error**（2026-12-18 M3 实测）。其中 `store.test.js` 23 + `store-patch.test.js` 7 为 `better-sqlite3` ABI 135 vs 137（环境问题，**不修**，项目纪律：不重建原生模块）；其余 36 条为 publisher/oauth/scheduler/work-detail 等既有失败（同样非任务引入）。**基线数字此前只记了 23，实际是 66 —— 后续任务比对回归须用 66** | 环境问题 + 既有遗留 |
 | **L-18** | ⚠️ **`tests/plan-scheduler.test.js` S6「stop() 之后定时器不再触发任务执行」是既有缺陷（非阶段 5 引入）**（2026-12-24 T-0h 实测确认）。根因：`electron/plan-scheduler.js` 的 `start()` 会**立即执行一次** `scanOnce()`（补上关闭期间到期的任务），而该任务的 `scheduled_at` 在 `start()` 之前就已是到期态 ⇒ `stop()` 之前那次初始扫描已把任务执行掉（`calls=1`）⇒ 断言 `calls===0` 失败 ⇒ 用例 10s 超时。<br>**证据**：`electron/plan-scheduler.js` 在 `c591941`（阶段 4）与当前 HEAD **逐字节相同**；在 `c591941` 的 worktree 上同样复现同一失败；阶段 5 的 4 次完整全量回归中该文件失败数均为 **0**（机器负载较轻时 `scheduled_at` 的时序不同）。 | **范围外，未改**。如需修复：要么 `start()` 的初始扫描不执行「已到期且已停止」的任务，要么调整用例的时序假设。**修它会改动调度器语义（可能影响「关闭期间到期的任务要补上」这一既有设计）⇒ 需用户单独授权** |
+| **L-19** | ⚠️ **Electron 启动失败 `-2147483645`（`0x80000003` = STATUS_BREAKPOINT）的根因已定位**（2026-12-25 实机测试准备阶段查明） | **根因 = Chromium 沙箱与「提权 + High 完整性级别」会话不兼容**（本机会话 `S-1-16-12288` + Administrators）。证据链：① `electron.exe --version`（不启 GUI）同样失败 ⇒ 崩在 Electron 自身初始化；② **最小无关主进程**同样失败 ⇒ 与 Rokit 代码无关；③ `--disable-gpu` / `--disable-software-rasterizer` / `--disable-gpu-sandbox` / `--in-process-gpu` **全部无效**；④ **`--no-sandbox` 单独即可成功**（退出码 0）。<br>★ **另有两个独立阻塞点**：① 单实例锁 `SingletonLock` 需创建**符号链接**，本会话该特权不可用（`AllowSymlinkCreate`/`EnableDeveloperMode` 均未设置；`AdjustTokenPrivileges` 调用成功但**不传递给子进程**）⇒ `main.js:359` 会 `app.exit(0)`；② ★ **真实代码缺陷**：`feedback:list` 通道**重复注册**（旧 `feedback-ipc.js:43` vs 阶段 6 `message-ipc.js:196`）⇒ Electron 抛「Attempted to register a second handler」。<br>★ **已在沙箱副本验证**：修上述三项后真实目录**启动成功**（5 进程、`ready-to-show` +13.4s、版本 0.1.5）。 | **推荐方案**：用**非提权会话**运行 Electron（一并解决沙箱与符号链接）＋ 修复 `feedback:list` 通道重名（旧功能引用数为 0，改名零影响）。**详见 `Reports/ROKIT-STAGE3-7-REAL-DEVICE-TEST-PREPARATION-001.md` §2.7 / §9** |
+| **L-20** | ⚠️ **本机存在两个虚拟显示器驱动**：`OrayIddDriver`（向日葵）+ `GameViewer Virtual Display Adapter`，且 `GameViewer` 有 **4 个进程**在运行 | **不是** Electron 启动崩溃的原因（已证明启动与 GPU / 显示器无关），但**可能造成窗口显示异常**（黑屏 / 位置错乱），干扰实机测试的**视觉观察**。建议实机测试前退出 `GameViewer`（方案 C-1）。 | 实机测试前处理；不涉及代码 |
 | L-6 | **API 端口由桌面应用动态分配**；绑定登记在 `collaboration/registry/M4-SESSION-BINDING-REGISTRY.json`，端口变化时需更新 | 后续维护 |
 | L-7 | **手动录屏目标窗口未做真机验证**（受 H-10 约束全程用假 `desktopCapturer`/`getUserMedia`）；真实桌面下的选择器交互与 `getMediaSourceId()` 匹配需人工冒烟一次 | T-0 遗留 |
 | L-8 | 手动录屏**只支持窗口、不支持整屏**（候选 `types:['window']`，沿用 v1.20 约束）；目标窗口**最小化后从窗口列表消失**会判定失效并停止录制（"明确反馈优先"取舍，非"最小化自动暂停"） | T-0 遗留（设计边界） |
@@ -78,19 +81,28 @@
 
 ### ⚠ 未完成验收（**验收缺口**，非"非缺陷"，不可视为已交付）
 
+> ★ **2026-12-25 更新**：A-1～A-8 全部是 **Electron 真机点检**。
+> 此前标注为「环境限制（`electron.exe .` 退出码 `-2147483645`）」，现**根因已查明**（见 L-19）：
+> **Chromium 沙箱与提权 High 完整性会话不兼容** ⇒ 用**非提权会话**运行即可，
+> 另需修复 1 处真实代码缺陷（`feedback:list` 通道重名）。
+> ⇒ 全部 A-1～A-8 **统一纳入阶段 3～7 集中实机测试**，
+> 清单见 `Reports/ROKIT-STAGE3-7-REAL-DEVICE-TEST-PREPARATION-001.md` §6（**40 项**，逐项标注
+> 「自动化已覆盖」与「仍需人工观察确认」）与 §7（三批操作指南）。
+
 | # | 项 | 现状 | 需要什么 |
 |---|---|---|---|
-| A-1 | **Electron 真机点检**（T-1 视频清理 UI 合并） | ❌ **未完成**。UI 逻辑已用 DOM stub 实跑验证（`m3-verify-ui-consolidation.cjs` 72 项 + `m3-verify-ui-e2e.cjs` 48 项 + `m3-verify-open-folder.cjs` 27 项全绿），但**未在真实 Electron 运行时点检**页面观感与按钮布局 | 需在真机运行 Rokit → 设置 → 视频缓存管理，确认：① 恰好 1 个「清理」按钮、② 恰好 2 个「打开文件夹」按钮、③ 两个按钮打开的目录正确、④ 二次确认与进度/结果展示正常。**验收依据见 `Reports/ROKIT-VIDEO-CLEANUP-UI-CONSOLIDATION-001-FINAL-REPORT-001.md` 的 N-2 与 §8 遗留项** |
-| A-2 | **Electron 真机点检**（T-0b 统计后台异步推送） | ❌ **未完成**。异步链路已用真实模块抽取 + DOM stub 实跑验证（M3 自写 `m3-verify-stats-e2e.js` 7 组全绿：1ms 返回 / 推送更新 / 失败保留历史 / 乱序不串位 / 离页只更 state / TTL 生效 / force 绕过），但**未在真实 Electron 运行时点检** `webContents.send` 推送链路 | 需在真机运行 Rokit →「我的作品」，确认：① 页面**立即**可用（不卡顿）、② 刷新期间卡片**仍可点击**（原 `pointer-events:none` 缺陷已修）、③ Star/下载/播放数字在后台完成后**无感自动更新**、④ 无 GitHub 链接的作品显示 `—` 而非 `0`。**验收依据见 `Reports/ROKIT-PRODUCT-METRICS-BACKGROUND-REFRESH-001-M3-ACCEPTANCE-001.md` §8 L-1** |
+| A-1 | **Electron 真机点检**（T-1 视频清理 UI 合并） | ⏸ **待执行**（环境项已可解决，见 L-19）。UI 逻辑已用 DOM stub 实跑验证（`m3-verify-ui-consolidation.cjs` 72 项 + `m3-verify-ui-e2e.cjs` 48 项 + `m3-verify-open-folder.cjs` 27 项全绿），但**未在真实 Electron 运行时点检**页面观感与按钮布局 | 需在真机运行 Rokit → 设置 → 视频缓存管理，确认：① 恰好 1 个「清理」按钮、② 恰好 2 个「打开文件夹」按钮、③ 两个按钮打开的目录正确、④ 二次确认与进度/结果展示正常。**验收依据见 `Reports/ROKIT-VIDEO-CLEANUP-UI-CONSOLIDATION-001-FINAL-REPORT-001.md` 的 N-2 与 §8 遗留项** |
+| A-2 | **Electron 真机点检**（T-0b 统计后台异步推送） | ⏸ **待执行**（环境项已可解决）。异步链路已用真实模块抽取 + DOM stub 实跑验证（M3 自写 `m3-verify-stats-e2e.js` 7 组全绿：1ms 返回 / 推送更新 / 失败保留历史 / 乱序不串位 / 离页只更 state / TTL 生效 / force 绕过），但**未在真实 Electron 运行时点检** `webContents.send` 推送链路 | 需在真机运行 Rokit →「我的作品」，确认：① 页面**立即**可用（不卡顿）、② 刷新期间卡片**仍可点击**（原 `pointer-events:none` 缺陷已修）、③ Star/下载/播放数字在后台完成后**无感自动更新**、④ 无 GitHub 链接的作品显示 `—` 而非 `0`。**验收依据见 `Reports/ROKIT-PRODUCT-METRICS-BACKGROUND-REFRESH-001-M3-ACCEPTANCE-001.md` §8 L-1** |
 
 > **说明**：A-1 是 T-1 的**验收缺口**，不等于 T-1 未完成 —— T-1 的代码与自动化验收均已完成并交付，仅缺真机人工确认。
 
-| A-3 | **Electron 真机点检**（T-0d 公众号凭据加密存储） | ❌ **未完成**。代码与自动化验收全部完成（单元 27 + 集成 9 + IPC 28 + 往返 12 + 契约守卫 4 + 独立脚本 30/30；微信相关 294 例全绿；全量回归 66 失败 = 66 基线）。但**未在真实 Electron 运行时**验证 `safeStorage.isEncryptionAvailable()` 实际返回值与设置页观感 —— 本机 Electron 无法启动（退出码 `-2147483645`，与本次改动无关，已用最小无关主进程复现） | 需在真机运行 Rokit → 设置 → 公众号草稿，确认：① 三个「已配置」徽章正确显示、② 三个输入框为空（不回显）、③ 保存后提示正确、④ 清除后徽章复位、⑤「测试连接」可用。**依据见 `Reports/ROKIT-WECHAT-CREDENTIAL-ENCRYPTION-001-M3-IMPLEMENTATION-001.md` §11 L-1** |
-| A-4 | **Electron 真机点检**（T-0e 录屏可选 Rokit 自身） | ❌ **未完成**。代码与自动化验收全部完成（录屏相关 111/111 + 独立脚本 22/22；全量回归 66 失败 = 66 基线）。但**未在真实 Electron 运行时**点检录屏选窗列表 —— 本机 Electron 无法启动（退出码 `-2147483645`，与本次改动无关） | 需在真机运行 Rokit → 手动录屏 → 选窗，确认：① 列表中**能看到** Rokit 主窗口、② 选中后能正常录制 Rokit 界面、③ **选不到**录屏控制条、④ 选其它软件仍正常、⑤ 停止与保存正常。**依据见 `Reports/ROKIT-ROKIT-SELF-RECORDING-001-M3-IMPLEMENTATION-001.md` §8 L-1** |
+| A-3 | **Electron 真机点检**（T-0d 公众号凭据加密存储） | ⏸ **待执行**（环境项已可解决，见 L-19）。代码与自动化验收全部完成（单元 27 + 集成 9 + IPC 28 + 往返 12 + 契约守卫 4 + 独立脚本 30/30；微信相关 294 例全绿；全量回归 66 失败 = 66 基线）。但**未在真实 Electron 运行时**验证 `safeStorage.isEncryptionAvailable()` 实际返回值与设置页观感 | 需在真机运行 Rokit → 设置 → 公众号草稿，确认：① 三个「已配置」徽章正确显示、② 三个输入框为空（不回显）、③ 保存后提示正确、④ 清除后徽章复位、⑤「测试连接」可用。**依据见 `Reports/ROKIT-WECHAT-CREDENTIAL-ENCRYPTION-001-M3-IMPLEMENTATION-001.md` §11 L-1** |
+| A-4 | **Electron 真机点检**（T-0e 录屏可选 Rokit 自身） | ⏸ **待执行**（环境项已可解决，见 L-19）。代码与自动化验收全部完成（录屏相关 111/111 + 独立脚本 22/22；全量回归 66 失败 = 66 基线）。但**未在真实 Electron 运行时**点检录屏选窗列表 | 需在真机运行 Rokit → 手动录屏 → 选窗，确认：① 列表中**能看到** Rokit 主窗口、② 选中后能正常录制 Rokit 界面、③ **选不到**录屏控制条、④ 选其它软件仍正常、⑤ 停止与保存正常。**依据见 `Reports/ROKIT-ROKIT-SELF-RECORDING-001-M3-IMPLEMENTATION-001.md` §8 L-1** |
 | **A-5** | **Electron 真机点检**（T-0f Rokit 账号接入） | ❌ **未完成（环境限制，非代码问题）**。代码 + 自动化验收全部完成：新增 **94 项**测试（单元 + DOM stub + **真实 HTTP** 集成）+ 独立验收脚本 **32/32**；全量回归 66 失败 = 66 基线，**0 新增**。但**未能在真实 Electron 运行时**点检账号界面 —— 本机 `electron.exe .` 退出码 `-2147483645`；**把本次改动全部 stash 掉后仍然同样失败**（已实测复现）⇒ 纯环境问题 | 需在真机运行 Rokit → 设置 → Rokit 账号，确认：① 未登录时显示「未登录」+ 登录/注册表单、② 注册能拿到验证码并注册成功、③ 登录后显示邮箱/ID/权限、④ 退出后回到未登录、⑤ 设置页**其它分区不受影响**、⑥ 账号服务未启动时本地创作/作品/素材照常可用、⑦ 重启应用后登录状态恢复 |
-| **A-6** | **Electron 真机点检**（T-0g 联网发布权限验证） | ❌ **未完成（环境限制，同 A-5）**。代码 + 自动化验收全部完成：新增 **189 项**测试（单元 + **静态源码接线守卫** + 真实 HTTP 集成）+ 独立验收脚本 **37/37** + 真实 HTTP 闭环 **8/8**；全量回归 66 失败 = 66 基线，**0 新增**，失败分布逐文件一致。**静态守卫已逐个证明 9 个发布根 + 各 IPC 都在执行前接入闸门**（`tests/publish-permission-wiring.test.js`）。但**未能在真实 Electron 运行时**点检：① 账号服务未启动时点击发布 → 应被拒绝并提示；② 未登录点击发布 → 应提示先登录；③ 有权限 → 应正常发布；④ 管理员后台撤销该平台权限 → 客户端最迟 60 秒内被拒 | 需在真机运行 Rokit → 设置 → Rokit 账号登录 → 触发发布，观察拒绝提示与「本地功能仍可用」；并在 `rokit-platform` 后台禁用该账号后复测。**用户计划在主要功能基本完成后集中做真机测试** |
-| **A-7** | **Electron 真机点检**（T-0h 发布成功统计与事件上报） | ❌ **未完成（环境限制，同 A-5）**。代码 + 自动化验收全部完成：新增 **69 项**测试（单元 36 + **静态接线守卫 24** + **真实 HTTP 端到端 9**）+ 独立验收脚本 **31/31（存储层）** + **39/39（全链路：真实 HTTP + 真实 MySQL + 真实 SQLite）**；全量回归 **阶段 5 净回归 = 0 条**（67 失败 = 66 基线 + 1 条 `plan-scheduler.test.js` 既有缺陷，见 L-18）。**接线守卫已逐个证明 9 个发布根的成功判定与事件接线正确**（含「草稿 / 群发已受理 **不**统计」）。但**未能在真实 Electron 运行时**点检：① 真机发布一次 → 服务端 `publish_events` 表出现一行；② 断网发布 → 事件留在本地队列、重启后仍在；③ 恢复网络 → 自动补传；④ 退出登录 → 暂停上传但事件不丢 | 需在真机运行 Rokit（+ 本机 Rokit Server）→ 登录 → 发布一次 → 查 `SELECT * FROM publish_events`；再断网发布 → 重启应用 → 恢复网络验证补传。**依据见 `Reports/ROKIT-STAGE5-PUBLISH-EVENT-REPORTING-001-M3-DELIVERY-001.md` §11** |
-| **A-8** | **Electron 真机点检**（T-0j 后台运营统计与管理完善） | ❌ **未完成（环境限制，同 A-5 / A-7）**。任务 §十一 明确「不需要为了完成本阶段反复尝试已知无法启动的 Electron 环境」。代码 + 自动化验收全部完成：新增 **86 项**测试（客户端 25 + 服务端 44 + Admin 17）+ 端到端闭环验收 **32/32**（真实 HTTP + 真实 MySQL）；全量回归 **阶段 7 净回归 = 0 条**。但**未能在真实 Electron 运行时**点检：① 设置 → 统计与隐私：两个开关 + 明确告知文案；② 关闭授权 → 重新打开 → 状态保持；③ 查询最新客户端版本 → 显示版本号 / 强制更新标记；④ 后台四个统计 Tab / 审计页 / 公告页 / 版本页 / 服务状态页的实际渲染 | **阶段 3～7 实机测试统一安排**（清单见 `Reports/ROKIT-STAGE7-OPERATIONS-STATISTICS-MANAGEMENT-001-M3-DELIVERY-001.md` §13，逐项标注了「自动化已覆盖」与「仍需实机确认」） |
+| **A-5** | **Electron 真机点检**（T-0f Rokit 账号接入） | ⏸ **待执行**（环境项已可解决，见 L-19）。代码 + 自动化验收全部完成：新增 **94 项**测试（单元 + DOM stub + **真实 HTTP** 集成）+ 独立验收脚本 **32/32**；全量回归 66 失败 = 66 基线，**0 新增**。但**未能在真实 Electron 运行时**点检账号界面 | 需在真机运行 Rokit → 设置 → Rokit 账号，确认：① 未登录时显示「未登录」+ 登录/注册表单、② 注册能拿到验证码并注册成功、③ 登录后显示邮箱/ID/权限、④ 退出后回到未登录、⑤ 设置页**其它分区不受影响**、⑥ 账号服务未启动时本地创作/作品/素材照常可用、⑦ 重启应用后登录状态恢复 | 纳入**阶段 3～7 集中实机测试**（准备报告 §6 第一批 S3-1～S3-7） |
+| **A-6** | **Electron 真机点检**（T-0g 联网发布权限验证） | ⏸ **待执行**（环境项已可解决，见 L-19）。代码 + 自动化验收全部完成：新增 **189 项**测试（单元 + **静态源码接线守卫** + 真实 HTTP 集成）+ 独立验收脚本 **37/37** + 真实 HTTP 闭环 **8/8**；全量回归 66 失败 = 66 基线，**0 新增**，失败分布逐文件一致。**静态守卫已逐个证明 9 个发布根 + 各 IPC 都在执行前接入闸门**（`tests/publish-permission-wiring.test.js`）。但**未能在真实 Electron 运行时**点检：① 账号服务未启动时点击发布 → 应被拒绝并提示；② 未登录点击发布 → 应提示先登录；③ 有权限 → 应正常发布；④ 管理员后台撤销该平台权限 → 客户端最迟 60 秒内被拒 | 需在真机运行 Rokit → 设置 → Rokit 账号登录 → 触发发布，观察拒绝提示与「本地功能仍可用」；并在 `rokit-platform` 后台禁用该账号后复测。**纳入阶段 3～7 集中实机测试**（准备报告 §6 第一批 S4-1～S4-4） |
+| **A-7** | **Electron 真机点检**（T-0h 发布成功统计与事件上报） | ⏸ **待执行**（原标「环境限制未完成」；根因已查明见 L-19，环境项已可解决）。代码 + 自动化验收全部完成：新增 **69 项**测试（单元 36 + **静态接线守卫 24** + **真实 HTTP 端到端 9**）+ 独立验收脚本 **31/31（存储层）** + **39/39（全链路：真实 HTTP + 真实 MySQL + 真实 SQLite）**；全量回归 **阶段 5 净回归 = 0 条**。**接线守卫已逐个证明 9 个发布根的成功判定与事件接线正确**（含「草稿 / 群发已受理 **不**统计」）。待实机点检：① 真机发布一次 → 服务端 `publish_events` 表出现一行；② 断网发布 → 事件留在本地队列、重启后仍在；③ 恢复网络 → 自动补传；④ 退出登录 → 暂停上传但事件不丢 | 纳入**阶段 3～7 集中实机测试**（清单见 `Reports/ROKIT-STAGE3-7-REAL-DEVICE-TEST-PREPARATION-001.md` §6 第二批 S5-1～S5-6） |
+| **A-8** | **Electron 真机点检**（T-0j 后台运营统计与管理完善） | ⏸ **待执行**（原标「环境限制未完成」；根因已查明见 L-19）。代码 + 自动化验收全部完成：新增 **86 项**测试（客户端 25 + 服务端 44 + Admin 17）+ 端到端闭环验收 **32/32**（真实 HTTP + 真实 MySQL）；全量回归 **阶段 7 净回归 = 0 条**。待实机点检：① 设置 → 统计与隐私：两个开关 + 明确告知文案；② 关闭授权 → 重新打开 → 状态保持；③ 查询最新客户端版本 → 显示版本号 / 强制更新标记；④ 后台四个统计 Tab / 审计页 / 公告页 / 版本页 / 服务状态页的实际渲染 | 纳入**阶段 3～7 集中实机测试**（清单见准备报告 §6 第三批 S7-1～S7-14） |
 
 ---
 
@@ -176,12 +188,14 @@
 
 ## 6. 当前 Git 状态（**全部未提交**）
 
-- 分支 `main`；HEAD **`a4165ed`**（`feat(stats): 统计授权、客户端版本与设置页隐私面板（阶段 7）`）
-  —— 前一个提交 `7800494`（阶段 6 报告 + 检查点）
-- ★ **2026-12-25 阶段 7 交付结构**：
-  - `rokit`：`a4165ed`（阶段 7 主体，8 文件）· 前置 `7800494` / `e2aad98`（阶段 6）
-  - `rokit-platform`：`501ec4a`（文档）+ `3eba1b8`（Admin 页面）+ `3f5b371`（服务端）
-  - 两个仓库均**未推送远程**。
+- 分支 `main`；HEAD **`d7f6620`**（`docs(stats): 阶段 7 交付报告 + 检查点更新`）
+  —— 前一个提交 `a4165ed`（阶段 7 主体）
+- ★ **2026-12-25 阶段 3～7 实机测试准备任务（T-0k）**：
+  - **未提交代码、未推送、未修改业务代码** —— 仅诊断 + 报告（`Reports/ROKIT-STAGE3-7-REAL-DEVICE-TEST-PREPARATION-001.md`）
+  - 两个仓库工作区（已跟踪文件）**干净**；诊断期间的临时探针改动已用 `git checkout --` 精确还原
+  - ★ **诊断结论已写入 L-19**：`0x80000003` = Chromium 沙箱 vs 提权 High 完整性会话
+  - ★ **发现 1 个真实代码缺陷待修**：`feedback:list` 通道重复注册（旧 `feedback-ipc.js:43` vs 阶段 6 `message-ipc.js:196`）
+  - **本机服务状态**：MySQL ✅ Running（27 表）/ Server API ✅ 运行中（3001）/ Admin Web ✅ 可启动（3000）
 - ★ **2026-12-24 提交结构说明（阶段 5 交付）**：
   - 阶段 5 需要改 `electron/main.js`、`electron/store.js`、`index.html`，
     而这三个文件里**同时**含有 T-0b~T-0g 已交付但未提交的成果。
@@ -222,7 +236,7 @@
 | **P-16** | ★ **发布成功统计事件链路（v1.32 / T-0h）** | 客户端：`electron/publish-event-queue.js`（本地队列，SQLite `publish_event_queue` 表，v13 迁移）· `electron/publish-event-emitter.js`（事件发射 + 关联键派生）· `electron/publish-event-reporter.js`（批量上报 + 指数退避 + single-flight + 补传）<br>服务端：`rokit-platform/server/src/modules/stats/`（`POST /api/v1/stats/publish-events`）+ `publish_events` 表（唯一索引 `(user_id,event_id)`）<br>★ **队列 API 永不抛异常**（统计故障不影响发布结果，见 D-26）<br>★ **`account-session.onStatusChange` 是多监听器**（D-25）<br>★ 独立验收脚本：**`.bs3-tmp/m3-verify-stage5-store.cjs`（31/31 存储层）** 与 **`.bs3-tmp/m3-verify-stage5-accept.cjs`（39/39 全链路，须先启动 Rokit Server）** —— 两者都**须用 Electron 二进制**跑（better-sqlite3 ABI，见 P-5 ⑧）<br>★ 真实 HTTP 端到端测试：`tests/publish-event-e2e.test.js`（9 项，服务未启动时**跳过**而非失败） |
 | **P-18** | ★ **阶段 7 运营统计与管理链路（v1.34 / T-0j）** | 客户端：`electron/stat-consent.js`（授权状态，本地持久化 + 服务端对齐；**默认关闭**）· `electron/tag-stats.js`（标签事件上报；**未授权 ⇒ 根本不发请求**）· `electron/stage7-ipc.js`（4 个通道）· `renderer-utils/settings-stats-panel.js`（设置页「统计与隐私」分区）<br>服务端：`server/src/modules/stats/analytics-service.ts`（四个统计聚合）· `server/src/modules/stats/consent-service.ts` · `server/src/modules/system/service.ts`（公告 + 版本）· `server/src/modules/system/{user-routes,admin-routes}.ts`<br>Admin：`admin/src/views/{StatisticsView,AuditLogsView,AnnouncementsView,ClientVersionsView,SystemHealthView}.vue`<br>★ **平台统计直接读阶段 5 的 `publish_events`**（D-32）—— 不重新实现采集<br>★ **公告复用阶段 6 的消息投递机制**（D-33）—— 用户端现有消息中心即可看到<br>★ 独立验收脚本：**`.bs3-tmp/m3-verify-stage7-e2e.cjs`（32/32 全链路，须先启动 Rokit Server）**<br>★ 新增测试：客户端 `tests/stage7-statistics.test.js`（25）· 服务端 `tests/stage7-operations.integration.test.ts`（44）· Admin `src/views/stage7-operations.test.ts`（17） |
 | **P-11** | ⚠️ **行尾陷阱（2026-12-18 T-0f 实测踩坑，必读）** | 本仓库 `core.autocrlf=true` ⇒ **git stash push/pop 会把工作区文件重新检出为 CRLF**。而用户原始未提交状态是 **LF**（用 LF 编辑器改的）。`tests/p02-delete-side-fail-open.test.js` 的「O1-T6 函数首行逐字不变」断言**依赖 LF**（CRLF 时 `lines[0]` 带 `\r` ⇒ 失败）⇒ **一次 stash 往返就会让基线凭空多出 1 条失败**（67 vs 66），且 `git diff --stat` 会出现「整文件重写」（694 insertions / 29 deletions 而非实际改动行数）。**规避**：① 在本仓库**尽量不用 `git stash`**（改用 `git worktree add` 到临时目录做对照实验）；② 若已用 stash，先把受影响文件转回 LF（`fs.readFileSync(f,'utf8').replace(/\r\n/g,'\n')`）再跑测试；③ 判定「是否我引入的回归」时，**必须对照 `git diff --stat` 的增删行数是否与实际改动相符** |
-| **P-12** | ⚠️ **Electron GUI 在本机无法启动（再次确认，2026-12-18 T-0f）** | `electron.exe .` 退出码 **`-2147483645`**，与 `app.whenReady()` 无关（最小无关主进程同样复现）。**用 `git stash` 把本次改动全部撤掉后仍然同样失败** ⇒ 纯环境问题，与任何代码改动无关。⇒ **真机点检必须如实报告为「未完成（环境限制）」，不得报告为已通过**。可用的替代：`ELECTRON_RUN_AS_NODE=1` 下 `require('electron')` 返回**路径字符串**（无 `safeStorage`）⇒ safeStorage 必须走**显式注入**（P-5 ⑧）；`node --check` 做语法校验；DOM 层用**最小 stub** 驱动真实生产模块（见 `tests/account-panel.test.js`） |
+| **P-12** | ⚠️ **Electron GUI 在本机无法启动 —— 根因已查明（2026-12-25 更新）** | 退出码 `-2147483645`（`0x80000003` = STATUS_BREAKPOINT）= **Chromium 沙箱与「提权 + High 完整性级别」会话不兼容**。**不是** GPU 问题（`--disable-gpu` 等全部无效），**不是**项目代码问题（最小无关主进程同样复现）。<br>★ **可行解**：**非提权会话**运行 Electron（一并解决单实例锁的符号链接需求）＋ 修复 `feedback:list` 通道重名（代码缺陷，见 L-19）。已在沙箱副本验证可完整启动（`ready-to-show` +13.4s）。<br>⇒ **A-1～A-8 实机点检项此前标为「环境限制未完成」，现改为「待用户授权修复后执行」**。替代手段（自动化已覆盖的部分）：`ELECTRON_RUN_AS_NODE=1` 下 `require('electron')` 返回**路径字符串**（无 `safeStorage`）⇒ safeStorage 必须走**显式注入**（P-5 ⑧）；`node --check` 做语法校验；DOM 层用**最小 stub** 驱动真实生产模块（见 `tests/account-panel.test.js`、`tests/message-center-ui.test.js`） |
 | **P-13** | Rokit 账号模块（v1.30 / T-0f） | `electron/account-credential-store.js`（safeStorage 密文存 Access/Refresh Token；**解密只在 Main 内**；safeStorage 不可用⇒明确失败不降级明文）· `electron/account-api.js`（API 地址**配置化**，默认 `http://127.0.0.1:3001`；错误码→kind 映射）· `electron/account-session.js`（登录/注册/退出/**刷新 single-flight**；会话失效⇒清凭据；**平台不可达⇒保留凭据不登出**）· `electron/account-ipc.js`（7 个 `account:*` 通道，**无任何读凭据通道**）· `renderer-utils/account-panel.js`（设置页账号分区）<br>★ **刷新必须 single-flight** —— 平台 Refresh Token 是**轮换**的，重复刷新会被判**重放**并吊销整条会话链<br>★ 平台 Access Token 是 JWT，同一秒内刷新会签出**字节相同**的 Token（正常行为，**不可**断言 accessToken 变化） |
 | **P-14** | 发布权限闸门（v1.31 / T-0g） | `electron/publish-permission.js`（闸门核心：登录态→Token 刷新→服务端校验→**不可验证即拒绝**；权限缓存 60s，带 userId+permission 双重校验）· `electron/publish-permission-map.js`（13 平台 → 13 个 `publish.*` 权限代码，**唯一映射源**）· `electron/publish-permission-bridge.js`（globalThis 桥接，见 P-15）<br>★ **实际有 9 个独立发布执行根**，只给 `pubExec()` 加检查**不够** —— 计划任务调度器会**直接调用**发布函数（不经 IPC）<br>★ 定时发布每次真实执行前用 `skipCache:true` **强制重验**（任务可能排队很久，期间权限可能已被撤销）<br>★ 平台侧权限定义已补齐到 13 个 `publish.*`（`rokit-platform/server/scripts/seed.ts`） |
 | **P-15** | ⚠️ **源码提取式测试与「函数内 require/globalThis 标识符」冲突** | 项目有一批测试用 `new Function` 把**单个函数**从 main.js 源码里抠出来单独执行（`tests/youtube-final-video-publish.test.js`、`tests/xiaohongshu-publisher.test.js` 等）。那种上下文里**没有 `require`**、**没有 main.js 的模块级变量** ⇒ 函数体内直接 `require('...')` 或引用裸模块变量都会 `ReferenceError`。**解法**：把跨模块能力挂到 `globalThis`（本项目用 `__rokitPublishGate` / `__rokitPublishDeniedResult` 桥接），并在调用点做 `typeof` 守卫 + fail-closed 默认值；测试侧显式装替身（见 `installPermissiveGate()`）。<br>★ 副作用：这类测试的**失败会级联**（一个 `ReferenceError` 会让同文件后续多个用例一起挂）⇒ 看到「某文件失败数突然变多」要先查**第一个**失败的真实原因 |
