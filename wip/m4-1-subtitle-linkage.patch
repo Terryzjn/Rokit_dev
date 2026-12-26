@@ -1,0 +1,287 @@
+diff --git a/ai-launch-master/electron/video-cache-cleanup.js b/ai-launch-master/electron/video-cache-cleanup.js
+index 164d3e8..7c18cfd 100644
+--- a/ai-launch-master/electron/video-cache-cleanup.js
++++ b/ai-launch-master/electron/video-cache-cleanup.js
+@@ -17,6 +17,17 @@
+  *  5. 新鲜度保护：两组统一 5 分钟窗口（额外保护，不代替活动资产/引用/路径校验）。
+  *  6. 删除前复核：重新 lstat + realpath + 边界校验 + 身份比对（size/mtime/ino）。
+  *
++ * 字幕与关联资源（M4-1）：
++ *  - `caption-burn.js` 的同一次合成会在 temp/videos/final/ 里生成三种同 stamp 产物：
++ *      final-<stamp>.mp4 / sub-<stamp>.ass / frz-<stamp>-<i>.(png|jpg)
++ *    三者**唯一**的关联手段就是完整 stamp（无字段、无表、无映射）。
++ *  - final 组删除主视频成功后，才连带删除同 stamp 的字幕/静帧（联动删除）；
++ *    关联资源删除失败只记入该条结果，绝不回滚主视频。
++ *  - 独立分组 finalAssets 只扫描**同一个白名单根**（temp/videos/final）下的 sub-*.ass / frz-*：
++ *    同 stamp 的 final-*.mp4 不存在才算孤儿并发放 token；存在 ⇒ 保留（随成品联动）；
++ *    文件名无法解析出完整 stamp ⇒ 保留（fail-closed）。
++ *  - stamp 一律**完整精确比对**，绝不做前缀 / 子串匹配（stamp 本身含 '-'）。
++ *
+  * 已知局限（明确声明，不夸大）：
+  *  - Node 的路径检查与 unlink 之间存在 TOCTOU 窗口；本模块把最后一次 lstat 紧邻 unlink
+  *    以压缩窗口，但**不声称彻底消除并发替换风险**。
+@@ -35,9 +46,69 @@ const FRESH_WINDOW_MS = 5 * 60 * 1000;
+ const TOKEN_TTL_MS = 10 * 60 * 1000;
+ // 单次 purge 允许提交的最大 token 数（渲染层无法指定路径，数量必须有上限）
+ const MAX_PURGE_TOKENS = 500;
+-const GROUP_KEYS = ['recorder', 'final'];
++// ★ M4-1：字幕 / 静帧独立分组。它与 final 组**共用同一个白名单根**（roots.final），
++//   不是新的白名单目录；渲染层同样只能提交 token。
++const FINAL_ASSET_GROUP = 'finalAssets';
++const GROUP_KEYS = ['recorder', 'final', FINAL_ASSET_GROUP];
++// open-folder 仍只接受 recorder / final（与 main.js IPC 的白名单一致）；
++//   打开 final 目录会同时作废 final 与 finalAssets 两组的 token（同目录）。
++const OPEN_FOLDER_GROUPS = ['recorder', 'final'];
+ const STORE_UNAVAILABLE_CODE = 'ROKIT_STORE_UNAVAILABLE';
+ 
++// ---- final-<stamp>.mp4 / sub-<stamp>.ass / frz-<stamp>-<i>.(png|jpg) 的命名解析 ----
++//   stamp 字符集与 FINAL_VIDEO_PATTERN 的文件名部分一致（不含路径分隔符与 Windows 保留字符），且非空。
++const FINAL_PREFIX_LEN = 'final-'.length;
++const FINAL_SUFFIX_LEN = '.mp4'.length;
++const STAMP_PATTERN = /^[^\\/:*?"<>|]+$/;
++const SUB_PREFIX = 'sub-';
++const SUB_SUFFIX = '.ass';
++const FRZ_PREFIX = 'frz-';
++// caption-burn.js:325 只生成十进制数组下标（无前导零）与 .png / .jpg 两种扩展名
++const FRZ_TAIL_PATTERN = /^(?:0|[1-9]\d*)\.(png|jpg)$/;
++
++/** final-<stamp>.mp4 → 完整 stamp；不是 final 命名返回 null */
++function stampOfFinalName(name) {
++  if (typeof name !== 'string' || !FINAL_VIDEO_PATTERN.test(name)) return null;
++  return name.slice(FINAL_PREFIX_LEN, name.length - FINAL_SUFFIX_LEN);
++}
++
++/**
++ * 解析字幕 / 静帧文件名，返回 { kind: 'subtitle' | 'frame', stamp }；不属于这两种形态返回 null。
++ * ★ stamp 取**完整**字符串：sub-<stamp>.ass 必须整体相等；frz- 取最后一个 '-' 之前
++ *   的全部内容作为 stamp（其后只能是十进制下标 + .png/.jpg），因此不存在前缀歧义。
++ */
++function parseFinalAssetName(name) {
++  if (typeof name !== 'string') return null;
++  let stamp = null;
++  let kind = '';
++  if (name.startsWith(SUB_PREFIX) && name.endsWith(SUB_SUFFIX)) {
++    stamp = name.slice(SUB_PREFIX.length, name.length - SUB_SUFFIX.length);
++    kind = 'subtitle';
++  } else if (name.startsWith(FRZ_PREFIX)) {
++    const rest = name.slice(FRZ_PREFIX.length);
++    const dash = rest.lastIndexOf('-');
++    if (dash <= 0) return null;
++    if (!FRZ_TAIL_PATTERN.test(rest.slice(dash + 1))) return null;
++    stamp = rest.slice(0, dash);
++    kind = 'frame';
++  } else {
++    return null;
++  }
++  if (!STAMP_PATTERN.test(stamp)) return null;
++  return { kind: kind, stamp: stamp };
++}
++
++/** 看起来像字幕 / 静帧的名字（解析不出 stamp 时用于 fail-closed 保留，而不是静默忽略） */
++function looksLikeFinalAssetName(name) {
++  return typeof name === 'string' && (
++    (name.startsWith(SUB_PREFIX) && name.endsWith(SUB_SUFFIX)) || name.startsWith(FRZ_PREFIX));
++}
++
++/** 是否为可纳入联动删除的普通文件（普通文件、非符号链接） */
++function isPlainFile(st) {
++  return !!st && st.isFile() && !st.isSymbolicLink();
++}
++
+ function normalizeAbs(p) {
+   if (typeof p !== 'string') throw new TypeError('path-not-string');
+   const t = p.trim();
+@@ -178,7 +249,7 @@ function createVideoCacheCleanup(deps) {
+   /** token → 目标快照（仅主进程内存） */
+   const tokens = new Map();
+   /** group → 当前批次 token 集合 */
+-  const batchTokens = { recorder: new Set(), final: new Set() };
++  const batchTokens = { recorder: new Set(), final: new Set(), finalAssets: new Set() };
+ 
+   function groupRoot(group) {
+     if (!GROUP_KEYS.includes(group)) return null;
+@@ -212,18 +283,47 @@ function createVideoCacheCleanup(deps) {
+     return 'unknown-error';
+   }
+ 
+-  /** 目标 + 根目录的完整安全复核 */
+-  function verifyTarget(group, absPath, expectedName, allowSidecar) {
+-    const root = roots[group];
++  /** 目标 + 根目录的完整安全复核（nameOk 决定该文件名是否被允许） */
++  function verifyTargetInRoot(root, absPath, expectedName, nameOk) {
+     const rootReal = tryRealpath(fsMod, root);
+     if (!rootReal) return { ok: false, reason: 'root-unavailable' };
+     if (!isInsideRoot(root, absPath)) return { ok: false, reason: 'path-escape' };
+     const name = path.basename(absPath);
+     if (expectedName && name !== expectedName) return { ok: false, reason: 'name-mismatch' };
++    if (!nameOk(name)) return { ok: false, reason: 'name-not-allowed' };
++    const lst = safeLstat(fsMod, absPath);
++    if (!lst) return { ok: false, reason: 'file-missing' };
++    if (lst.isSymbolicLink()) return { ok: false, reason: 'symlink' };
++    if (!lst.isFile()) return { ok: false, reason: 'not-regular-file' };
++    const real = tryRealpath(fsMod, absPath);
++    if (!real) return { ok: false, reason: 'path-unresolvable' };
++    if (!isInsideRoot(rootReal, real)) return { ok: false, reason: 'path-escape' };
++    const comp = checkPathComponents(fsMod, rootReal, real);
++    if (!comp.ok) return { ok: false, reason: comp.reason };
++    return { ok: true, stat: lst, real: real, rootReal: rootReal };
++  }
++
++  /** 目标 + 根目录的完整安全复核 */
++  function verifyTarget(group, absPath, expectedName, allowSidecar) {
+     // sidecar 只允许在"主视频已成功删除"之后由主进程内部发起（allowSidecar）
+-    const nameAllowed = groupPattern(group).test(name) ||
+-      (allowSidecar === true && group === 'recorder' && isSidecarName(name));
+-    if (!nameAllowed) return { ok: false, reason: 'name-not-allowed' };
++    return verifyTargetInRoot(roots[group], absPath, expectedName, function (name) {
++      return groupPattern(group).test(name) ||
++        (allowSidecar === true && group === 'recorder' && isSidecarName(name));
++    });
++  }
++
++  /**
++   * 字幕 / 静帧目标的完整安全复核（白名单根固定为 roots.final）。
++   * 文件名必须能解析出完整 stamp 且与期望 stamp **完全相等**：
++   *   · 孤儿 token  ⇒ 期望 stamp 来自扫描时的解析结果；
++   *   · 联动删除    ⇒ 期望 stamp 来自刚删除成功的 final-<stamp>.mp4。
++   */
++  function verifyFinalAssetTarget(absPath, expectedName, expectedStamp) {
++    return verifyTargetInRoot(roots.final, absPath, expectedName, function (name) {
++      const parsed = parseFinalAssetName(name);
++      return !!parsed && parsed.stamp === expectedStamp;
++    });
++  }
+     const lst = safeLstat(fsMod, absPath);
+     if (!lst) return { ok: false, reason: 'file-missing' };
+     if (lst.isSymbolicLink()) return { ok: false, reason: 'symlink' };
+@@ -294,10 +394,78 @@ function createVideoCacheCleanup(deps) {
+       totalCount: 0, totalBytes: 0,
+       eligibleCount: 0, eligibleBytes: 0,
+       protectedCount: 0, protectedBytes: 0,
+-      orphanSidecarCount: 0, items: []
++      orphanSidecarCount: 0, items: [],
++      // ★ M4-1：final 组 = 该组成品关联的字幕 / 静帧合计；
++      //   finalAssets 组 = 孤儿（可清理）与仍关联成品（保留）的字幕 / 静帧数量、无法解析名字的数量。
++      linkedSubtitleCount: 0, linkedFrameCount: 0, linkedBytes: 0,
++      orphanSubtitleCount: 0, orphanFrameCount: 0, unknownCount: 0
+     };
+   }
+ 
++  // -- final 目录索引（成品 stamp + 字幕 / 静帧）---------------------------
++
++  /** 单次 readdir 读取 final 白名单根；ENOENT 视为目录尚未创建 */
++  function readFinalDirents() {
++    try {
++      return { dirents: fsMod.readdirSync(roots.final, { withFileTypes: true }), error: '' };
++    } catch (err) {
++      if (err && err.code === 'ENOENT') return { dirents: null, error: '' };
++      return { dirents: null, error: 'scan-failed:' + errCode(err) };
++    }
++  }
++
++  /**
++   * 目录内 final 成品与字幕 / 静帧的索引。
++   * finalStamps：该目录下所有 final-*.mp4 的完整 stamp（判定与 FINAL_VIDEO_PATTERN 完全一致）
++   * assets：每个 sub-*.ass / frz-* 一条；parsed 为 null 表示无法解析出完整 stamp
++   */
++  function indexFinalDir(dir, dirents) {
++    const finalStamps = new Set();
++    const assets = [];
++    for (const d of dirents) {
++      const name = d.name;
++      const fstamp = stampOfFinalName(name);
++      if (fstamp !== null) { finalStamps.add(fstamp); continue; }
++      if (!looksLikeFinalAssetName(name)) continue;
++      const abs = path.join(dir, name);
++      assets.push({
++        name: name, abs: abs, dirent: d,
++        parsed: parseFinalAssetName(name),
++        st: safeLstat(fsMod, abs)
++      });
++    }
++    return { finalStamps: finalStamps, assets: assets };
++  }
++
++  /** 同 stamp 的全部字幕 / 静帧（完整 stamp 相等才算） */
++  function linkedAssetsOf(index, stamp) {
++    if (stamp === null) return [];
++    return index.assets.filter((a) => !!a.parsed && a.parsed.stamp === stamp);
++  }
++
++  /** 关联资源数量摘要（只统计可纳入联动删除的普通文件） */
++  function summarizeLinked(list) {
++    const out = { subtitles: 0, frames: 0, bytes: 0 };
++    for (const a of list) {
++      if (!isPlainFile(a.st)) continue;
++      if (a.parsed.kind === 'subtitle') out.subtitles++; else out.frames++;
++      out.bytes += a.st.size;
++    }
++    return out;
++  }
++
++  /** 关联资源删除快照（与 sidecar 快照同构：身份信息用于删除前复核） */
++  function linkedSnapshots(list) {
++    const out = [];
++    for (const a of list) {
++      if (!isPlainFile(a.st)) continue;
++      out.push(Object.assign({
++        abs: a.abs, name: a.name, kind: a.parsed.kind
++      }, snapshotOf(a.st)));
++    }
++    return out;
++  }
++
+     // -- 扫描：recorder 组 ----------------------------------------------------
+ 
+     function scanRecorder() {
+@@ -429,19 +597,28 @@ function createVideoCacheCleanup(deps) {
+       return { code: 'not-managed', detail: (verdict && verdict.reason) ? String(verdict.reason) : '保留' };
+     }
+ 
+-    function scanFinal(protectPath) {
++    function scanFinal(read, protectPath) {
+       const stats = emptyGroupStats('final');
+       const dir = roots.final;
+       stats.root = path.basename(dir);
+-      let dirents;
+-      try {
+-        dirents = fsMod.readdirSync(dir, { withFileTypes: true });
+-      } catch (err) {
+-        if (err && err.code === 'ENOENT') { stats.exists = false; return stats; }
+-        stats.error = 'scan-failed:' + errCode(err);
++      if (!read.dirents) {
++        // 目录尚未创建（ENOENT）或读取失败：保持 exists=false，失败原因原样回传
++        stats.error = read.error;
+         return stats;
+       }
++      const dirents = read.dirents;
+       stats.exists = true;
++      // ★ M4-1：同目录下的字幕 / 静帧索引（只用于统计关联数量与生成联动删除快照，不改变任何闸门）
++      const assetIndex = indexFinalDir(dir, dirents);
++      const attachLinked = (item, name) => {
++        const list = linkedAssetsOf(assetIndex, stampOfFinalName(name));
++        const sum = summarizeLinked(list);
++        item.linked = sum;
++        stats.linkedSubtitleCount += sum.subtitles;
++        stats.linkedFrameCount += sum.frames;
++        stats.linkedBytes += sum.bytes;
++        return list;
++      };
+ 
+       if (!assessFinalVideo) {
+         // store 不可用 ⇒ final 整组禁止删除
+@@ -454,10 +631,12 @@ function createVideoCacheCleanup(deps) {
+           const size = st ? st.size : 0;
+           stats.totalCount++; stats.totalBytes += size;
+           stats.protectedCount++; stats.protectedBytes += size;
+-          stats.items.push({
++          const item = {
+             name: d.name, size: size, mtimeMs: st ? Math.round(st.mtimeMs) : 0,
+             protected: true, reason: 'store-unavailable', detail: '数据库尚未就绪', token: null
+-          });
++          };
++          attachLinked(item, d.name);
++          stats.items.push(item);
+         }
+         return stats;
+       }
