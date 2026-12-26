@@ -6,11 +6,11 @@
 const { registerFeedbackIpc } = require('../electron/feedback-ipc');
 
 const CHANNELS = [
-  'feedback:collect',
-  'feedback:analyze',
-  'feedback:list',
-  'feedback:list-clusters',
-  'feedback:summarize'
+  'feedback:legacy-ai:collect',
+  'feedback:legacy-ai:analyze',
+  'feedback:legacy-ai:list',
+  'feedback:legacy-ai:list-clusters',
+  'feedback:legacy-ai:summarize'
 ];
 
 function createHarness(overrides) {
@@ -69,7 +69,7 @@ describe('feedback-ipc · 注册契约', () => {
 describe('feedback-ipc · lazy store', () => {
   it('注册时不读取 store，调用时读取最新值', () => {
     const { handlers, storeRef, getStore } = createHarness();
-    const list = handlerOf(handlers, 'feedback:list');
+    const list = handlerOf(handlers, 'feedback:legacy-ai:list');
 
     expect(getStore).not.toHaveBeenCalled();
     expect(list({}, { workId: 'w1' })).toEqual([]);
@@ -92,7 +92,7 @@ describe('feedback-ipc · lazy store', () => {
       })
     };
     const { handlers, storeRef } = createHarness({ collector: collector });
-    const collect = handlerOf(handlers, 'feedback:collect');
+    const collect = handlerOf(handlers, 'feedback:legacy-ai:collect');
 
     const pending = collect({}, { work: { id: 'w1' } });
     expect(storeRef.current).toBe(null);
@@ -112,10 +112,10 @@ describe('feedback-ipc · lazy store', () => {
   });
 });
 
-describe('feedback-ipc · feedback:collect', () => {
+describe('feedback-ipc · feedback:legacy-ai:collect', () => {
   it('缺少 payload / work 时返回 no-work，且不调用 collector', async () => {
     const { handlers, collector } = createHarness();
-    const collect = handlerOf(handlers, 'feedback:collect');
+    const collect = handlerOf(handlers, 'feedback:legacy-ai:collect');
 
     await expect(collect({}, undefined)).resolves.toEqual({ ok: false, error: 'no-work' });
     await expect(collect({}, null)).resolves.toEqual({ ok: false, error: 'no-work' });
@@ -137,7 +137,7 @@ describe('feedback-ipc · feedback:collect', () => {
     storeRef.current = store;
     collector.collectForWork.mockResolvedValue({ items: items, notes: { github: 'ok' } });
 
-    const result = await handlerOf(handlers, 'feedback:collect')({}, { work: work, opts: opts });
+    const result = await handlerOf(handlers, 'feedback:legacy-ai:collect')({}, { work: work, opts: opts });
 
     expect(result).toEqual({
       ok: true,
@@ -155,14 +155,14 @@ describe('feedback-ipc · feedback:collect', () => {
     storeRef.current = { upsertFeedback: vi.fn(function () { return 1; }) };
     collector.collectForWork.mockResolvedValue({ items: [{ id: 'f1' }], notes: {} });
 
-    await handlerOf(handlers, 'feedback:collect')({}, { work: work });
+    await handlerOf(handlers, 'feedback:legacy-ai:collect')({}, { work: work });
 
     expect(collector.collectForWork).toHaveBeenCalledWith(work, {});
   });
 
   it('空 items、缺失 items、store 为空或缺少 upsertFeedback 时返回 inserted:0', async () => {
     const { handlers, storeRef, collector } = createHarness();
-    const collect = handlerOf(handlers, 'feedback:collect');
+    const collect = handlerOf(handlers, 'feedback:legacy-ai:collect');
 
     collector.collectForWork.mockResolvedValueOnce({
       items: [],
@@ -209,7 +209,7 @@ describe('feedback-ipc · feedback:collect', () => {
     collector.collectForWork.mockRejectedValue(new Error('collector-down'));
 
     await expect(
-      handlerOf(handlers, 'feedback:collect')({}, { work: { id: 'w1' } })
+      handlerOf(handlers, 'feedback:legacy-ai:collect')({}, { work: { id: 'w1' } })
     ).resolves.toEqual({ ok: false, error: 'collector-down' });
   });
 
@@ -224,15 +224,15 @@ describe('feedback-ipc · feedback:collect', () => {
     };
 
     await expect(
-      handlerOf(handlers, 'feedback:collect')({}, { work: { id: 'w1' } })
+      handlerOf(handlers, 'feedback:legacy-ai:collect')({}, { work: { id: 'w1' } })
     ).resolves.toEqual({ ok: false, error: 'write-down' });
   });
 });
 
-describe('feedback-ipc · feedback:analyze', () => {
+describe('feedback-ipc · feedback:legacy-ai:analyze', () => {
   it('缺少 workId 时返回 no-work-id，且不调用 analyzer', async () => {
     const { handlers, analyzer } = createHarness();
-    const analyze = handlerOf(handlers, 'feedback:analyze');
+    const analyze = handlerOf(handlers, 'feedback:legacy-ai:analyze');
 
     await expect(analyze({}, undefined)).resolves.toEqual({ ok: false, error: 'no-work-id' });
     await expect(analyze({}, null)).resolves.toEqual({ ok: false, error: 'no-work-id' });
@@ -255,7 +255,7 @@ describe('feedback-ipc · feedback:analyze', () => {
       updated: 6
     });
 
-    const result = await handlerOf(handlers, 'feedback:analyze')({}, { workId: 'w1' });
+    const result = await handlerOf(handlers, 'feedback:legacy-ai:analyze')({}, { workId: 'w1' });
 
     expect(result).toEqual({ ok: true, clusters: 2, updated: 6 });
     expect(analyzer.analyzeForWork).toHaveBeenCalledTimes(1);
@@ -283,7 +283,7 @@ describe('feedback-ipc · feedback:analyze', () => {
       getSettings: vi.fn(function () { return {}; })
     };
     analyzer.analyzeForWork.mockResolvedValue({ clusters: [], updated: 0 });
-    const analyze = handlerOf(handlers, 'feedback:analyze');
+    const analyze = handlerOf(handlers, 'feedback:legacy-ai:analyze');
 
     await analyze({}, { workId: 'w1', maxItems: 5, clusterThreshold: 0.42 });
     expect(analyzer.analyzeForWork.mock.calls[0][2].maxItems).toBe(5);
@@ -300,15 +300,15 @@ describe('feedback-ipc · feedback:analyze', () => {
     analyzer.analyzeForWork.mockRejectedValue(new Error('analyze-down'));
 
     await expect(
-      handlerOf(handlers, 'feedback:analyze')({}, { workId: 'w1' })
+      handlerOf(handlers, 'feedback:legacy-ai:analyze')({}, { workId: 'w1' })
     ).resolves.toEqual({ ok: false, error: 'analyze-down' });
   });
 });
 
-describe('feedback-ipc · feedback:list / feedback:list-clusters', () => {
+describe('feedback-ipc · feedback:legacy-ai:list / feedback:legacy-ai:list-clusters', () => {
   it('list 在 store 为空、方法缺失时返回 []，正常时转发 workId', () => {
     const { handlers, storeRef } = createHarness();
-    const list = handlerOf(handlers, 'feedback:list');
+    const list = handlerOf(handlers, 'feedback:legacy-ai:list');
 
     expect(list({}, { workId: 'w1' })).toEqual([]);
     storeRef.current = {};
@@ -327,7 +327,7 @@ describe('feedback-ipc · feedback:list / feedback:list-clusters', () => {
 
   it('list-clusters 在 store 为空、方法缺失时返回 []，正常时转发 workId', () => {
     const { handlers, storeRef } = createHarness();
-    const listClusters = handlerOf(handlers, 'feedback:list-clusters');
+    const listClusters = handlerOf(handlers, 'feedback:legacy-ai:list-clusters');
 
     expect(listClusters({}, { workId: 'w1' })).toEqual([]);
     storeRef.current = {};
@@ -345,13 +345,13 @@ describe('feedback-ipc · feedback:list / feedback:list-clusters', () => {
   });
 });
 
-describe('feedback-ipc · feedback:summarize', () => {
+describe('feedback-ipc · feedback:legacy-ai:summarize', () => {
   it('原样传递 store / workId，并返回 analyzer 的结果', () => {
     const { handlers, storeRef, analyzer } = createHarness();
     const store = { marker: 'store-1' };
     storeRef.current = store;
     analyzer.summarizeForIpc.mockReturnValue({ total: 3, topClusters: [] });
-    const summarize = handlerOf(handlers, 'feedback:summarize');
+    const summarize = handlerOf(handlers, 'feedback:legacy-ai:summarize');
 
     expect(summarize({}, { workId: 'w1' })).toEqual({ total: 3, topClusters: [] });
     expect(analyzer.summarizeForIpc).toHaveBeenCalledWith(store, 'w1');
@@ -368,7 +368,7 @@ describe('feedback-ipc · feedback:summarize', () => {
     });
 
     expect(function () {
-      handlerOf(handlers, 'feedback:summarize')({}, { workId: 'w1' });
+      handlerOf(handlers, 'feedback:legacy-ai:summarize')({}, { workId: 'w1' });
     }).toThrow('summarize-down');
   });
 });

@@ -34,12 +34,16 @@ contextBridge.exposeInMainWorld('api', {
   onlineTtsClearConfig: (provider) => ipcRenderer.invoke('online-tts:clear-config', { provider }),
   // 主推队列
   queueSchedule: () => ipcRenderer.invoke('queue:schedule'),
-  // 反馈（采集 / 分析 / 列表）
-  feedbackCollect: (payload) => ipcRenderer.invoke('feedback:collect', payload),
-  feedbackAnalyze: (payload) => ipcRenderer.invoke('feedback:analyze', payload),
-  feedbackList: (workId) => ipcRenderer.invoke('feedback:list', { workId: workId }),
-  feedbackListClusters: (workId) => ipcRenderer.invoke('feedback:list-clusters', { workId: workId }),
-  feedbackSummarize: (workId) => ipcRenderer.invoke('feedback:summarize', { workId: workId }),
+  // 旧版 AI 反馈分析（采集 / 分析 / 列表）
+  // ★ v1.34（ROKIT-REAL-DEVICE-TEST-BOOTSTRAP-FIX-001）：改名到 `feedback:legacy-ai:*`
+  //   命名空间 —— 原 `feedback:list` 与阶段 6 的账号反馈通道**同名**，
+  //   且本处与下方的 `feedbackList`（阶段 6）**同名键互相覆盖**。
+  //   旧功能当前**无界面入口**（引用数为 0），改名不影响任何在用行为。
+  feedbackLegacyAiCollect: (payload) => ipcRenderer.invoke('feedback:legacy-ai:collect', payload),
+  feedbackLegacyAiAnalyze: (payload) => ipcRenderer.invoke('feedback:legacy-ai:analyze', payload),
+  feedbackLegacyAiList: (workId) => ipcRenderer.invoke('feedback:legacy-ai:list', { workId: workId }),
+  feedbackLegacyAiListClusters: (workId) => ipcRenderer.invoke('feedback:legacy-ai:list-clusters', { workId: workId }),
+  feedbackLegacyAiSummarize: (workId) => ipcRenderer.invoke('feedback:legacy-ai:summarize', { workId: workId }),
   // 录制（renderer 负责 MediaRecorder，main 负责写盘）
   recorderListSources: () => ipcRenderer.invoke('recorder:list-sources'),
   recorderStart: (opts) => ipcRenderer.invoke('recorder:start', opts),

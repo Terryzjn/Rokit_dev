@@ -1,0 +1,40 @@
+# Rokit · Git 行尾规则
+#
+# ★ 为什么要这个文件（ROKIT-REAL-DEVICE-TEST-BOOTSTRAP-FIX-001）：
+#
+#   本仓库的 `core.autocrlf=true` ⇒ git checkout 时把仓库里的 LF **转成**工作区的 CRLF。
+#   而 `tests/p02-delete-side-fail-open.test.js` 的 O1-T6 用例断言
+#   `electron/main.js` 中 `_collectVideoMappingOwners` 的**首行逐字不变**：
+#       expect(lines[0]).toBe('function _collectVideoMappingOwners(targetPath, excludeWorkId) {');
+#   工作区是 CRLF 时该行末尾带 `\r` ⇒ 断言失败。
+#   （已验证：把工作区 main.js 转回 LF ⇒ 17/17 通过；纯 HEAD 检出则必失败。）
+#
+#   该文件还有一批「源码提取式」测试（用 `new Function` 从源码里抠函数执行），
+#   同样对行尾敏感 —— CRLF 会在抠出的函数里留下 `\r`，影响逐字断言与正则匹配。
+#
+# ★ 规则：
+#   · `*.js` / `*.html` / `*.css` / `*.json` / `*.md` / `*.ts` / `*.vue` 一律 **LF**（仓库内存储 + 工作区）；
+#   · Windows 批处理脚本保持 **CRLF**（cmd 需要 CRLF 才能正确解析）。
+#
+# ★ 影响：`git add` 不再产生「整文件重写」的假差异；`git status` 更准确；
+#   检出后行尾与仓库一致 ⇒ 那批行尾敏感的测试**稳定通过**。
+#   （已在纯 HEAD worktree 上验证：未加此文件时 `p02` 用例确定性失败。）
+
+* text=auto eol=lf
+
+*.js   text eol=lf
+*.mjs  text eol=lf
+*.cjs  text eol=lf
+*.ts   text eol=lf
+*.html text eol=lf
+*.css  text eol=lf
+*.json text eol=lf
+*.md   text eol=lf
+*.vue  text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf
+
+# Windows 批处理脚本需要 CRLF
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+*.ps1  text eol=crlf
