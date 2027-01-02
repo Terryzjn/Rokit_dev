@@ -1725,7 +1725,15 @@ function createOnlineTtsService(options) {
       credentialSource: credentialSource,
       credentialRefState: credentialRefState,
       ready: ready,
-      reason: reason
+      reason: reason,
+      // 顶层验证状态：仅当凭据校验真实通过时为 verified，其余一律保留未验证/过期等状态，
+      // 避免调用方把「已配置可用」误当成「已完成真实连通性验证」。
+      verification: (function () {
+        const raw = aiCredential && (aiCredential.verificationState ||
+          (aiCredential.dimensions && aiCredential.dimensions.verification));
+        const v = raw ? String(raw) : 'unverified';
+        return ['verified', 'unverified', 'expired', 'invalidated', 'stale'].indexOf(v) >= 0 ? v : 'unverified';
+      })()
     };
     if (cap.kind === 'pilot') {
       status.pilot = true;

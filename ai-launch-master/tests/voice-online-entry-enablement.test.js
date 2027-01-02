@@ -679,3 +679,212 @@ describe('P0 修复：配置入口/使用入口分离、账户类型、检测竞
     expect(sb._veModeDetectInfo(ve).online.useSelectable).toBe(true);
   });
 });
+
+
+// =====================================================================
+// 语音引擎选择流程精简与门控（MiniMax 原生选项 / 本地必须测试 / 在线可用直通）
+// =====================================================================
+describe('语音引擎选择流程精简与门控', () => {
+  test('MiniMax 原生选项：默认隐藏两个 WebSocket 技术变体，保留 HTTP 选项与推荐标识', () => {
+    const state = makeState({
+      kind: 'ONLINE_SERVICE', engineId: '',
+      onlineDetect: {
+        'minimax-native': { engineId: 'minimax-native', available: true, code: 'configured', reason: '已配置，可以使用（未联网验证真实连通性）', stale: false, verified: false, verification: 'unverified' },
+        'minimax-native-cn': { engineId: 'minimax-native-cn', available: false, code: 'no-api-key', reason: '尚未配置在线服务凭据', stale: false, verified: false }
+      },
+      onlineDetectedAt: Date.now()
+    });
+    const sb = makeSandbox(state);
+    sb.ve = state.voiceEngine;
+    sb.window.renderVoiceEngineStep(sb._ctrl);
+    const html = sb._ctrl.innerHTML;
+
+    expect(html).toContain('data-ve-engine="minimax-native"');
+    expect(html).toContain('data-ve-engine="minimax-native-cn"');
+    expect(html).toContain('data-ve-engine="aliyun-minimax"');
+    expect(html).not.toContain('data-ve-engine="minimax-native-ws"');
+    expect(html).not.toContain('data-ve-engine="minimax-native-cn-ws"');
+
+    const gStart = html.indexOf('data-ve-engine="minimax-native"');
+    const cnStart = html.indexOf('data-ve-engine="minimax-native-cn"');
+    expect(gStart).toBeGreaterThan(-1);
+    expect(cnStart).toBeGreaterThan(gStart);
+    const gCard = html.slice(gStart, cnStart);
+    expect(gCard).toContain('推荐');
+    expect(gCard).toContain('MiniMax 官方语音合成，支持系统音色与声音克隆。');
+    expect(gCard).not.toMatch(/WebSocket|t2a_v2|HTTP/);
+  });
+
+  test('历史已选或已配置的 MiniMax WebSocket 变体仍然显示，配置兼容保留', () => {
+    for (const id of ['minimax-native-ws', 'minimax-native-cn-ws']) {
+      const state = makeState({
+        kind: 'ONLINE_SERVICE', engineId: id,
+        onlineDetect: { [id]: { engineId: id, available: false, code: 'no-api-key', reason: '尚未配置在线服务凭据', stale: false, verified: false } },
+        onlineDetectedAt: Date.now()
+      });
+      const sb = makeSandbox(state);
+      sb.ve = state.voiceEngine;
+      sb.window.renderVoiceEngineStep(sb._ctrl);
+      expect(sb._ctrl.innerHTML).toContain('data-ve-engine="' + id + '"');
+    }
+
+    const state2 = makeState({
+      kind: 'ONLINE_SERVICE', engineId: '',
+      online: { providerId: '', apiKeyPresent: false, cfg: null, providerConfigs: { 'minimax-native-ws': { region: 'global' } } },
+      onlineDetect: {}, onlineDetectedAt: Date.now()
+    });
+    const sb2 = makeSandbox(state2);
+    sb2.ve = state2.voiceEngine;
+    sb2.window.renderVoiceEngineStep(sb2._ctrl);
+    expect(sb2._ctrl.innerHTML).toContain('data-ve-engine="minimax-native-ws"');
+    expect(sb2._ctrl.innerHTML).not.toContain('data-ve-engine="minimax-native-cn-ws"');
+  });
+
+  test('本地语音：未测试/测试失败/历史 skipTest 均禁止下一步，测试成功才放行', () => {
+    const a = av();
+    function build(extra) {
+      const state = makeState(Object.assign({
+        kind: 'LOCAL_MODEL', engineId: 'xtts-v2',
+        localDetect: { 'xtts-v2': a }, localDetectedAt: Date.now(), localAvailability: a,
+        tested: false, skipTest: true, testError: ''
+      }, extra || {}));
+      const sb = makeSandbox(state);
+      const ve = state.voiceEngine;
+      ve.modeDetect = sb._veModeDetectInfo(ve);
+      sb._veMode = ve.modeDetect;
+      sb.ve = ve;
+      return { state, sb, ve };
+    }
+
+    // 未测试（即使带历史 skipTest 标记）不得进入下一步，且界面不再提供本地跳过测试按钮
+    let b = build();
+    expect(b.sb._nextBlockedReason()).toMatch(/尚未生成测试语音/);
+    b.sb.voiceEngineNext();
+    expect(b.state.step).toBe(13);
+    expect(b.sb._toasts.some((t) => t.isErr && /完成本地语音测试|生成测试语音/.test(t.msg))).toBe(true);
+    b.sb.window.renderVoiceEngineStep(b.sb._ctrl);
+    expect(b.sb._ctrl.innerHTML).toContain('本地语音必须生成测试语音成功后才能进入下一步');
+    expect(b.sb._ctrl.innerHTML).not.toContain('voiceEngineSkipTest(true)');
+
+    // 测试失败即使 tested=true 也不得放行
+    b = build({ tested: true, skipTest: true, testError: '合成失败' });
+    expect(b.sb._nextBlockedReason()).toMatch(/上次测试失败/);
+    b.sb.voiceEngineNext();
+    expect(b.state.step).toBe(13);
+
+    // 测试成功才放行
+    b = build({ tested: true, skipTest: false, testError: '' });
+    expect(b.sb._nextBlockedReason()).toBe('');
+    b.sb.voiceEngineNext();
+    expect(b.state.step).toBe(14);
+  });
+
+  test('在线语音：已配置且本地状态检查可用时，未测试也直接进入字幕编辑且不调用真实 TTS', async () => {
+    const state = makeState({
+      kind: 'ONLINE_SERVICE', engineId: 'minimax-native',
+      onlineDetectedAt: Date.now(), tested: false, skipTest: false
+    });
+    const sb = makeSandbox(state, {
+      statusMap: {
+        'minimax-native': { configured: true, ready: true, reason: null, verification: 'unverified' }
+      }
+    });
+    const od = await sb.window.voiceEngineDetectOnlineEngine('minimax-native');
+    expect(od.available).toBe(true);
+    expect(od.verification).toBe('unverified');
+    expect(od.verified).toBe(false);
+    const ve = state.voiceEngine;
+    expect(ve.onlineDetect['minimax-native'].verification).toBe('unverified');
+    expect(ve.onlineDetect['minimax-native'].verified).toBe(false);
+    expect(sb._nextBlockedReason()).toBe('');
+    const callsBefore = sb._apiCalls.slice();
+    sb.voiceEngineNext();
+    expect(state.step).toBe(14);
+    expect(sb._apiCalls.filter((c) => c.indexOf('test-generate:') === 0).length).toBe(0);
+    expect(sb._apiCalls.slice(callsBefore).filter((c) => c.indexOf('test-generate:') === 0).length).toBe(0);
+    expect(ve.tested).toBe(false);
+  });
+
+  test('在线语音：后端验证状态为 verified 时保留 verified 映射', async () => {
+    const state = makeState({ kind: 'ONLINE_SERVICE', engineId: 'minimax-native', onlineDetectedAt: Date.now() });
+    const sb = makeSandbox(state, {
+      statusMap: {
+        'minimax-native': { configured: true, ready: true, reason: null, verification: 'verified' }
+      }
+    });
+    const od = await sb.window.voiceEngineDetectOnlineEngine('minimax-native');
+    expect(od.available).toBe(true);
+    expect(od.verified).toBe(true);
+    expect(od.verification).toBe('verified');
+  });
+
+  test('在线语音：未配置/凭据无效/Scope 不匹配/Policy 拒绝/凭据吊销/陈旧均继续拦截下一步', async () => {
+    const cases = [
+      { configured: false, ready: false, reason: 'no-api-key' },
+      { configured: true, ready: false, reason: 'invalid_credential_ref' },
+      { configured: true, ready: false, reason: 'scope_mismatch' },
+      { configured: true, ready: false, reason: 'policy_denied' },
+      { configured: true, ready: false, reason: 'credential_revoked' }
+    ];
+    for (const st of cases) {
+      const state = makeState({ kind: 'ONLINE_SERVICE', engineId: 'minimax-native', onlineDetectedAt: Date.now(), tested: true });
+      const sb = makeSandbox(state, { statusMap: { 'minimax-native': st } });
+      const od = await sb.window.voiceEngineDetectOnlineEngine('minimax-native');
+      expect(od.available).toBe(false);
+      expect(sb._nextBlockedReason()).not.toBe('');
+      sb.voiceEngineNext();
+      expect(state.step).toBe(13);
+      expect(sb._apiCalls.filter((c) => c.indexOf('test-generate:') === 0).length).toBe(0);
+    }
+
+    // 检测结果陈旧时同样拦截
+    const state2 = makeState({
+      kind: 'ONLINE_SERVICE', engineId: 'minimax-native',
+      onlineDetect: { 'minimax-native': { engineId: 'minimax-native', available: true, code: 'configured', reason: '已配置', stale: true, verified: false, verification: 'unverified' } },
+      onlineDetectedAt: Date.now()
+    });
+    const sb2 = makeSandbox(state2);
+    const ve2 = state2.voiceEngine;
+    ve2.modeDetect = sb2._veModeDetectInfo(ve2);
+    sb2._veMode = ve2.modeDetect;
+    expect(sb2._nextBlockedReason()).not.toBe('');
+    sb2.voiceEngineNext();
+    expect(state2.step).toBe(13);
+  });
+
+  test('字幕编辑页徽章：在线已配置未验证不伪称已测试，verified 才显示已验证', () => {
+    const start = scriptSrc.indexOf('var _veOnlineOdHere =');
+    expect(start).toBeGreaterThan(-1);
+    const end = scriptSrc.indexOf("ctrl.innerHTML = ''", start);
+    expect(end).toBeGreaterThan(start);
+    const snippet = scriptSrc.slice(start, end);
+
+    function badgeFor(ve) {
+      const sb = {
+        esc: (s) => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+        ve
+      };
+      vm.createContext(sb);
+      vm.runInContext(snippet + '\nthis.__badge = _engineBadge;', sb);
+      return sb.__badge;
+    }
+
+    const unverified = badgeFor({
+      kind: 'ONLINE_SERVICE', engineId: 'minimax-native', tested: false, skipTest: false,
+      onlineDetect: { 'minimax-native': { available: true, stale: false, verified: false, verification: 'unverified' } }
+    });
+    expect(unverified).toContain('minimax-native 已配置 · 未验证');
+    expect(unverified).not.toContain('已测试');
+
+    const verified = badgeFor({
+      kind: 'ONLINE_SERVICE', engineId: 'minimax-native', tested: false, skipTest: false,
+      onlineDetect: { 'minimax-native': { available: true, stale: false, verified: true, verification: 'verified' } }
+    });
+    expect(verified).toContain('minimax-native 已配置 · 已验证');
+    expect(verified).not.toContain('已测试');
+
+    const localSkipped = badgeFor({ kind: 'LOCAL_MODEL', engineId: 'xtts-v2', tested: false, skipTest: true });
+    expect(localSkipped).toContain('未验证');
+    expect(localSkipped).not.toContain('已测试');
+  });
+});

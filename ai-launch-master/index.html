@@ -11694,7 +11694,8 @@ window.testWechatConnection=function(){
   function _veOnlineStatusToDetect(engineId, st, isQwen){
     var _rd = function(v){ return (typeof _rokitRedactSecretText === 'function') ? _rokitRedactSecretText(String(v == null ? '' : v)) : String(v == null ? '' : v); };
     if (st && st.ready === true) {
-      return { available: true, code: 'configured', reason: '已配置，可以使用（未联网验证真实连通性）', stale: false };
+      var _ver = (st && st.verification === 'verified') ? 'verified' : 'unverified';
+      return { available: true, code: 'configured', reason: '已配置，可以使用（未联网验证真实连通性）', stale: false, verified: _ver === 'verified', verification: _ver };
     }
     var raw = (st && st.reason) ? String(st.reason) : '';
     if (raw === 'account_type_unconfirmed') {
@@ -12103,7 +12104,8 @@ window.testWechatConnection=function(){
           code: _mappedOd.code,
           reason: _mappedOd.reason,
           stale: _mappedOd.stale === true,
-          verified: false
+          verified: _mappedOd.verified === true,
+          verification: _mappedOd.verification || ((st && st.verification) ? String(st.verification) : 'unverified')
         };
         if (!_isLatest) return odq;
         // P0-B：只有最新有效请求版本才能写共享业务状态（Provider 配置 / Credential Binding / 检测状态 / pending / UI）。
@@ -12506,6 +12508,9 @@ window.testWechatConnection=function(){
       var _radioHtml = '<input type="radio" class="veg-radio' + (picked ? ' on' : '') + '" name="veEnginePick" value="' + esc(e.id) + '"' +
         (picked ? ' checked' : '') + (_sel ? '' : ' disabled') + ' aria-checked="' + (picked ? 'true' : 'false') + '"' +
         (_sel ? ' onclick="event.stopPropagation();voiceEnginePickEngine(\'' + esc(e.id) + '\')"' : '') + ' />';
+      var _cardDesc = e.description || '';
+      if (e.id === 'minimax-native') _cardDesc = 'MiniMax 官方语音合成，支持系统音色与声音克隆。';
+      else if (e.id === 'minimax-native-cn') _cardDesc = 'MiniMax 官方中国区语音合成，仅支持系统音色。';
       // v1.23：在线服务卡片只显示本地配置检测结果（不调用在线 API、不产生费用）
       if (e.kind === 'ONLINE_SERVICE') {
         var _od = (ve.onlineDetect && ve.onlineDetect[e.id]) || null;
@@ -12517,13 +12522,14 @@ window.testWechatConnection=function(){
         var _implOn = e.implemented
           ? '<span class="vkg-tag impl-yes">Rokit 支持</span>'
           : '<span class="vkg-tag impl-no">暂不支持</span>';
+        var _recTag = (e.id === 'minimax-native') ? '<span class="vkg-tag impl-yes">推荐</span>' : '';
         return '<div class="' + _cardBase + '" data-ve-engine="' + esc(e.id) + '" data-ve-online-status="' + esc(_od ? _od.code : 'unchecked') + '" data-ve-selectable="' + (_sel ? 'true' : 'false') + '" data-ve-config-selectable="' + (_sel ? 'true' : 'false') + '" data-ve-use-selectable="' + (_useSel ? 'true' : 'false') + '" aria-disabled="' + (_sel ? 'false' : 'true') + '" ' + _clickAttr + ' role="radio" tabindex="' + (_sel ? '0' : '-1') + '" aria-checked="' + (picked ? 'true' : 'false') + '">' +
           '<div class="veg-head">' +
             '<div class="veg-title">' + esc(e.label) + '</div>' +
             _radioHtml +
           '</div>' +
-          '<div class="veg-tags">' + _implOn + '</div>' +
-          '<div class="veg-desc">' + esc(e.description || '') + '</div>' +
+          '<div class="veg-tags">' + _implOn + _recTag + '</div>' +
+          '<div class="veg-desc">' + esc(_cardDesc) + '</div>' +
           '<div class="veg-state veg-state--' + _ov.cls + '">' +
             '<div class="veg-state-ic">' + _ov.icon + '</div>' +
             '<div class="veg-state-tx"><b>' + esc(_ov.label) + '</b><span>' + esc(_ov.det) + '</span></div>' +
@@ -12597,6 +12603,20 @@ window.testWechatConnection=function(){
       var engines = (ve.enginesCache || []).filter(function(e){
         return e.kind === (kind === 'LOCAL_MODEL' ? 'LOCAL_MODEL' : 'ONLINE_SERVICE');
       });
+      // MiniMax 原生选项精简：默认隐藏同能力的两个 WebSocket 技术变体（适配器与历史配置保留），
+      // 仅当它已被选中、已配置/绑定或检测为可用时才显示，普通用户优先看到推荐的 HTTP 选项。
+      if (kind === 'ONLINE_SERVICE') {
+        engines = engines.filter(function(e){
+          if (!e) return false;
+          if (e.id !== 'minimax-native-ws' && e.id !== 'minimax-native-cn-ws') return true;
+          if (ve.engineId === e.id) return true;
+          var _odv = ve.onlineDetect && ve.onlineDetect[e.id];
+          if (_odv && _odv.available === true) return true;
+          if (ve.online && ve.online.providerConfigs && ve.online.providerConfigs[e.id]) return true;
+          if (ve.online && ve.online.providerBindings && ve.online.providerBindings[e.id]) return true;
+          return false;
+        });
+      }
       if (!engines.length) return '<div class="voicegen-hint" style="margin-top:12px">无可用引擎</div>';
       var labelText = kind === 'LOCAL_MODEL' ? '选择本地模型' : '选择在线服务';
       return '<div class="voicegen-engine-list" role="radiogroup" aria-label="' + esc(labelText) + '">' +
@@ -12777,7 +12797,10 @@ window.testWechatConnection=function(){
       }
       var e = (ve.enginesCache || []).filter(function(x){ return x.id === ve.engineId; })[0];
       var providerLabel = (e && e.label) ? esc(e.label) : '未命名在线服务';
-      var providerDesc = (e && e.description) ? esc(e.description) : '在线 AI 语音服务。';
+      var _onlineDescText = (e && e.description) ? e.description : '在线 AI 语音服务。';
+      if (e && e.id === 'minimax-native') _onlineDescText = 'MiniMax 官方语音合成，支持系统音色与声音克隆。';
+      else if (e && e.id === 'minimax-native-cn') _onlineDescText = 'MiniMax 官方中国区语音合成，仅支持系统音色。';
+      var providerDesc = esc(_onlineDescText);
       var _isQwen = !!(e && e.kind === 'ONLINE_SERVICE' && e.online === true && e.id === 'aliyun-qwen');
       if (_isQwen) {
         var _qod = (ve.onlineDetect && ve.onlineDetect[ve.engineId]) || null;
@@ -13341,8 +13364,8 @@ window.testWechatConnection=function(){
         '<textarea id="veTestText" rows="2" style="margin-top:8px;resize:vertical">Hello, this is a test of Rokit\'s voice generation.</textarea>' +
         '<div style="display:flex;gap:8px;margin-top:10px;align-items:center;flex-wrap:wrap">' +
           '<button class="btn" onclick="voiceEngineRunTest()">🎧 生成测试语音</button>' +
-          '<button class="btn ghost sm" onclick="voiceEngineSkipTest(true)">跳过测试（标记为未验证）</button>' +
         '</div>' +
+        '<div class="voicegen-hint" style="margin-top:6px">本地语音必须生成测试语音成功后才能进入下一步。</div>' +
         '</div>';
     }
 
@@ -13384,8 +13407,6 @@ window.testWechatConnection=function(){
           return '当前所选引擎不可用：' + _selBlock + '，请重新选择可用引擎';
         }
       }
-      // v1.20.x：用户明确点击「跳过测试（标记为未验证）」，允许进入下一步
-      if (ve.skipTest) return '';
       if (!ve.kind) return '请先选择「本地 AI 语音模型」或「在线 AI 语音服务」';
       if (!ve.engineId) return '请选择具体引擎（在下拉框中）';
       // 已选引擎：依据状态机判断
@@ -13428,9 +13449,8 @@ window.testWechatConnection=function(){
           if (_odQ.stale === true || _odQ.available !== true) {
             return '在线引擎不可用：' + (_odQ.reason || '配置不完整，暂不可用') + '，请完成在线语音配置后重新检测';
           }
-          if (ve.testError) return '上次测试失败：' + ve.testError + '（请重新生成测试语音）';
-          if (ve.tested) return '';
-          return '已配置在线服务，但尚未生成测试语音。请点击「🎧 生成测试语音」';
+          // 已配置且本地状态检查可用：可直接进入字幕编辑（不强制提前生成测试音频，未联网验证状态由界面保留）
+          return '';
         }
         return '当前版本未接入可用的在线语音适配器，请选择本地语音模型';
       }
@@ -16689,20 +16709,47 @@ window.testWechatConnection=function(){
   };
   window.voiceEngineNext = function(){
     var ve = state.voiceEngine || {};
-    // v1.24：编程调用也必须再次校验，不可用引擎不能绕过 UI 进入下一步/生成流程
-    if (!ve.skipEngine && ve.kind && ve.engineId && typeof _veEngineUnavailableReason === 'function') {
-      var _nextEng = (ve.enginesCache || []).filter(function(x){ return x.id === ve.engineId; })[0];
-      var _nextBlock = _veEngineUnavailableReason(ve, _nextEng);
-      if (_nextBlock) {
-        if (typeof toast === 'function') toast('当前所选引擎不可用：' + _nextBlock, true);
+    if (!ve.skipEngine) {
+      if (ve.localDetecting || ve.onlineDetecting) {
+        if (typeof toast === 'function') toast('正在检测语音服务，请稍候…', true);
+        return;
+      }
+      if (!ve.kind) {
+        if (typeof toast === 'function') toast('请先选择「本地 AI 语音模型」或「在线 AI 语音服务」', true);
+        return;
+      }
+      if (!ve.engineId) {
+        if (typeof toast === 'function') toast('请选择具体引擎', true);
+        return;
+      }
+      // v1.24：编程调用也必须再次校验，不可用引擎不能绕过 UI 进入下一步/生成流程
+      if (typeof _veEngineUnavailableReason === 'function') {
+        var _nextEng = (ve.enginesCache || []).filter(function(x){ return x.id === ve.engineId; })[0];
+        var _nextBlock = _veEngineUnavailableReason(ve, _nextEng);
+        if (_nextBlock) {
+          if (typeof toast === 'function') toast('当前所选引擎不可用：' + _nextBlock, true);
+          return;
+        }
+      }
+      if (ve.kind === 'LOCAL_MODEL') {
+        // 本地语音：必须真实测试成功；未测试/测试失败（包括历史 skipTest 标记）不得进入下一步
+        if (ve.testError || !ve.tested) {
+          if (typeof toast === 'function') toast(ve.testError ? ('上次测试失败：' + ve.testError + '，请重新生成测试语音') : '请先完成本地语音测试并生成成功后再进入下一步', true);
+          return;
+        }
+      } else if (ve.kind === 'ONLINE_SERVICE') {
+        // 在线语音：已配置且本地状态检查可用即可直接进入下一步，不强制提前生成测试音频，也不调用真实 TTS
+        var _nextOd = ve.onlineDetect && ve.onlineDetect[ve.engineId];
+        if (!_nextOd || _nextOd.stale === true || _nextOd.available !== true) {
+          if (typeof toast === 'function') toast('当前所选引擎不可用：' + ((_nextOd && _nextOd.reason) || '在线配置不可用'), true);
+          return;
+        }
+      } else {
+        if (typeof toast === 'function') toast('当前语音方式不可用', true);
         return;
       }
     }
-    if (!(ve.tested || ve.skipTest)) {
-      if (typeof toast === 'function') toast('请先通过真实生成测试或点击「跳过测试」后再进入下一步', true);
-      return;
-    }
-    // 进入 step 14（字幕编辑 —— 占位）
+    // 进入 step 14（字幕编辑）：只切换界面，不调用任何真实 TTS/在线 API
     state.step = 14;
     renderRail();
     renderFlow();
@@ -16754,9 +16801,12 @@ window.testWechatConnection=function(){
     //   否则首次渲染出的时间轴会比视频长，导致拖动右边界留出可见空隙。
     if (typeof _capRecomputeViewRange === 'function') _capRecomputeViewRange();
 
+    var _veOnlineOdHere = (ve.kind === 'ONLINE_SERVICE' && ve.engineId && ve.onlineDetect) ? ve.onlineDetect[ve.engineId] : null;
+    var _veOnlineReadyHere = !!(_veOnlineOdHere && _veOnlineOdHere.available === true && _veOnlineOdHere.stale !== true);
+    var _veOnlineVerifiedHere = !!(_veOnlineReadyHere && (_veOnlineOdHere.verified === true || _veOnlineOdHere.verification === 'verified'));
     var _engineBadge = ve.tested
       ? '<span style="font-size:12px;color:var(--primary-dark);background:rgba(14,124,123,.08);padding:2px 8px;border-radius:4px">✓ ' + esc(ve.engineId || '') + ' 已测试</span>'
-      : (ve.skipTest ? '<span style="font-size:12px;color:#B36B00;background:rgba(179,107,0,.08);padding:2px 8px;border-radius:4px">⚠ 未验证</span>' : '<span style="font-size:12px;color:var(--muted)">未选引擎</span>');
+      : (_veOnlineReadyHere || ve.skipTest ? '<span style="font-size:12px;color:#B36B00;background:rgba(179,107,0,.08);padding:2px 8px;border-radius:4px">⚠ ' + (_veOnlineReadyHere ? (esc(ve.engineId || '') + (_veOnlineVerifiedHere ? ' 已配置 · 已验证' : ' 已配置 · 未验证')) : '未验证') + '</span>' : (ve.skipEngine ? '<span style="font-size:12px;color:var(--muted)">已跳过引擎</span>' : '<span style="font-size:12px;color:var(--muted)">未选引擎</span>'));
 
     ctrl.innerHTML = ''
       + '<div style="max-width:960px;margin:0 auto">'

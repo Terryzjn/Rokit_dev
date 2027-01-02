@@ -526,4 +526,30 @@ describe('ROKIT online AI voice availability repair · backend and metadata', fu
     expect(main).not.toMatch(/aiCredentialService\.(adoptLegacy|secretInput)\(/);
     expect(main).not.toContain('openai-gpt');
   });
+
+  it('M: provider status exposes top-level verification without overstating readiness', async function () {
+    ctx = setup();
+    await ctx.env.service.initialize();
+    await ctx.tts.saveProvider('minimax-native-cn', { config: configFor('minimax-native-cn') });
+
+    const noKey = await ctx.tts.getProviderStatus('minimax-native-cn');
+    expect(noKey.ready).toBe(false);
+    expect(noKey.verification).toBe('unverified');
+
+    const created = await createCredFor(ctx.env, 'minimax-native-cn');
+    expect(created.ok, JSON.stringify(created)).toBe(true);
+    const unverified = await ctx.tts.getProviderStatus('minimax-native-cn');
+    expect(unverified.ready).toBe(true);
+    expect(unverified.verification).toBe('unverified');
+
+    const rec = ctx.env.service.recordVerification({
+      credentialId: created.credentialId,
+      capabilityId: CAP_BY_PROVIDER['minimax-native-cn'],
+      result: 'passed'
+    });
+    expect(rec.ok, JSON.stringify(rec)).toBe(true);
+    const verified = await ctx.tts.getProviderStatus('minimax-native-cn');
+    expect(verified.ready).toBe(true);
+    expect(verified.verification).toBe('verified');
+  });
 });
