@@ -12,7 +12,7 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const { Store, onPubsChanged } = require('./store');
-const { chatComplete } = require('./llm');
+const { chatComplete, chatCompleteDetailed, setAiCredentialService } = require('./llm');
 const { adapters } = require('./publishers');
 const wechat = require('./wechat');
 const oauth = require('./oauth');
@@ -24,6 +24,8 @@ const youtubePublisher = require('./youtube-publisher');
 
 // v1.5 新增模块
 const secrets = require('./secrets');
+// v1.25（ROKIT-LEGACY-TTS-CLEANUP-001）：旧版独立在线 TTS 配置遗留清理
+const legacyTtsCleanup = require('./legacy-tts-cleanup');
 const queue = require('./queue');
 const collector = require('./feedback-collector');
 const analyzer = require('./feedback-analyzer');
@@ -72,6 +74,7 @@ const tagStats = require('./tag-stats');
 const { registerStage7Ipc } = require('./stage7-ipc');
 const { registerSecretsIpc } = require('./secrets-ipc');
 const { registerSettingsIpc } = require('./settings-ipc');
+const { registerLlmConfigIpc } = require('./llm-config-ipc');
 const recorder = require('./recorder');
 const video = require('./video');
 const pubex = require('./publisher-extensions');
@@ -255,6 +258,158 @@ function _attachWorkVideoDiagForwarder(win) {
 
 let store = null;
 let mainWindow = null;
+
+// ---------- Phase 1 AI Capability Registry / Credential Reference（主进程单例）----------
+// OpenAI（openai <-> OpenAI GPT 在线语音）与 Gemini（google-ai-studio <-> google-gemini）试点。
+// 只持有非敏感元数据与稳定 credentialRef；密钥仅由 OS 凭据管理器保存。
+const { createAiCredentialService } = require('./ai/service');
+const { readLegacyVoiceStatusFromStore } = require('./ai/resolver');
+let aiCredentialService = null;
+let onlineTtsServiceAccessor = null;
+let onlineVoicePendingReplaceRecovery = null;
+let voiceLegacyCredentialStore = null;
+
+function readAiCredentialRefsKv() {
+  try {
+    if (!store || typeof store.getSettingKv !== 'function') return {};
+    const raw = store.getSettingKv('aiCredentialRefs');
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    // Preserve every persisted entry verbatim (including malformed ones) so
+    // later writes do not silently drop explicit references and cause legacy fallback.
+    const out = {};
+    Object.keys(parsed).forEach(function (k) { out[k] = parsed[k]; });
+    return out;
+  } catch (_e) { return null; }
+}
+
+function writeAiCredentialRef(providerId, ref, opts) {
+  const o = opts && typeof opts === 'object' ? opts : {};
+  try {
+    const pid = String(providerId || '');
+    if (!pid) return { ok: false, reasonCode: 'invalid_provider', errorCode: 'invalid_provider' };
+    const refs = readAiCredentialRefsKv();
+    // Corrupt/unreadable KV is left untouched so reads stay fail-closed.
+    if (refs === null) return { ok: false, reasonCode: 'credential_ref_store_unreadable', errorCode: 'credential_ref_store_unreadable' };
+    if (ref === null || ref === undefined) {
+      delete refs[pid];
+    } else {
+      if (Object.prototype.hasOwnProperty.call(refs, pid) && o.mirrorConfirm !== true) {
+        const prev = refs[pid];
+        const prevId = prev && typeof prev === 'object' && !Array.isArray(prev) ? prev.credentialId : prev;
+        const prevIssuer = prev && typeof prev === 'object' && !Array.isArray(prev) ? prev.issuer : undefined;
+        const nextId = ref && typeof ref === 'object' && !Array.isArray(ref) ? ref.credentialId : ref;
+        const nextIssuer = ref && typeof ref === 'object' && !Array.isArray(ref) ? ref.issuer : undefined;
+        if (prevId !== nextId || prevIssuer !== nextIssuer) {
+          return { ok: false, reasonCode: 'credential_ref_mirror_mismatch', errorCode: 'credential_ref_mirror_mismatch' };
+        }
+      }
+      if (ref && typeof ref === 'object' && !Array.isArray(ref)) {
+        // Persist even malformed/blank explicit objects unchanged; never normalize
+        // them into an absent binding that would fall back to legacy credentials.
+        refs[pid] = ref;
+      } else {
+        refs[pid] = ref;
+      }
+    }
+    if (!store || typeof store.upsertSettingKv !== 'function') {
+      return { ok: false, reasonCode: 'credential_ref_store_unavailable', errorCode: 'credential_ref_store_unavailable' };
+    }
+    if (Object.keys(refs).length) store.upsertSettingKv('aiCredentialRefs', JSON.stringify(refs));
+    else if (typeof store.deleteSettingKv === 'function') store.deleteSettingKv('aiCredentialRefs');
+    else store.upsertSettingKv('aiCredentialRefs', '{}');
+    return { ok: true };
+  } catch (_e) {
+    return { ok: false, reasonCode: 'credential_ref_mirror_failed', errorCode: 'credential_ref_mirror_failed' };
+  }
+}
+
+function applyAiCredentialRefChange(change) {
+  if (!change || typeof change !== 'object') {
+    return { ok: false, reasonCode: 'invalid_change', errorCode: 'invalid_change' };
+  }
+  const surface = String(change.surface || '');
+  const capabilityId = String(change.capabilityId || '');
+  const providerId = String(change.providerId || '');
+  const mirrorConfirm = change.mirrorConfirm === true;
+  const raw = change.credentialRef;
+  const isUnbind = raw === null || raw === undefined;
+  let ref = null;
+  if (!isUnbind) {
+    ref = (raw && typeof raw === 'object' && !Array.isArray(raw))
+      ? { credentialId: raw.credentialId, issuer: raw.issuer }
+      : raw;
+  }
+  if (surface === 'voice-online' || capabilityId.indexOf('tts:') === 0) {
+    try {
+      const svc = typeof onlineTtsServiceAccessor === 'function' ? onlineTtsServiceAccessor() : null;
+      if (!svc || typeof svc.setCredentialRef !== 'function') {
+        return { ok: false, reasonCode: 'online_tts_unavailable', errorCode: 'online_tts_unavailable' };
+      }
+      return svc.setCredentialRef(providerId, ref, { mirrorConfirm: mirrorConfirm });
+    } catch (_e) {
+      return { ok: false, reasonCode: 'credential_ref_mirror_failed', errorCode: 'credential_ref_mirror_failed' };
+    }
+  }
+  if (surface === 'llm' || capabilityId.indexOf('llm:') === 0) {
+    return writeAiCredentialRef(providerId, ref, { mirrorConfirm: mirrorConfirm });
+  }
+  return { ok: true };
+}
+
+// Non-sensitive startup reconciliation: if the credential registry already has
+// a voice-online binding, mirror its stable credentialRef into the voice config.
+// Reads only persisted config metadata; never touches OS credentials, never
+// auto-migrates legacy slots and never overrides a malformed explicit ref.
+async function reconcileVoiceAiCredentialRefs() {
+  try {
+    const svc = typeof onlineTtsServiceAccessor === 'function' ? onlineTtsServiceAccessor() : null;
+    if (!svc || typeof svc.getStoredCredentialRef !== 'function' || typeof svc.setCredentialRef !== 'function') {
+      return { ok: false, reasonCode: 'online_tts_unavailable' };
+    }
+    if (!aiCredentialService || !aiCredentialService.available ||
+        !aiCredentialService.registry || typeof aiCredentialService.registry.getBinding !== 'function') {
+      return { ok: false, reasonCode: 'ai_credential_unavailable' };
+    }
+    const caps = typeof aiCredentialService.listCapabilities === 'function'
+      ? aiCredentialService.listCapabilities({ surface: 'voice-online', pilot: true })
+      : [];
+    let updated = 0;
+    let mismatches = 0;
+    const mismatchProviders = [];
+    for (let i = 0; i < caps.length; i++) {
+      const cap = caps[i];
+      const providerId = cap && cap.providerId;
+      if (!providerId) continue;
+      const binding = aiCredentialService.registry.getBinding(cap.consumerId, cap.capabilityId);
+      if (!binding || !binding.credentialRef) continue;
+      const credId = binding.credentialRef.credentialId;
+      const issuer = binding.credentialRef.issuer;
+      if (typeof credId !== 'string' || !credId || typeof issuer !== 'string' || !issuer) continue;
+      const stored = svc.getStoredCredentialRef(providerId);
+      if (!stored || !stored.ok) continue;
+      if (stored.credentialRefInvalid) continue;
+      const cur = stored.credentialRef;
+      const state = stored.credentialRefState || (cur ? 'valid' : 'absent');
+      // Never overwrite an explicit user clear or a deliberately different
+      // config mirror; surface mismatches as non-sensitive counters only.
+      if (state === 'cleared' || state === 'invalid') continue;
+      if (cur && cur.credentialId === credId && cur.issuer === issuer) continue;
+      if (cur) {
+        mismatches++;
+        if (mismatchProviders.length < 20) mismatchProviders.push(providerId);
+        continue;
+      }
+      // Only fill a missing config mirror from a valid Registry binding.
+      const applied = svc.setCredentialRef(providerId, { credentialId: credId, issuer: issuer });
+      if (applied && applied.ok) updated++;
+    }
+    return { ok: true, updated: updated, mismatches: mismatches, mismatchProviders: mismatchProviders };
+  } catch (_e) {
+    return { ok: false, reasonCode: 'reconcile_failed' };
+  }
+}
 // ★ S3-C2：启动中止标记。
 //   JSON 数据无法恢复时（json-recovery 失败）必须**中止启动**、不创建主窗口。
 //   该标记置位后：
@@ -264,6 +419,15 @@ let mainWindow = null;
 //   ★ 用 app.exit()（**不是** app.quit()）：app.quit() 会触发 before-quit →
 //     cleanupAiVoiceFiles() → 误删语音文件（与单实例锁同款理由，见下方注释）。
 let bootAborted = false;
+// Repair 006 / R7：启动恢复统一门闩。
+//   pending：正在执行启动恢复（AI 凭据 / Coordinator / replaceRecovery），拒绝建窗；
+//   ready：恢复完成，允许建窗并刷新挂起请求；
+//   failed：恢复失败，保持 fail-closed，不得无条件放行建窗。
+let startupRecoveryGate = 'pending';
+let startupRecoveryPendingRequest = false;
+// Repair 007 / ISS-005：可重试 pending（degraded）状态与诊断；硬 failed 仍保持 fail-closed。
+let startupRecoveryDegraded = false;
+let startupRecoveryDiagnostic = null;
 // v1.27（批次 1c · Electron 单实例锁）：主窗口聚焦状态
 //   pendingMainWindowFocus：第二实例通知早于主窗口就绪时的待聚焦标记（最多消费一次）
 //   mainWindowCreating：createWindow() 执行期间为 true（窗口对象已建但尚未完成既有初始化）
@@ -409,6 +573,15 @@ function createWindow() {
     const _abortErr = new Error('启动已中止：本地数据无法恢复，已拒绝创建主窗口');
     _abortErr.code = 'BOOT_ABORTED';
     throw _abortErr;
+  }
+  // ★ Repair 007 / ISS-009：启动恢复门闩二次守卫。直调 createWindow() 同样必须受门闩约束：
+  //   ready / degraded 允许建窗；pending / failed 拒绝并抛出明确错误。
+  //   用 typeof 读取：createWindow() 会被仓库测试从源码切出后在无门闩变量的 vm 沙箱中执行。
+  if (typeof startupRecoveryGate !== 'undefined' &&
+      startupRecoveryGate !== 'ready' && startupRecoveryGate !== 'degraded') {
+    const _gateErr = new Error('启动恢复未完成：已拒绝创建主窗口（' + String(startupRecoveryGate) + '）');
+    _gateErr.code = 'STARTUP_RECOVERY_GATE_BLOCKED';
+    throw _gateErr;
   }
   // v1.27（批次 1c）：标记主窗口正在创建 —— 期间到达的第二实例通知只挂起聚焦标记，
   // 不会重复创建窗口、不会重复注册 IPC、不会重复初始化 Store / scheduler。
@@ -584,6 +757,16 @@ function ensureMainWindow(source) {
     try { logger.warn('[' + (source || 'main-window') + '] 主窗口未创建：启动已中止（存储不可用）'); } catch (_e) {}
     return false;
   }
+  // ★ Repair 006（R7）：启动恢复完成前（pending）或恢复失败（failed）拒绝建窗；
+  //   second-instance / activate 触发的请求挂起，待恢复 ready 后统一刷新。
+  //   同样用 typeof 读取，保持 ensureMainWindow 在测试沙箱中可独立执行。
+  if (typeof startupRecoveryGate !== 'undefined' && startupRecoveryGate !== 'ready' && startupRecoveryGate !== 'degraded') {
+    if (typeof startupRecoveryPendingRequest !== 'undefined') startupRecoveryPendingRequest = true;
+    try {
+      logger.warn('[' + (source || 'main-window') + '] 主窗口未创建：启动恢复未完成（' + String(startupRecoveryGate) + '）');
+    } catch (_e) {}
+    return false;
+  }
   if (mainWindowCreating) {
     try { requestMainWindowFocus(); } catch (_e) {}
     return false;
@@ -685,7 +868,13 @@ function attachWindowControls(win) {
 // ---------- IPC ----------
 registerSettingsIpc(ipcMain, {
   getStore: function () { return store; },
-  chatComplete: chatComplete
+  chatComplete: chatComplete,
+  chatCompleteDetailed: chatCompleteDetailed
+});
+
+registerLlmConfigIpc(ipcMain, {
+  secrets: secrets,
+  getStore: function () { return store; }
 });
 
 // ---------- 作品增删改查 ----------
@@ -1871,7 +2060,16 @@ ipcMain.handle('channels:health', async (_e, channels) => {
 // ---------- 凭据 ----------
 registerSecretsIpc(ipcMain, {
   secrets: secrets,
-  getStore: function () { return store; }
+  getStore: function () { return store; },
+  // Late-bound: aiCredentialService is created later during startup. Sharing
+  // its Legacy Lock Manager serializes llm-api-key mutations against explicit
+  // legacy migration without changing the AI provider call chain.
+  acquireLegacyLock: function (key, opts) {
+    if (!aiCredentialService || typeof aiCredentialService.acquireLegacyLock !== 'function') {
+      return Promise.resolve({ ok: false, reasonCode: 'legacy_lock_unavailable' });
+    }
+    return aiCredentialService.acquireLegacyLock(key, opts);
+  }
 });
 
 // v1.21：secrets:set-github-pat / secrets:clear-github-pat /
@@ -1881,115 +2079,8 @@ registerSecretsIpc(ipcMain, {
 //   hasGithubPat / hasYoutubeApiKey 字段随之移除（前者依赖已被清理的 PAT 槽位，
 //   后者依赖已删除的 Data API Key 输入框）—— GitHub 状态请改用 oauth:status('github')。
 
-// ---------- v1.21：线上语音引擎凭据（OpenAI TTS / ElevenLabs TTS） ----------
-// 约定：
-//   - 明文密钥只写 OS 凭据管理器（keytar），不进 SQLite、不进配置文件、不进日志。
-//   - 渲染层只能读到 hasXxx 布尔值，**读不到**明文。
-//   - clear 后 keytar 槽位被删除，voice-engine.js 下次读到的就是空串。
-function _onlineTtsKeyTarget(provider) {
-  const p = String(provider || '').trim();
-  if (p === 'openai-tts') return { set: secrets.setOpenaiTtsKey, clear: secrets.clearOpenaiTtsKey, get: secrets.getOpenaiTtsKey };
-  if (p === 'elevenlabs-tts') return { set: secrets.setElevenlabsTtsKey, clear: secrets.clearElevenlabsTtsKey, get: secrets.getElevenlabsTtsKey };
-  return null;
-}
-
-ipcMain.handle('secrets:online-tts-key', async (_e, payload) => {
-  const t = _onlineTtsKeyTarget(payload && payload.provider);
-  if (!t) return { ok: false, error: 'unknown-provider' };
-  try {
-    const value = await t.get();
-    return { ok: true, provider: payload.provider, hasKey: !!value };
-  } catch (err) {
-    // 只回错误类型，**不**回任何 key 内容
-    return { ok: false, error: 'key-read-failed', detail: String((err && err.message) || err) };
-  }
-});
-
-ipcMain.handle('secrets:set-online-tts-key', async (_e, payload) => {
-  const t = _onlineTtsKeyTarget(payload && payload.provider);
-  if (!t) return { ok: false, error: 'unknown-provider' };
-  const value = String((payload && payload.value) || '').trim();
-  if (!value) return { ok: false, error: 'empty-key' };
-  try {
-    // persisted=false 表示 keytar 不可用、只落在进程内存里（重启即失效），
-    // 必须如实回报给渲染层，不能显示成"已安全保存"。
-    const persisted = await t.set(value);
-    return { ok: true, persisted: !!persisted };
-  } catch (err) {
-    return { ok: false, error: 'key-save-failed', detail: String((err && err.message) || err) };
-  }
-});
-
-ipcMain.handle('secrets:clear-online-tts-key', async (_e, payload) => {
-  const t = _onlineTtsKeyTarget(payload && payload.provider);
-  if (!t) return { ok: false, error: 'unknown-provider' };
-  await t.clear();
-  return { ok: true };
-});
-
-// ---------- v1.21：线上语音引擎的非敏感参数（Base URL / 模型 / 音色） ----------
-// 这些值不是凭据，允许明文存 settings_kv；API Key 永远不进这条路径。
-// 单独抽一个模块的原因：voice-engine.js 是纯函数模块，不该直接依赖 store。
-function _onlineTtsConfigLoad(provider) {
-  const p = String(provider || '').trim();
-  if (p !== 'openai-tts' && p !== 'elevenlabs-tts') return null;
-  let raw = null;
-  try { raw = store.getSettingKv('onlineTtsConfig.' + p); } catch (_e) {}
-  let cfg = {};
-  if (raw) { try { cfg = JSON.parse(raw) || {}; } catch (_e) { cfg = {}; } }
-  const d = voiceEngine.getEngineDefaults(p) || {};
-  const base = d.baseUrl || '';
-  return {
-    ok: true,
-    provider: p,
-    baseUrl: String(cfg.baseUrl || base),
-    isDefaultBaseUrl: !cfg.baseUrl || String(cfg.baseUrl) === base,
-    // 各引擎字段命名不同，原样透传给对应适配器
-    model: String(cfg.model || ''),
-    voice: String(cfg.voice || ''),
-    voiceId: String(cfg.voiceId || ''),
-    modelId: String(cfg.modelId || ''),
-    outputFormat: String(cfg.outputFormat || '')
-  };
-}
-
-function _onlineTtsConfigSave(provider, incoming) {
-  const cur = _onlineTtsConfigLoad(provider);
-  if (!cur) return { ok: false, error: 'unknown-provider' };
-  const p = String(provider);
-  const inc = incoming || {};
-  const next = {
-    baseUrl: String(inc.baseUrl != null ? inc.baseUrl : cur.baseUrl).trim(),
-    model: String(inc.model != null ? inc.model : cur.model).trim(),
-    voice: String(inc.voice != null ? inc.voice : cur.voice).trim(),
-    voiceId: String(inc.voiceId != null ? inc.voiceId : cur.voiceId).trim(),
-    modelId: String(inc.modelId != null ? inc.modelId : cur.modelId).trim(),
-    outputFormat: String(inc.outputFormat != null ? inc.outputFormat : cur.outputFormat).trim()
-  };
-  if (next.baseUrl && !/^https?:\/\//i.test(next.baseUrl)) {
-    return { ok: false, error: 'invalid-baseUrl:服务地址必须以 http:// 或 https:// 开头' };
-  }
-  try { store.upsertSettingKv('onlineTtsConfig.' + p, JSON.stringify(next)); }
-  catch (e) { return { ok: false, error: 'config-save-failed', detail: String((e && e.message) || e) }; }
-  return Object.assign({ ok: true, persisted: true }, _onlineTtsConfigLoad(p));
-}
-
-ipcMain.handle('online-tts:config', function (_e, payload) {
-  const r = _onlineTtsConfigLoad(payload && payload.provider);
-  if (!r) return { ok: false, error: 'unknown-provider' };
-  return r;
-});
-
-ipcMain.handle('online-tts:save-config', function (_e, payload) {
-  return _onlineTtsConfigSave((payload && payload.provider), (payload && payload.config) || {});
-});
-
-ipcMain.handle('online-tts:clear-config', function (_e, payload) {
-  const p = String((payload && payload.provider) || '');
-  if (p !== 'openai-tts' && p !== 'elevenlabs-tts') return { ok: false, error: 'unknown-provider' };
-  try { store.upsertSettingKv('onlineTtsConfig.' + p, null); } catch (_e) {}
-  return _onlineTtsConfigLoad(p);
-});
+// v1.25（ROKIT-LEGACY-TTS-CLEANUP-001）：旧版独立在线 TTS（OpenAI TTS / ElevenLabs TTS）
+//   的凭据 IPC、配置读写 IPC 已全部移除；遗留数据由启动清理处理（见 legacy-tts-cleanup.js）。
 
 const WECHAT_SECRET_KEYS = {
   appId: 'wechat-app-id',
@@ -7521,7 +7612,1210 @@ app.whenReady().then(() => {
   // v1.20.6：挂载 voice-engine:* IPC（listEngines / probe / testGenerate / getDefaults）
   try {
     if (typeof voiceEngine !== 'undefined' && voiceEngine && !global.__voiceEngineIpcAttached) {
-      const { ipcMain: _ipc } = require('electron');
+      var _ipc = require('electron').ipcMain;
+      // Phase 1：旧 XTTS 生成入口经 LegacyVoiceBridge → LocalXttsProvider → voice-engine.js，
+      // 返回结构、错误语义与 25MB 限制保持与旧实现一致。
+      const legacyVoiceBridge = require('./voice/workflows/legacy-bridge').createLegacyVoiceBridge({ voiceEngine: voiceEngine });
+      // Phase 2B：在线语音服务（Qwen TTS）。配置文件仅保存非敏感参数与凭据绑定；
+      //   API Key 仅经 credentials.js 存于主进程凭据后端，不返回 renderer、不写入日志。
+      var _onlineTtsService = null;
+      function _getOnlineTtsService() {
+        if (_onlineTtsService) return _onlineTtsService;
+        // Late-bound wrapper: the AI credential service is initialized after
+        // this accessor is created, so resolve the current instance per call
+        // instead of capturing a possibly-null value at construction.
+        var aiCredentialsBridge = {
+          get available() { return !!(aiCredentialService && aiCredentialService.available); },
+          consumerStatus: function (input, context) {
+            if (!aiCredentialService || typeof aiCredentialService.consumerStatus !== 'function') {
+              return { ok: false, blocking: true, reasonCode: 'credential_service_unavailable', dimensions: null };
+            }
+            return aiCredentialService.consumerStatus(input, context);
+          },
+          preview: function (input) {
+            if (!aiCredentialService || typeof aiCredentialService.preview !== 'function') {
+              return { ok: false, reasonCode: 'credential_service_unavailable' };
+            }
+            return aiCredentialService.preview(input);
+          },
+          resolveForUse: function (input) {
+            if (!aiCredentialService || typeof aiCredentialService.resolveForUse !== 'function') {
+              return Promise.resolve({ ok: false, reasonCode: 'credential_service_unavailable' });
+            }
+            return aiCredentialService.resolveForUse(input);
+          },
+          acquireLegacyLock: function (key, opts) {
+            if (!aiCredentialService || typeof aiCredentialService.acquireLegacyLock !== 'function') {
+              return Promise.resolve({ ok: false, reasonCode: 'legacy_lock_unavailable' });
+            }
+            return aiCredentialService.acquireLegacyLock(key, opts);
+          },
+          legacyAudit: function (event) {
+            try {
+              if (aiCredentialService && typeof aiCredentialService.legacyAudit === 'function') {
+                aiCredentialService.legacyAudit(event);
+              }
+            } catch (_e) { /* audit must not break credential handling */ }
+          }
+        };
+        _onlineTtsService = require('./voice/online-tts-service').createOnlineTtsService({
+          userDataDir: app.getPath('userData'),
+          aiCredentials: aiCredentialsBridge
+        });
+        return _onlineTtsService;
+      }
+      onlineTtsServiceAccessor = _getOnlineTtsService;
+      // P2-3（N-3）：主进程在线语音凭据操作状态管理器（唯一权威）。
+      //   · 仅持久化非敏感操作元数据（settings_kv: voiceOnlineOperations），绝不含密钥明文；
+      //   · 凭据创建仍走 AI Credential Registry / Coordinator / Resolver / Lease / pending-match；
+      //   · 不建立第二套 Registry，不绕过 revoke/delete 安全门禁。
+      var _onlineVoiceOpManager = null;
+      function _readVoiceOnlineOpsRaw() {
+        try {
+          if (!store || typeof store.getSettingKv !== 'function') return null;
+          var raw = store.getSettingKv('voiceOnlineOperations');
+          if (!raw) return null;
+          return JSON.parse(raw);
+        } catch (_e) { return null; }
+      }
+      function _getOnlineVoiceOpManager() {
+        if (_onlineVoiceOpManager) return _onlineVoiceOpManager;
+        var opMod = require('./voice/online-voice-operation');
+        var opStoreMod = require('./voice/online-voice-operation-storage');
+        var catalog = require('./ai/capability-catalog');
+        var crypto = require('crypto');
+        _onlineVoiceOpManager = opMod.createOnlineVoiceOperationManager({
+          // Repair 005 / P0-3：共享存储适配器提供原子操作级 CAS（SQLite 事务内校验 revision）。
+          storage: opStoreMod.createOnlineVoiceOperationStorage({ getStore: function () { return store; } }),
+          getRegistry: function () { return aiCredentialService && aiCredentialService.registry ? aiCredentialService.registry : null; },
+          getService: function () { return aiCredentialService || null; },
+          getCapability: function (capId) { return catalog.getCapability(capId); },
+          getProviderInfo: function (pid) {
+            // B-04/B-05：从真实能力目录 / Provider 描述符推导（含 legacy-compat 信息）。
+            try {
+              var svc = _getOnlineTtsService();
+              if (svc && typeof svc.getProviderCapabilityInfo === 'function') {
+                return svc.getProviderCapabilityInfo(pid);
+              }
+            } catch (_e) {}
+            return null;
+          },
+          newId: function (prefix) { return String(prefix || 'id_') + crypto.randomBytes(12).toString('hex'); }
+        });
+        return _onlineVoiceOpManager;
+      }
+      // Repair 005 / P0-2：启动恢复扫描接入真实应用启动生命周期（app.whenReady 内 AI 凭据初始化后调用）。
+      onlineVoicePendingReplaceRecovery = function () {
+        try {
+          var mgr = _getOnlineVoiceOpManager();
+          if (!mgr || typeof mgr.recoverPendingReplacements !== 'function') {
+            return Promise.resolve({ ok: false, reasonCode: 'recover_scan_unavailable', errorCode: 'recover_scan_unavailable', retryable: true, readFailed: true, scanned: 0, recovered: 0, pending: 0, results: [] });
+          }
+          return Promise.resolve(mgr.recoverPendingReplacements()).then(function (res) {
+            try {
+              logger.info('[online-voice] pending replace recoveries scanned', {
+                ok: !!(res && res.ok),
+                scanned: (res && res.scanned) || 0,
+                recovered: (res && res.recovered) || 0,
+                pending: (res && res.pending) || 0,
+                failed: (res && res.failed) || 0
+              });
+            } catch (_e) {}
+            return res;
+          }, function (e) {
+            try { logger.warn('[online-voice] pending replace recovery failed', { error: String((e && e.message) || e) }); } catch (_e) {}
+            return { ok: false, reasonCode: 'recover_scan_failed', errorCode: 'recover_scan_failed', retryable: true, readFailed: true, scanned: 0, recovered: 0, pending: 0, results: [] };
+          });
+        } catch (e) {
+          try { logger.warn('[online-voice] pending replace recovery unavailable', { error: String((e && e.message) || e) }); } catch (_e) {}
+          return Promise.resolve({ ok: false, reasonCode: 'recover_scan_failed', errorCode: 'recover_scan_failed', retryable: true, readFailed: true, scanned: 0, recovered: 0, pending: 0, results: [] });
+        }
+      };
+      var _ONLINE_SAVE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+      // Repair 009 / N-A：所有 voice-online:* IPC 入口统一校验可信发送方与主进程启动门禁。
+      //   · 门禁唯一可信来源是主进程 startupRecoveryGate，绝不采信 Renderer 声明；
+      //   · ready 全部放行；degraded 仅放行只读通道与原设计明确授权的安全恢复通道；
+      //   · failed / pending / 非法或缺失 gate 一律拒绝；guard 异常一律 fail-closed；
+      //   · 诊断与显式批量重试通道由启动恢复控制器自行校验可信发送方与 gate（保持其语义）。
+      var _onlineRawIpc = _ipc;
+      var _onlineIpcReadChannels = {
+        'voice-online:list': true,
+        'voice-online:qwen-status': true,
+        'voice-online:qwen-config': true,
+        'voice-online:minimax-status': true,
+        'voice-online:minimax-config': true,
+        'voice-online:provider-status': true,
+        'voice-online:provider-config': true,
+        'voice-online:voices-list': true,
+        'voice-online:credential-get': true,
+        'voice-online:credential-list': true
+      };
+      var _onlineIpcRecoveryChannels = {
+        'voice-online:credential-recover-replace': true,
+        'voice-online:credential-reconcile': true
+      };
+      var _onlineIpcExemptChannels = {
+        'voice-online:startup-recovery-diagnostic': true,
+        'voice-online:credential-recover-pending': true
+      };
+      function _onlineTrustedIpcSender(event) {
+        try {
+          return !!(event && event.sender && mainWindow && !mainWindow.isDestroyed() &&
+            event.sender === mainWindow.webContents);
+        } catch (_e) { return false; }
+      }
+      function _onlineStartupGateValue() {
+        try {
+          if (typeof startupRecoveryGate === 'undefined') return 'invalid';
+          var g = startupRecoveryGate;
+          if (g === 'ready' || g === 'degraded' || g === 'failed' || g === 'pending') return g;
+          return 'invalid';
+        } catch (_e) { return 'invalid'; }
+      }
+      function _onlineIpcChannelCategory(channel) {
+        if (_onlineIpcReadChannels[channel]) return 'read';
+        if (_onlineIpcRecoveryChannels[channel]) return 'recovery';
+        return 'write';
+      }
+      function _onlineStartupGateDecision(channel) {
+        var gate = _onlineStartupGateValue();
+        var cat = _onlineIpcChannelCategory(channel);
+        if (gate === 'ready') return { ok: true };
+        if (gate === 'degraded') {
+          if (cat === 'read' || cat === 'recovery') return { ok: true };
+          return { ok: false, reasonCode: 'startup_recovery_degraded', errorCode: 'startup_recovery_degraded' };
+        }
+        if (gate === 'failed') return { ok: false, reasonCode: 'startup_recovery_failed', errorCode: 'startup_recovery_failed' };
+        if (gate === 'pending') return { ok: false, reasonCode: 'startup_recovery_pending', errorCode: 'startup_recovery_pending' };
+        return { ok: false, reasonCode: 'startup_recovery_gate_invalid', errorCode: 'startup_recovery_gate_invalid' };
+      }
+      function _onlineIpcGuard(event, channel) {
+        try {
+          if (!_onlineTrustedIpcSender(event)) {
+            return { ok: false, reasonCode: 'unauthorized_sender', errorCode: 'unauthorized_sender', rejected: true };
+          }
+          var d = _onlineStartupGateDecision(channel);
+          if (d && d.ok === true) return { ok: true };
+          var code = (d && (d.reasonCode || d.errorCode)) || 'startup_recovery_gate_invalid';
+          return { ok: false, reasonCode: code, errorCode: code, rejected: true };
+        } catch (_e) {
+          return { ok: false, reasonCode: 'startup_recovery_gate_invalid', errorCode: 'startup_recovery_gate_invalid', rejected: true };
+        }
+      }
+      _ipc = {
+        handle: function (name, fn) {
+          try {
+            if (typeof name !== 'string' || name.indexOf('voice-online:') !== 0 || _onlineIpcExemptChannels[name]) {
+              return _onlineRawIpc.handle(name, fn);
+            }
+            return _onlineRawIpc.handle(name, function (event, payload) {
+              var guard = _onlineIpcGuard(event, name);
+              if (!guard || guard.ok !== true) return guard;
+              return fn.apply(this, arguments);
+            });
+          } catch (_e) {
+            // 包装/注册失败必须 fail-closed：不得裸放行。
+            try {
+              return _onlineRawIpc.handle(name, function () {
+                return { ok: false, reasonCode: 'startup_recovery_gate_invalid', errorCode: 'startup_recovery_gate_invalid', rejected: true };
+              });
+            } catch (__e) { return undefined; }
+          }
+        }
+      };
+      // A-07：同一 operationId 的保存流程（validate → callSave → markSaved/markFailed）串行化；
+      //   不同 operationId 互不阻塞；异常/reject 也必须释放锁。
+      var _onlineSaveLocks = new Map();
+      function _onlineSaveOperationKey(payload) {
+        if (!_onlinePlainObj(payload)) return '';
+        var raw = payload.operationId;
+        if (typeof raw !== 'string') return '';
+        var key = raw.trim();
+        return (key && _ONLINE_SAVE_ID_RE.test(key)) ? key : '';
+      }
+      function _runWithOnlineSaveLock(key, task) {
+        if (!key) return Promise.resolve().then(function () { return task(); });
+        // Repair 004 / P0-3：优先使用主进程 operation 管理器提供的统一 operation 级锁，
+        // 让保存（validate→callSave→markSaved/markFailed）与 terminate/replace/create/
+        // 恢复共享同一串行序列；manager 不可用（旧测试替身）时退回本地锁。
+        var mgr = null;
+        try { mgr = _getOnlineVoiceOpManager(); } catch (_e) { mgr = null; }
+        if (mgr && typeof mgr.runWithOperationLock === 'function') {
+          return mgr.runWithOperationLock(key, task);
+        }
+        var prev = _onlineSaveLocks.get(key) || Promise.resolve();
+        var release = null;
+        var gate = new Promise(function (resolve) { release = resolve; });
+        var tail = prev.then(function () { return gate; }, function () { return gate; });
+        _onlineSaveLocks.set(key, tail);
+        var run = prev.then(function () { return task(); }, function () { return task(); });
+        return run.then(function (value) {
+          try { release(); } catch (_e) {}
+          if (_onlineSaveLocks.get(key) === tail) _onlineSaveLocks.delete(key);
+          return value;
+        }, function (err) {
+          try { release(); } catch (_e) {}
+          if (_onlineSaveLocks.get(key) === tail) _onlineSaveLocks.delete(key);
+          throw err;
+        });
+      }
+      var _ONLINE_SAVE_SCOPE_VAL_RE = /^[A-Za-z0-9._:/@-]{0,128}$/;
+      var _ONLINE_SAVE_REASON_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+      function _onlinePlainObj(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
+      function _onlineSafeReason(reason) {
+        var s = (typeof reason === 'string') ? reason.trim() : '';
+        return _ONLINE_SAVE_REASON_RE.test(s) ? s : 'credential_ref_invalid';
+      }
+      function _onlineSaveGateError(pid, reason, extra) {
+        var ex = _onlinePlainObj(extra) ? extra : {};
+        var reasonCode = _onlineSafeReason(reason);
+        var errorCode = (typeof ex.errorCode === 'string' && _ONLINE_SAVE_REASON_RE.test(ex.errorCode)) ? ex.errorCode : 'credential_ref_invalid';
+        var res = {
+          ok: false,
+          providerId: pid,
+          reasonCode: reasonCode,
+          errorCode: errorCode,
+          blocking: ex.blocking === false ? false : true
+        };
+        if (ex.scopeDetail && _onlinePlainObj(ex.scopeDetail)) res.scopeDetail = ex.scopeDetail;
+        if (ex.decisionRequired === true) {
+          res.decisionRequired = true;
+          res.allowedDecisions = Array.isArray(ex.allowedDecisions) ? ex.allowedDecisions.slice() : ['continue', 'replace', 'terminate'];
+        }
+        if (ex.operation) res.operation = ex.operation;
+        if (ex.legacyCompat === true) res.legacyCompat = true;
+        res.error = {
+          code: errorCode,
+          message: '在线语音保存被拒绝（' + reasonCode + '），未保存配置',
+          retryable: false,
+          providerId: pid,
+          providerCode: reasonCode
+        };
+        return { ok: false, result: res };
+      }
+      function _onlineSaveSchemaFail(pid, code) {
+        var c = _onlineSafeReason(code);
+        return {
+          ok: false,
+          result: {
+            ok: false,
+            providerId: pid,
+            reasonCode: c,
+            errorCode: c,
+            blocking: true,
+            error: {
+              code: c,
+              message: '在线语音保存请求格式无效（' + c + '）',
+              retryable: false,
+              providerId: pid,
+              providerCode: c
+            }
+          }
+        };
+      }
+      // B-06/B-08：保存 payload schema 校验与规范化；不信任 Renderer 自报 context/scope 推导。
+      function _validateOnlineSaveSchema(pid, payload) {
+        if (!_onlinePlainObj(payload)) return _onlineSaveSchemaFail(pid, 'invalid_request');
+        var p = Object.assign({}, payload);
+        delete p.context;
+        if (Object.prototype.hasOwnProperty.call(p, 'capabilityId') && p.capabilityId !== undefined && p.capabilityId !== null) {
+          if (typeof p.capabilityId !== 'string' || (p.capabilityId !== '' && !_ONLINE_SAVE_ID_RE.test(p.capabilityId))) {
+            return _onlineSaveSchemaFail(pid, 'invalid_capability_id');
+          }
+        }
+        if (Object.prototype.hasOwnProperty.call(p, 'operationId') && p.operationId !== undefined && p.operationId !== null) {
+          if (typeof p.operationId !== 'string' || (p.operationId !== '' && !_ONLINE_SAVE_ID_RE.test(p.operationId))) {
+            return _onlineSaveSchemaFail(pid, 'invalid_operation_id');
+          }
+        }
+        if (Object.prototype.hasOwnProperty.call(p, 'label') && p.label !== undefined && p.label !== null) {
+          if (typeof p.label !== 'string' || p.label.length > 200) return _onlineSaveSchemaFail(pid, 'invalid_label');
+        }
+        if (Object.prototype.hasOwnProperty.call(p, 'apiKey') && p.apiKey !== undefined && p.apiKey !== null) {
+          if (typeof p.apiKey !== 'string') return _onlineSaveSchemaFail(pid, 'invalid_api_key');
+        }
+        if (Object.prototype.hasOwnProperty.call(p, 'scope') && p.scope !== undefined && p.scope !== null) {
+          if (!_onlinePlainObj(p.scope)) return _onlineSaveSchemaFail(pid, 'invalid_scope');
+          var scKeys = Object.keys(p.scope);
+          for (var si = 0; si < scKeys.length; si++) {
+            var sk = scKeys[si];
+            if (sk !== 'accountType' && sk !== 'region' && sk !== 'workspaceId') {
+              return _onlineSaveSchemaFail(pid, 'invalid_scope');
+            }
+            if (typeof p.scope[sk] !== 'string' || !_ONLINE_SAVE_SCOPE_VAL_RE.test(p.scope[sk])) {
+              return _onlineSaveSchemaFail(pid, 'invalid_scope');
+            }
+          }
+        }
+        if (Object.prototype.hasOwnProperty.call(p, 'config') && p.config !== undefined && p.config !== null) {
+          if (!_onlinePlainObj(p.config)) return _onlineSaveSchemaFail(pid, 'invalid_config');
+          p.config = Object.assign({}, p.config);
+          // B-01：config.credentialRef 旁路必须规范化到顶层并删除，不能绕过保存门禁。
+          if (Object.prototype.hasOwnProperty.call(p.config, 'credentialRef')) {
+            if (!Object.prototype.hasOwnProperty.call(p, 'credentialRef')) p.credentialRef = p.config.credentialRef;
+            delete p.config.credentialRef;
+          }
+          if (Object.prototype.hasOwnProperty.call(p.config, 'context')) delete p.config.context;
+        }
+        if (Object.prototype.hasOwnProperty.call(p, 'credentialRef') && p.credentialRef !== undefined) {
+          var ref = p.credentialRef;
+          if (ref !== null) {
+            if (!_onlinePlainObj(ref)) return _onlineSaveSchemaFail(pid, 'invalid_credential_ref');
+            var rKeys = Object.keys(ref);
+            for (var ri = 0; ri < rKeys.length; ri++) {
+              var rk = rKeys[ri];
+              if (rk !== 'credentialId' && rk !== 'issuer') return _onlineSaveSchemaFail(pid, 'invalid_credential_ref');
+            }
+            if (typeof ref.credentialId !== 'string' || !_ONLINE_SAVE_ID_RE.test(ref.credentialId)) {
+              return _onlineSaveSchemaFail(pid, 'invalid_credential_ref');
+            }
+            if (ref.issuer !== undefined && ref.issuer !== null && (typeof ref.issuer !== 'string' || (ref.issuer !== '' && !_ONLINE_SAVE_ID_RE.test(ref.issuer)))) {
+              return _onlineSaveSchemaFail(pid, 'invalid_credential_ref');
+            }
+            p.credentialRef = (typeof ref.issuer === 'string' && ref.issuer)
+              ? { credentialId: ref.credentialId, issuer: ref.issuer }
+              : { credentialId: ref.credentialId };
+          }
+        }
+        return { ok: true, payload: p };
+      }
+      function _legacyCompatRegistry() {
+        try {
+          var svc = aiCredentialService;
+          if (!svc || !svc.registry) return null;
+          if (svc.registry.available === false) return null;
+          return svc.registry;
+        } catch (_e) { return null; }
+      }
+      // B-05：legacy-compat 独立凭据校验（不绕过 Legacy Lock、不冒充 Managed、不迁移旧凭据）。
+      function _validateLegacyCredentialRef(pid, ref, info, derived) {
+        if (!_onlinePlainObj(ref) || typeof ref.credentialId !== 'string' || !ref.credentialId) {
+          return { ok: false, reasonCode: 'credential_ref_missing' };
+        }
+        var reg = _legacyCompatRegistry();
+        if (!reg) return { ok: false, reasonCode: 'registry_unavailable' };
+        var cred = null;
+        try { cred = typeof reg.getCredential === 'function' ? reg.getCredential(ref.credentialId) : null; } catch (_e) { cred = null; }
+        if (!cred) return { ok: false, reasonCode: 'credential_not_found' };
+        if (cred.status !== 'active') {
+          return { ok: false, reasonCode: 'credential_' + _onlineSafeReason(String(cred.status || 'unavailable')) };
+        }
+        if (info.issuer && String(cred.issuer || '') !== String(info.issuer)) {
+          return { ok: false, reasonCode: 'issuer_mismatch' };
+        }
+        if (ref.issuer && String(ref.issuer) !== String(cred.issuer || '')) {
+          return { ok: false, reasonCode: 'issuer_mismatch' };
+        }
+        if (!info.authScheme || String(cred.authScheme || '') !== String(info.authScheme)) {
+          return { ok: false, reasonCode: 'auth_scheme_mismatch' };
+        }
+        var expectedProduct = String(info.apiProduct || '');
+        var legacyProducts = [];
+        if (Array.isArray(cred.apiProducts)) legacyProducts = legacyProducts.concat(cred.apiProducts.map(String));
+        if (Array.isArray(cred.productScope)) legacyProducts = legacyProducts.concat(cred.productScope.map(String));
+        if (_onlinePlainObj(cred.scope)) {
+          if (Array.isArray(cred.scope.apiProducts)) legacyProducts = legacyProducts.concat(cred.scope.apiProducts.map(String));
+          if (Array.isArray(cred.scope.productScope)) legacyProducts = legacyProducts.concat(cred.scope.productScope.map(String));
+        }
+        var productOk = !!(expectedProduct && (
+          (cred.apiProduct !== undefined && cred.apiProduct !== null && String(cred.apiProduct) === expectedProduct) ||
+          legacyProducts.indexOf(expectedProduct) >= 0
+        ));
+        if (!productOk) return { ok: false, reasonCode: 'api_product_mismatch' };
+        var expected = (derived && _onlinePlainObj(derived.scope)) ? derived.scope : { accountType: 'unknown', region: '', workspaceId: '' };
+        var allowedAcct = Array.isArray(info.allowedAccountTypes) ? info.allowedAccountTypes : [];
+        if (_onlinePlainObj(cred.scope)) {
+          var cAcct = typeof cred.scope.accountType === 'string' && cred.scope.accountType ? cred.scope.accountType : 'unknown';
+          if (allowedAcct.length && allowedAcct.indexOf(cAcct) < 0) {
+            return { ok: false, reasonCode: 'scope_mismatch', scopeDetail: { field: 'accountType' } };
+          }
+          if (cAcct !== 'unknown' && expected.accountType && expected.accountType !== 'unknown' && cAcct !== expected.accountType) {
+            return { ok: false, reasonCode: 'scope_mismatch', scopeDetail: { field: 'accountType' } };
+          }
+          if (typeof cred.scope.region === 'string' && cred.scope.region && expected.region && cred.scope.region !== expected.region) {
+            return { ok: false, reasonCode: 'scope_mismatch', scopeDetail: { field: 'region' } };
+          }
+          if (typeof cred.scope.workspaceId === 'string' && cred.scope.workspaceId &&
+              expected.workspaceId && cred.scope.workspaceId !== expected.workspaceId) {
+            return { ok: false, reasonCode: 'scope_mismatch', scopeDetail: { field: 'workspaceId' } };
+          }
+          if (typeof cred.scope.workspaceId === 'string' && cred.scope.workspaceId &&
+              info.requirements && info.requirements.workspaceRequired === true && !expected.workspaceId) {
+            return { ok: false, reasonCode: 'scope_mismatch', scopeDetail: { field: 'workspaceId' } };
+          }
+        }
+        if (cred.scopeFingerprint !== undefined && cred.scopeFingerprint !== null && String(cred.scopeFingerprint)) {
+          var computed = '';
+          try {
+            var scopeMod = require('./ai/registry');
+            var normFn = scopeMod && typeof scopeMod.normalizeScope === 'function' ? scopeMod.normalizeScope : null;
+            var fpFn = scopeMod && typeof scopeMod.computeScopeFingerprint === 'function' ? scopeMod.computeScopeFingerprint : null;
+            if (fpFn) {
+              var normed = normFn ? normFn(_onlinePlainObj(cred.scope) ? cred.scope : {}) : (_onlinePlainObj(cred.scope) ? cred.scope : {});
+              computed = fpFn(cred.issuer, normed, cred.authScheme || '');
+            }
+          } catch (_e) { computed = ''; }
+          if (computed && String(cred.scopeFingerprint) !== computed) {
+            return { ok: false, reasonCode: 'scope_fingerprint_mismatch' };
+          }
+        }
+        var consumerId = info.consumerId || '';
+        if (!consumerId || !info.capabilityId) return { ok: false, reasonCode: 'provider_capability_mismatch' };
+        var binding = null;
+        try { binding = typeof reg.getBinding === 'function' ? reg.getBinding(consumerId, info.capabilityId) : null; } catch (_e) { binding = null; }
+        var boundCid = binding && binding.credentialRef ? String(binding.credentialRef.credentialId || '') : '';
+        if (!boundCid) return { ok: false, reasonCode: 'credential_not_bound' };
+        if (boundCid !== String(ref.credentialId)) return { ok: false, reasonCode: 'credential_bound_to_other' };
+        if (binding.credentialRef.issuer && info.issuer && String(binding.credentialRef.issuer) !== String(info.issuer)) {
+          return { ok: false, reasonCode: 'issuer_mismatch' };
+        }
+        return { ok: true, credentialRef: { credentialId: String(ref.credentialId), issuer: String(cred.issuer || info.issuer || '') } };
+      }
+      function _validateLegacyCompatSave(pid, p, info) {
+        if (p.operationId) {
+          return _onlineSaveGateError(pid, 'operation_not_supported', { errorCode: 'operation_not_supported', decisionRequired: false });
+        }
+        if (p.capabilityId && p.capabilityId !== info.capabilityId) {
+          return _onlineSaveGateError(pid, 'capability_mismatch');
+        }
+        var svc = null;
+        try { svc = _getOnlineTtsService(); } catch (_e) { svc = null; }
+        var derived = null;
+        try { derived = svc && typeof svc.resolveSaveContext === 'function' ? svc.resolveSaveContext(pid, p.config, p.scope) : null; } catch (_e) { derived = null; }
+        if (!derived) return _onlineSaveGateError(pid, 'provider_unavailable', { errorCode: 'provider_unavailable' });
+        var sc = derived.scope || {};
+        var region = String(sc.region || '');
+        var supported = Array.isArray(info.supportedRegions) && info.supportedRegions.length
+          ? info.supportedRegions
+          : (Array.isArray(info.allowedRegions) ? info.allowedRegions : []);
+        if (region && supported.length && supported.indexOf(region) < 0) {
+          return _onlineSaveGateError(pid, 'scope_mismatch', { scopeDetail: { field: 'region' } });
+        }
+        var acct = String(sc.accountType || 'unknown');
+        var allowedAcct = Array.isArray(info.allowedAccountTypes) ? info.allowedAccountTypes : [];
+        if (allowedAcct.length && allowedAcct.indexOf(acct) < 0) {
+          return _onlineSaveGateError(pid, 'scope_mismatch', { scopeDetail: { field: 'accountType' } });
+        }
+        if (info.requirements && info.requirements.workspaceRequired === true && !String(sc.workspaceId || '')) {
+          return _onlineSaveGateError(pid, 'scope_mismatch', { scopeDetail: { field: 'workspaceId' } });
+        }
+        var hasRef = Object.prototype.hasOwnProperty.call(p, 'credentialRef') && p.credentialRef !== undefined;
+        var apiKey = (typeof p.apiKey === 'string') ? p.apiKey.trim() : '';
+        var next = Object.assign({}, p);
+        var ref = null;
+        if (hasRef && p.credentialRef !== null) ref = p.credentialRef;
+        if (!ref && !hasRef) {
+          if (derived.storedCredentialRefInvalid) {
+            if (!apiKey) {
+              return _onlineSaveGateError(pid, 'credential_ref_invalid', {
+                decisionRequired: true, allowedDecisions: ['replace', 'terminate'], legacyCompat: true
+              });
+            }
+          } else if (derived.storedCredentialRef) {
+            ref = derived.storedCredentialRef;
+          }
+        }
+        if (ref) {
+          var vr = _validateLegacyCredentialRef(pid, ref, info, derived);
+          if (!vr.ok) {
+            return _onlineSaveGateError(pid, vr.reasonCode, {
+              scopeDetail: vr.scopeDetail || null,
+              decisionRequired: true,
+              allowedDecisions: ['replace', 'terminate'],
+              legacyCompat: true
+            });
+          }
+          next.credentialRef = { credentialId: vr.credentialRef.credentialId, issuer: vr.credentialRef.issuer };
+        } else if (hasRef && p.credentialRef === null) {
+          next.credentialRef = null;
+        }
+        return { ok: true, skip: true, legacyCompat: true, payload: next, credentialRef: next.credentialRef || null, operationId: null };
+      }
+      function _validateOnlineSaveCredential(pid, payload) {
+        var schema = _validateOnlineSaveSchema(pid, payload);
+        if (!schema.ok) return schema;
+        var p = schema.payload;
+        var svc = null;
+        var info = null;
+        try { svc = _getOnlineTtsService(); } catch (_e) { svc = null; }
+        try { info = svc && typeof svc.getProviderCapabilityInfo === 'function' ? svc.getProviderCapabilityInfo(pid) : null; } catch (_e) { info = null; }
+        if (!svc || !info || !info.capabilityId) {
+          return _onlineSaveGateError(pid, 'capability_not_found', { errorCode: 'provider_unavailable' });
+        }
+        if (info.legacyCompat === true || info.kind === 'legacy-compat') {
+          return _validateLegacyCompatSave(pid, p, info);
+        }
+        if (info.kind !== 'pilot') {
+          return _onlineSaveGateError(pid, 'capability_not_found', { errorCode: 'provider_unavailable' });
+        }
+        if (p.capabilityId && p.capabilityId !== info.capabilityId) {
+          return _onlineSaveGateError(pid, 'capability_mismatch');
+        }
+        var apiKeyTrim = (typeof p.apiKey === 'string') ? p.apiKey.trim() : '';
+        if (apiKeyTrim) {
+          return _onlineSaveGateError(pid, 'secure_input_required', { errorCode: 'secure_input_required' });
+        }
+        var derived = null;
+        try { derived = typeof svc.resolveSaveContext === 'function' ? svc.resolveSaveContext(pid, p.config, p.scope) : null; } catch (_e) { derived = null; }
+        if (!derived) return _onlineSaveGateError(pid, 'provider_unavailable', { errorCode: 'provider_unavailable' });
+        var sc = derived.scope || {};
+        var region = String(sc.region || '');
+        var allowedRegions = Array.isArray(info.allowedRegions) ? info.allowedRegions : [];
+        if (region && allowedRegions.length && allowedRegions.indexOf(region) < 0) {
+          return _onlineSaveGateError(pid, 'scope_mismatch', { scopeDetail: { field: 'region' } });
+        }
+        var acct = String(sc.accountType || 'unknown');
+        var allowedAcct = Array.isArray(info.allowedAccountTypes) ? info.allowedAccountTypes : [];
+        if (allowedAcct.length && allowedAcct.indexOf(acct) < 0) {
+          return _onlineSaveGateError(pid, 'scope_mismatch', { scopeDetail: { field: 'accountType' } });
+        }
+        if (info.requirements && info.requirements.workspaceRequired === true && !String(sc.workspaceId || '')) {
+          return _onlineSaveGateError(pid, 'scope_mismatch', { scopeDetail: { field: 'workspaceId' } });
+        }
+        var hasRef = Object.prototype.hasOwnProperty.call(p, 'credentialRef') && p.credentialRef !== undefined;
+        var opId = (typeof p.operationId === 'string' && p.operationId.trim()) ? p.operationId.trim() : '';
+        var mgr = _getOnlineVoiceOpManager();
+        var next = Object.assign({}, p);
+        if (!opId && !hasRef) {
+          // B-01：pilot 保存入口不得 skip。config-only 保存必须校验已存引用；
+          // 失效/不兼容引用拒绝并给出显式决策；缺失必要凭据返回明确拒绝。
+          if (derived.storedCredentialRefInvalid) {
+            return _onlineSaveGateError(pid, 'credential_ref_invalid', {
+              decisionRequired: true, allowedDecisions: ['replace', 'terminate']
+            });
+          }
+          if (!derived.storedCredentialRef) {
+            return _onlineSaveGateError(pid, 'credential_required', {
+              errorCode: 'credential_required',
+              decisionRequired: true,
+              allowedDecisions: ['continue', 'replace', 'terminate']
+            });
+          }
+          var storedCheck = mgr.validateForSave({
+            providerId: pid,
+            credentialRef: derived.storedCredentialRef,
+            scope: derived.scope,
+            context: derived.context
+          });
+          if (!storedCheck || storedCheck.ok !== true) {
+            return _onlineSaveGateError(pid, (storedCheck && (storedCheck.reasonCode || storedCheck.errorCode)) || 'credential_ref_invalid', {
+              scopeDetail: (storedCheck && storedCheck.scopeDetail) || null,
+              decisionRequired: true,
+              allowedDecisions: ['replace', 'terminate']
+            });
+          }
+          next.credentialRef = Object.assign({}, storedCheck.credentialRef);
+          return { ok: true, skip: false, payload: next, credentialRef: storedCheck.credentialRef || null, operationId: null };
+        }
+        var validation = mgr.validateForSave({
+          providerId: pid,
+          capabilityId: p.capabilityId || undefined,
+          operationId: opId || undefined,
+          credentialRef: hasRef ? p.credentialRef : undefined,
+          scope: derived.scope,
+          context: derived.context
+        });
+        if (!validation || validation.ok !== true) {
+          var reason = (validation && (validation.reasonCode || validation.errorCode)) || 'credential_ref_invalid';
+          if (opId) {
+            // A-07：验证失败分支不得对已关闭/不存在的操作调用 markSaveFailed。
+            var canMark = false;
+            try {
+              var curOpRes = mgr.get({ operationId: opId });
+              var curOpState = (curOpRes && curOpRes.ok && curOpRes.operation) ? String(curOpRes.operation.state || '') : '';
+              canMark = !!(curOpRes && curOpRes.ok) && curOpState !== 'config_saved' && curOpState !== 'terminated';
+            } catch (_ge) { canMark = false; }
+            if (canMark) {
+              try { mgr.markSaveFailed({ operationId: opId, errorCode: _onlineSafeReason(reason) }); } catch (_e) {}
+            }
+          }
+          return _onlineSaveGateError(pid, reason, {
+            scopeDetail: (validation && validation.scopeDetail) || null,
+            operation: (validation && validation.operation) || null
+          });
+        }
+        if (validation.credentialRef) next.credentialRef = Object.assign({}, validation.credentialRef);
+        return { ok: true, skip: false, payload: next, credentialRef: validation.credentialRef || null, operationId: opId || null };
+      }
+      function _onlineSaveFailStructuredResult(pid, opId, errorCode) {
+        var mgr = _getOnlineVoiceOpManager();
+        var markFailed = null;
+        try {
+          markFailed = mgr.markSaveFailed({ operationId: opId, errorCode: errorCode });
+        } catch (_fe) { markFailed = null; }
+        if (markFailed && markFailed.ok !== true) {
+          var code = _onlineSafeReason(markFailed.reasonCode);
+          if (code === 'operation_closed' || code === 'operation_terminated' ||
+              code === 'operation_not_found' || code === 'operation_state_persist_failed' ||
+              code === 'operation_state_changed') {
+            return _onlineSaveGateError(pid, code, { errorCode: code, operation: markFailed.operation || null }).result;
+          }
+        }
+        return null;
+      }
+      async function _handleOnlineSaveCore(pid, payload, callSave) {
+        var checked;
+        try {
+          checked = _validateOnlineSaveCredential(pid, payload);
+        } catch (_ve) {
+          return _onlineSaveGateError(pid, 'credential_ref_invalid').result;
+        }
+        if (!checked.ok) return checked.result;
+        var servicePayload = Object.assign({}, checked.payload || payload || {});
+        delete servicePayload.operationId;
+        delete servicePayload.context;
+        delete servicePayload.scope;
+        delete servicePayload.capabilityId;
+        var opId = checked.operationId || null;
+        var res;
+        try {
+          res = await callSave(servicePayload);
+        } catch (_oe) {
+          if (opId) {
+            var exMarkFail = _onlineSaveFailStructuredResult(pid, opId, 'save_exception');
+            if (exMarkFail) return exMarkFail;
+          }
+          return { ok: false, reasonCode: 'save_exception', errorCode: 'save_exception', error: { code: 'protocol_error', message: '在线语音配置保存失败（save_exception）', retryable: false, providerId: pid, providerCode: 'save_exception' } };
+        }
+        if (opId) {
+          var mgr = _getOnlineVoiceOpManager();
+          if (res && res.ok === true) {
+            var marked = null;
+            try {
+              marked = mgr.markConfigSaved({ operationId: opId, credentialRef: res.credentialRef || checked.credentialRef || undefined });
+            } catch (_me) { marked = { ok: false, reasonCode: 'operation_state_persist_failed' }; }
+            // A-04/A-07：关闭保护/持久化失败不得伪装保存成功。
+            if (!marked || marked.ok !== true) {
+              var mCode = _onlineSafeReason(marked && marked.reasonCode);
+              return _onlineSaveGateError(pid, mCode, { errorCode: mCode, operation: (marked && marked.operation) || null }).result;
+            }
+          } else {
+            var markFailResult = _onlineSaveFailStructuredResult(
+              pid,
+              opId,
+              _onlineSafeReason((res && (res.errorCode || res.reasonCode)) || 'config_save_failed')
+            );
+            if (markFailResult) return markFailResult;
+          }
+        }
+        return res;
+      }
+      async function _handleOnlineSave(pid, payload, callSave) {
+        // A-07：以 operationId 为键串行化整个保存门禁流程。
+        var lockKey = _onlineSaveOperationKey(payload);
+        return await _runWithOnlineSaveLock(lockKey, function () {
+          return _handleOnlineSaveCore(pid, payload, callSave);
+        });
+      }
+      function _isRegisteredOnlineProvider(id) {
+        try {
+          if (typeof id !== 'string' || !id) return false;
+          var engines = _getOnlineTtsService().listOnlineEngines();
+          // 旧版固定通道仍按运行时注册结果放行，保留 legacy 锚点且不改变判定语义。
+          if (id === 'aliyun-qwen' || id === 'aliyun-minimax') {
+            for (var li = 0; li < engines.length; li++) {
+              if (engines[li] && engines[li].providerId === id) return true;
+            }
+            return false;
+          }
+          for (var oi = 0; oi < engines.length; oi++) {
+            if (engines[oi] && engines[oi].providerId === id) return true;
+          }
+          return false;
+        } catch (_pe) { return false; }
+      }
+      _ipc.handle('voice-online:list', function () {
+        try { return { ok: true, engines: _getOnlineTtsService().listOnlineEngines() }; }
+        catch (_oe) { return { ok: false, engines: [], error: 'online-list-failed' }; }
+      });
+      // 只读能力/Provider 一致性诊断：不读密钥、不建租约、不调用外部 API。
+      //   与 ai-credential IPC 通道分离注册（保持既有通道断言不被改变）。
+      _ipc.handle('ai-capability:diagnostics', function (event) {
+        try {
+          var _trusted = !!(event && event.sender && mainWindow && !mainWindow.isDestroyed() &&
+            event.sender === mainWindow.webContents);
+          if (!_trusted) return { ok: false, errorCode: 'untrusted_sender' };
+          var diagMod = require('./ai/capability-diagnostics');
+          var engines = [];
+          try { engines = _getOnlineTtsService().listOnlineEngines() || []; } catch (_oe) { engines = []; }
+          return diagMod.buildCapabilityDiagnostics({ onlineEngines: engines });
+        } catch (_de) {
+          return { ok: false, errorCode: 'capability_diagnostics_failed' };
+        }
+      });
+      _ipc.handle('voice-online:qwen-status', async function () {
+        try { return { ok: true, status: await _getOnlineTtsService().getQwenStatus() }; }
+        catch (_oe) { return { ok: false, error: 'online-status-failed', status: null }; }
+      });
+      _ipc.handle('voice-online:qwen-config', async function () {
+        try { return await _getOnlineTtsService().getQwenConfig(); }
+        catch (_oe) { return { ok: false, error: { code: 'protocol_error', message: 'Failed to read Qwen configuration' }, status: null }; }
+      });
+      _ipc.handle('voice-online:qwen-save', async function (_e, payload) {
+        return await _handleOnlineSave('aliyun-qwen', payload || {}, function (sp) {
+          return _getOnlineTtsService().saveQwen(sp);
+        });
+      });
+      _ipc.handle('voice-online:qwen-clear-key', async function () {
+        try { return await _getOnlineTtsService().clearQwenKey(); }
+        catch (_oe) { return { ok: false, error: { code: 'provider_unavailable', message: 'Failed to clear Qwen API Key', retryable: false } }; }
+      });
+      _ipc.handle('voice-online:qwen-cancel', function (_e, payload) {
+        try { return _getOnlineTtsService().cancelRun(payload && payload.runId); }
+        catch (_oe) { return { ok: false, cancelled: false, activeCount: 0 }; }
+      });
+      // Phase 3：在线语音服务（MiniMax Speech）。与 Qwen 使用独立配置记录与凭据命名空间。
+      _ipc.handle('voice-online:minimax-status', async function () {
+        try { return { ok: true, status: await _getOnlineTtsService().getMinimaxStatus() }; }
+        catch (_oe) { return { ok: false, error: 'online-status-failed', status: null }; }
+      });
+      _ipc.handle('voice-online:minimax-config', async function () {
+        try { return await _getOnlineTtsService().getMinimaxConfig(); }
+        catch (_oe) { return { ok: false, error: { code: 'protocol_error', message: 'Failed to read MiniMax configuration' }, status: null }; }
+      });
+      _ipc.handle('voice-online:minimax-save', async function (_e, payload) {
+        return await _handleOnlineSave('aliyun-minimax', payload || {}, function (sp) {
+          return _getOnlineTtsService().saveMinimax(sp);
+        });
+      });
+      _ipc.handle('voice-online:minimax-clear-key', async function () {
+        try { return await _getOnlineTtsService().clearMinimaxKey(); }
+        catch (_oe) { return { ok: false, error: { code: 'provider_unavailable', message: 'Failed to clear MiniMax API Key', retryable: false } }; }
+      });
+      _ipc.handle('voice-online:minimax-cancel', function (_e, payload) {
+        try { return _getOnlineTtsService().cancelRun(payload && payload.runId); }
+        catch (_oe) { return { ok: false, cancelled: false, activeCount: 0 }; }
+      });
+      // Provider expansion: generic online provider channels (google-gemini, volc-doubao,
+      // aliyun-cosyvoice, minimax-native, deepseek + existing providers). Each provider has
+      // its own credential slot; API Keys never travel back to the renderer.
+      function _onlineProviderId(payload) {
+        var raw = payload && payload.providerId;
+        if (typeof raw !== 'string') return '';
+        var pid = raw.trim();
+        return /^[A-Za-z0-9._:-]{1,64}$/.test(pid) ? pid : '';
+      }
+      _ipc.handle('voice-online:provider-status', async function (_e, payload) {
+        try {
+          var pid = _onlineProviderId(payload);
+          if (!pid) return { ok: false, error: 'invalid-provider-id', status: null };
+          return { ok: true, status: await _getOnlineTtsService().getProviderStatus(pid) };
+        } catch (_oe) { return { ok: false, error: 'online-status-failed', status: null }; }
+      });
+      _ipc.handle('voice-online:provider-config', async function (_e, payload) {
+        try {
+          var pid = _onlineProviderId(payload);
+          if (!pid) return { ok: false, error: { code: 'invalid_request', message: 'Invalid provider ID' }, status: null };
+          return await _getOnlineTtsService().getProviderConfig(pid);
+        } catch (_oe) { return { ok: false, error: { code: 'protocol_error', message: 'Failed to read provider configuration' }, status: null }; }
+      });
+      _ipc.handle('voice-online:provider-save', async function (_e, payload) {
+        var pid = _onlineProviderId(payload);
+        if (!pid) return { ok: false, error: { code: 'invalid_request', message: 'Invalid provider ID', retryable: false } };
+        if (!_isRegisteredOnlineProvider(pid)) {
+          return { ok: false, reasonCode: 'provider_not_registered', errorCode: 'provider_not_registered', error: { code: 'provider_not_registered', message: '在线语音保存被拒绝（provider_not_registered）', retryable: false, providerId: pid, providerCode: 'provider_not_registered' } };
+        }
+        return await _handleOnlineSave(pid, payload || {}, function (sp) {
+          var savePayload = Object.assign({}, sp || {});
+          delete savePayload.providerId;
+          return _getOnlineTtsService().saveProvider(pid, savePayload);
+        });
+      });
+      _ipc.handle('voice-online:provider-clear-key', async function (_e, payload) {
+        try {
+          var pid = _onlineProviderId(payload);
+          if (!pid) return { ok: false, error: { code: 'invalid_request', message: 'Invalid provider ID', retryable: false } };
+          return await _getOnlineTtsService().clearProviderKey(pid);
+        } catch (_oe) { return { ok: false, error: { code: 'provider_unavailable', message: 'Failed to clear API Key', retryable: false } }; }
+      });
+      _ipc.handle('voice-online:provider-cancel', function (_e, payload) {
+        try { return _getOnlineTtsService().cancelRun(payload && payload.runId); }
+        catch (_oe) { return { ok: false, cancelled: false, activeCount: 0 }; }
+      });
+      _ipc.handle('voice-online:voices-list', function (_e, payload) {
+        try {
+          var pid = _onlineProviderId(payload);
+          if (!pid) return { ok: false, error: { code: 'invalid_request', message: 'Invalid provider ID' }, voices: [] };
+          return _getOnlineTtsService().listProviderVoices(pid);
+        } catch (_oe) { return { ok: false, error: { code: 'protocol_error', message: 'Failed to list voices' }, voices: [] }; }
+      });
+      _ipc.handle('voice-online:voice-clone', async function (_e, payload) {
+        try {
+          var pid = _onlineProviderId(payload);
+          if (!pid) return { ok: false, error: { code: 'invalid_request', message: 'Invalid provider ID', retryable: false } };
+          var cloneInput = Object.assign({}, payload || {});
+          delete cloneInput.providerId;
+          return await _getOnlineTtsService().cloneProviderVoice(pid, cloneInput);
+        } catch (_oe) { return { ok: false, error: { code: 'protocol_error', message: 'Voice clone failed', retryable: false } }; }
+      });
+      _ipc.handle('voice-online:voice-delete', function (_e, payload) {
+        try {
+          var pid = _onlineProviderId(payload);
+          if (!pid) return { ok: false, error: { code: 'invalid_request', message: 'Invalid provider ID' } };
+          return _getOnlineTtsService().deleteProviderVoice(pid, payload && payload.voiceId);
+        } catch (_oe) { return { ok: false, error: { code: 'protocol_error', message: 'Failed to remove voice' } }; }
+      });
+      // P2-3（N-3）：在线语音凭据操作状态 IPC。
+      //   · 仅主进程权威管理器持有操作身份与状态；Renderer 不接触明文存储；
+      //   · prepare 不接受密钥；create 接收一次性明文并立即交由 Registry 通路；
+      //   · terminate/replace 复用 revoke/delete 安全门禁。
+      function _onlineCredProviderId(payload) {
+        try {
+          var raw = payload && payload.providerId;
+          if (typeof raw !== 'string') return '';
+          var pid = raw.trim();
+          return /^[A-Za-z0-9._:-]{1,64}$/.test(pid) ? pid : '';
+        } catch (_e) { return ''; }
+      }
+      function _onlineCredOpId(payload) {
+        if (typeof payload === 'string') return payload.trim();
+        if (!payload || typeof payload !== 'object') return '';
+        return typeof payload.operationId === 'string' ? payload.operationId.trim() : '';
+      }
+      function _onlineCredScope(payload) {
+        var p = (payload && typeof payload === 'object') ? payload : {};
+        var sc = (p.scope && typeof p.scope === 'object') ? p.scope : {};
+        return {
+          accountType: typeof sc.accountType === 'string' ? sc.accountType : 'unknown',
+          region: typeof sc.region === 'string' ? sc.region : '',
+          workspaceId: typeof sc.workspaceId === 'string' ? sc.workspaceId : ''
+        };
+      }
+      // B-06/B-08：IPC schema 校验（不信任 Renderer 自报的 provider/capability/scope，
+      // operationId 必须绑定真实操作；错误输出稳定脱敏，不回显敏感内容）。
+      function _onlineCredFail(code, extra) {
+        var c = _onlineSafeReason(code);
+        var res = { ok: false, reasonCode: c, errorCode: c };
+        if (extra && typeof extra === 'object') {
+          if (extra.operation) res.operation = extra.operation;
+          if (typeof extra.errorCode === 'string' && _ONLINE_SAVE_REASON_RE.test(extra.errorCode)) res.errorCode = extra.errorCode;
+          if (extra.providerId) res.providerId = extra.providerId;
+        }
+        res.error = { code: c, message: '在线语音凭据操作被拒绝（' + c + '）', retryable: false };
+        return res;
+      }
+      function _onlineCredCheckScopeSchema(p) {
+        if (p.scope === undefined || p.scope === null) return { ok: true };
+        if (!_onlinePlainObj(p.scope)) return { ok: false };
+        var keys = Object.keys(p.scope);
+        for (var i = 0; i < keys.length; i++) {
+          var k = keys[i];
+          if (k !== 'accountType' && k !== 'region' && k !== 'workspaceId') return { ok: false };
+          if (typeof p.scope[k] !== 'string' || !_ONLINE_SAVE_SCOPE_VAL_RE.test(p.scope[k])) return { ok: false };
+        }
+        return { ok: true };
+      }
+      function _onlineCredProviderInfo(pid) {
+        try {
+          var svc = _getOnlineTtsService();
+          var info = svc && typeof svc.getProviderCapabilityInfo === 'function' ? svc.getProviderCapabilityInfo(pid) : null;
+          if (!info || !info.capabilityId) return null;
+          return info;
+        } catch (_e) { return null; }
+      }
+      function _onlineCredRequirePilotProvider(pid) {
+        if (!pid) return { ok: false, res: _onlineCredFail('provider_required') };
+        if (!_isRegisteredOnlineProvider(pid)) return { ok: false, res: _onlineCredFail('provider_not_registered') };
+        var info = _onlineCredProviderInfo(pid);
+        if (!info) return { ok: false, res: _onlineCredFail('capability_not_found') };
+        if (info.legacyCompat === true || info.kind !== 'pilot') {
+          return { ok: false, res: _onlineCredFail('legacy_compat_unsupported', { providerId: pid }) };
+        }
+        return { ok: true, info: info };
+      }
+      function _onlineCredRecordForOp(opId, pid) {
+        try {
+          var g = _getOnlineVoiceOpManager().get({ operationId: opId });
+          if (!g || g.ok !== true || !g.operation) return { ok: false, res: _onlineCredFail('operation_not_found') };
+          if (pid && g.operation.providerId !== pid) return { ok: false, res: _onlineCredFail('operation_provider_mismatch') };
+          return { ok: true, operation: g.operation };
+        } catch (_e) { return { ok: false, res: _onlineCredFail('operation_get_failed') }; }
+      }
+      _ipc.handle('voice-online:credential-prepare', function (_e, payload) {
+        try {
+          if (!_onlinePlainObj(payload)) return _onlineCredFail('invalid_request');
+          var p = payload;
+          var pid = _onlineCredProviderId(p);
+          var pre = _onlineCredRequirePilotProvider(pid);
+          if (!pre.ok) return pre.res;
+          if (Object.prototype.hasOwnProperty.call(p, 'capabilityId') && p.capabilityId !== undefined && p.capabilityId !== null && p.capabilityId !== '') {
+            if (typeof p.capabilityId !== 'string' || !_ONLINE_SAVE_ID_RE.test(p.capabilityId)) return _onlineCredFail('invalid_capability_id');
+            if (p.capabilityId !== pre.info.capabilityId) return _onlineCredFail('capability_mismatch');
+          }
+          if (Object.prototype.hasOwnProperty.call(p, 'label') && p.label !== undefined && p.label !== null) {
+            if (typeof p.label !== 'string' || p.label.length > 200) return _onlineCredFail('invalid_label');
+          }
+          if (p.hasNewSecret !== undefined && typeof p.hasNewSecret !== 'boolean') return _onlineCredFail('invalid_request');
+          var scopeCheck = _onlineCredCheckScopeSchema(p);
+          if (!scopeCheck.ok) return _onlineCredFail('invalid_scope');
+          var explicitOp = '';
+          if (Object.prototype.hasOwnProperty.call(p, 'operationId') && p.operationId !== undefined && p.operationId !== null && p.operationId !== '') {
+            if (typeof p.operationId !== 'string' || !_ONLINE_SAVE_ID_RE.test(p.operationId)) return _onlineCredFail('invalid_operation_id');
+            explicitOp = p.operationId;
+            // A-08/B-06：显式 operationId 必须绑定已存在且 provider 匹配的真实操作。
+            var exChk = _onlineCredRecordForOp(explicitOp, pid);
+            if (!exChk.ok) return exChk.res;
+          }
+          var mgr = _getOnlineVoiceOpManager();
+          return mgr.prepare({
+            providerId: pid,
+            capabilityId: pre.info.capabilityId,
+            scope: _onlineCredScope(p),
+            label: typeof p.label === 'string' ? p.label : '',
+            hasNewSecret: p.hasNewSecret === true,
+            operationId: explicitOp
+          });
+        } catch (_oe) {
+          return _onlineCredFail('operation_prepare_failed');
+        }
+      });
+      _ipc.handle('voice-online:credential-create', async function (_e, payload) {
+        try {
+          if (!_onlinePlainObj(payload)) return _onlineCredFail('invalid_request');
+          var p = payload;
+          var opId = _onlineCredOpId(p);
+          if (!opId || !_ONLINE_SAVE_ID_RE.test(opId)) return _onlineCredFail('operation_required');
+          var chk = _onlineCredRecordForOp(opId, _onlineCredProviderId(p) || null);
+          if (!chk.ok) return chk.res;
+          if (chk.operation.capabilityId && !/^[A-Za-z0-9._:-]{1,128}$/.test(chk.operation.capabilityId)) return _onlineCredFail('operation_not_found');
+          if (typeof p.newSecret !== 'string' || !p.newSecret.trim() || p.newSecret.length > 8192) {
+            return _onlineCredFail('secret_invalid');
+          }
+          var mgr = _getOnlineVoiceOpManager();
+          return await mgr.createCredential({ operationId: opId, newSecret: p.newSecret });
+        } catch (_oe) {
+          return _onlineCredFail('credential_create_failed');
+        }
+      });
+      _ipc.handle('voice-online:credential-get', function (_e, payload) {
+        try {
+          var p = (typeof payload === 'string') ? { operationId: payload } : payload;
+          if (!_onlinePlainObj(p)) return _onlineCredFail('invalid_request');
+          var opId = _onlineCredOpId(p);
+          if (!opId || !_ONLINE_SAVE_ID_RE.test(opId)) return _onlineCredFail('operation_required');
+          var chk = _onlineCredRecordForOp(opId, _onlineCredProviderId(p) || null);
+          if (!chk.ok) return chk.res;
+          return _getOnlineVoiceOpManager().get({ operationId: opId });
+        } catch (_oe) { return _onlineCredFail('operation_get_failed'); }
+      });
+      _ipc.handle('voice-online:credential-list', function (_e, payload) {
+        try {
+          if (!_onlinePlainObj(payload)) return _onlineCredFail('invalid_request');
+          var p = payload;
+          var pid = _onlineCredProviderId(p);
+          if (p.providerId !== undefined && p.providerId !== null && p.providerId !== '' && !pid) return _onlineCredFail('invalid_request');
+          if (pid && !_isRegisteredOnlineProvider(pid)) return _onlineCredFail('provider_not_registered');
+          if (p.activeOnly !== undefined && typeof p.activeOnly !== 'boolean') return _onlineCredFail('invalid_request');
+          return _getOnlineVoiceOpManager().list({
+            providerId: pid || undefined,
+            activeOnly: p.activeOnly === true
+          });
+        } catch (_oe) { return _onlineCredFail('operation_list_failed'); }
+      });
+      _ipc.handle('voice-online:credential-reconcile', function (_e, payload) {
+        try {
+          var p = (typeof payload === 'string') ? { operationId: payload } : payload;
+          if (!_onlinePlainObj(p)) return _onlineCredFail('invalid_request');
+          var opId = _onlineCredOpId(p);
+          if (!opId || !_ONLINE_SAVE_ID_RE.test(opId)) return _onlineCredFail('operation_required');
+          var chk = _onlineCredRecordForOp(opId, _onlineCredProviderId(p) || null);
+          if (!chk.ok) return chk.res;
+          return _getOnlineVoiceOpManager().reconcile({ operationId: opId });
+        } catch (_oe) { return _onlineCredFail('operation_reconcile_failed'); }
+      });
+      _ipc.handle('voice-online:credential-terminate', async function (_e, payload) {
+        try {
+          var p = (typeof payload === 'string') ? { operationId: payload } : payload;
+          if (!_onlinePlainObj(p)) return _onlineCredFail('invalid_request');
+          var opId = _onlineCredOpId(p);
+          if (opId && !_ONLINE_SAVE_ID_RE.test(opId)) return _onlineCredFail('invalid_operation_id');
+          var pid = _onlineCredProviderId(p);
+          if (p.providerId !== undefined && p.providerId !== null && p.providerId !== '' && !pid) return _onlineCredFail('invalid_request');
+          if (pid && !_isRegisteredOnlineProvider(pid)) return _onlineCredFail('provider_not_registered');
+          if (opId) {
+            var chk = _onlineCredRecordForOp(opId, pid || null);
+            if (!chk.ok) return chk.res;
+          } else if (!pid) {
+            return _onlineCredFail('operation_required');
+          }
+          var mgr = _getOnlineVoiceOpManager();
+          return await mgr.terminate({
+            operationId: opId || undefined,
+            providerId: pid || undefined
+          });
+        } catch (_oe) {
+          return _onlineCredFail('operation_terminate_failed');
+        }
+      });
+      _ipc.handle('voice-online:credential-replace', async function (_e, payload) {
+        try {
+          if (!_onlinePlainObj(payload)) return _onlineCredFail('invalid_request');
+          var p = payload;
+          var pid = _onlineCredProviderId(p);
+          var pre = _onlineCredRequirePilotProvider(pid);
+          if (!pre.ok) return pre.res;
+          if (Object.prototype.hasOwnProperty.call(p, 'capabilityId') && p.capabilityId !== undefined && p.capabilityId !== null && p.capabilityId !== '') {
+            if (typeof p.capabilityId !== 'string' || !_ONLINE_SAVE_ID_RE.test(p.capabilityId)) return _onlineCredFail('invalid_capability_id');
+            if (p.capabilityId !== pre.info.capabilityId) return _onlineCredFail('capability_mismatch');
+          }
+          if (Object.prototype.hasOwnProperty.call(p, 'label') && p.label !== undefined && p.label !== null) {
+            if (typeof p.label !== 'string' || p.label.length > 200) return _onlineCredFail('invalid_label');
+          }
+          var scopeCheck = _onlineCredCheckScopeSchema(p);
+          if (!scopeCheck.ok) return _onlineCredFail('invalid_scope');
+          var opId = _onlineCredOpId(p);
+          if (opId && !_ONLINE_SAVE_ID_RE.test(opId)) return _onlineCredFail('invalid_operation_id');
+          if (opId) {
+            var chk = _onlineCredRecordForOp(opId, pid);
+            if (!chk.ok) return chk.res;
+          }
+          var newSecret;
+          if (Object.prototype.hasOwnProperty.call(p, 'newSecret') && p.newSecret !== undefined && p.newSecret !== null) {
+            if (typeof p.newSecret !== 'string') return _onlineCredFail('secret_invalid');
+            if (p.newSecret.trim()) {
+              if (p.newSecret.length > 8192) return _onlineCredFail('secret_invalid');
+              newSecret = p.newSecret;
+            }
+          }
+          var mgr = _getOnlineVoiceOpManager();
+          var out = await mgr.replace({
+            providerId: pid,
+            operationId: opId || undefined,
+            capabilityId: pre.info.capabilityId,
+            scope: _onlineCredScope(p),
+            label: typeof p.label === 'string' ? p.label : '',
+            newSecret: newSecret
+          });
+          return out;
+        } catch (_oe) {
+          return _onlineCredFail('operation_replace_failed');
+        }
+      });
+      // Repair 004 / P0-2：进程中断后按持久化 replaceRecovery 幂等恢复（回滚新凭据 + 恢复旧绑定/旧记录）。
+      _ipc.handle('voice-online:credential-recover-replace', async function (_e, payload) {
+        try {
+          if (!_onlinePlainObj(payload)) return _onlineCredFail('invalid_request');
+          var p = payload;
+          var pid = _onlineCredProviderId(p);
+          if (p.providerId !== undefined && p.providerId !== null && p.providerId !== '' && !pid) return _onlineCredFail('invalid_request');
+          if (pid && !_isRegisteredOnlineProvider(pid)) return _onlineCredFail('provider_not_registered');
+          var opId = _onlineCredOpId(p);
+          var oldId = typeof p.oldOperationId === 'string' ? p.oldOperationId.trim() : '';
+          if (opId && !_ONLINE_SAVE_ID_RE.test(opId)) return _onlineCredFail('invalid_operation_id');
+          if (oldId && !_ONLINE_SAVE_ID_RE.test(oldId)) return _onlineCredFail('invalid_operation_id');
+          if (!opId && !oldId) return _onlineCredFail('operation_required');
+          if (opId) {
+            var exChk = _onlineCredRecordForOp(opId, pid || null);
+            if (!exChk.ok) return exChk.res;
+          }
+          var mgr = _getOnlineVoiceOpManager();
+          if (!mgr || typeof mgr.recoverReplace !== 'function') return _onlineCredFail('operation_recover_unavailable');
+          return await mgr.recoverReplace(opId ? { operationId: opId } : { oldOperationId: oldId });
+        } catch (_oe) {
+          return _onlineCredFail('operation_recover_failed');
+        }
+      });
+      // Repair 008 / NEW-001：启动恢复只读诊断与显式批量重试（均校验可信发送方）。
+      //   · 诊断只读，不触发任何恢复；批量重试只由 Renderer 用户点击触发，
+      //     完全忽略 Renderer 传入内容，重试前由 Manager 重新读取权威持久化状态并复用既有互斥/门闩。
+      var _onlineStartupRecoveryController = null;
+      // Repair 008 / Final Gap B：IPC 注册失败必须是明确、可观察的状态，不得让用户误以为
+      //   诊断与重试功能正常可用（诊断结果带 ipcUnavailable / 显式失败原因码，重试被拒绝）。
+      var _onlineStartupRecoveryIpcState = { available: false, reasonCode: 'startup_recovery_ipc_unavailable' };
+      try {
+      var _onlineStartupRecoveryMod = require('./voice/online-voice-startup-recovery');
+      _onlineStartupRecoveryController = _onlineStartupRecoveryMod
+        .createOnlineVoiceStartupRecoveryController({
+          isTrustedSender: function (event) {
+            try {
+              return !!(event && event.sender && mainWindow && !mainWindow.isDestroyed() &&
+                event.sender === mainWindow.webContents);
+            } catch (_e) { return false; }
+          },
+          isWindowOpen: function () {
+            try { return !!(mainWindow && !mainWindow.isDestroyed()); } catch (_e) { return false; }
+          },
+          isIpcAvailable: function () {
+            return _onlineStartupRecoveryIpcState.available === true;
+          },
+          getState: function () {
+            return {
+              gate: startupRecoveryGate,
+              degraded: startupRecoveryDegraded,
+              diagnostic: startupRecoveryDiagnostic,
+              ipcAvailable: _onlineStartupRecoveryIpcState.available === true,
+              ipcReasonCode: _onlineStartupRecoveryIpcState.reasonCode || null
+            };
+          },
+          setState: function (patch) {
+            try {
+              if (!patch || typeof patch !== 'object') return;
+              if (patch.gate === 'ready' || patch.gate === 'degraded' || patch.gate === 'failed') {
+                startupRecoveryGate = patch.gate;
+              }
+              if (typeof patch.degraded === 'boolean') startupRecoveryDegraded = patch.degraded;
+              if (Object.prototype.hasOwnProperty.call(patch, 'diagnostic')) {
+                startupRecoveryDiagnostic = patch.diagnostic || null;
+              }
+            } catch (_e) {}
+          },
+          getPendingSummary: function () {
+            try {
+              var mgr = _getOnlineVoiceOpManager();
+              if (mgr && typeof mgr.listPendingReplacements === 'function') {
+                return mgr.listPendingReplacements();
+              }
+              return { ok: false, reasonCode: 'recover_scan_unavailable', pending: [] };
+            } catch (_e) {
+              return { ok: false, reasonCode: 'operation_state_read_failed', pending: [] };
+            }
+          },
+          recoverPending: function () {
+            try {
+              if (typeof onlineVoicePendingReplaceRecovery === 'function') {
+                return onlineVoicePendingReplaceRecovery();
+              }
+            } catch (_e) {}
+            return Promise.resolve({
+              ok: false, reasonCode: 'recover_scan_unavailable', errorCode: 'recover_scan_unavailable',
+              retryable: true, readFailed: true, scanned: 0, recovered: 0, pending: 0, failed: 0, results: []
+            });
+          },
+          logger: logger
+        });
+      _ipc.handle('voice-online:startup-recovery-diagnostic', function (_e) {
+        return _onlineStartupRecoveryController.getDiagnostic(_e);
+      });
+      _ipc.handle('voice-online:credential-recover-pending', async function (_e) {
+        // 显式批量重试：忽略第二个参数（即使 Renderer 传入 operationId 也不使用）。
+        return await _onlineStartupRecoveryController.retryPending(_e);
+      });
+      _onlineStartupRecoveryIpcState = { available: true, reasonCode: null };
+      } catch (_e) {
+        _onlineStartupRecoveryIpcState = { available: false, reasonCode: 'startup_recovery_ipc_unavailable' };
+        try { logger.warn('[startup-recovery] diagnostic/retry IPC unavailable', { reasonCode: 'startup_recovery_ipc_unavailable' }); } catch (__) {}
+        // 尽力注册显式“不可用”处理器：即使控制器/处理器部分失败，Renderer 也能观察到明确原因，
+        //   而不会误认为诊断与重试可用。
+        try {
+          _ipc.handle('voice-online:startup-recovery-diagnostic', function () {
+            return {
+              ok: false, status: 'failed', reasonCode: 'startup_recovery_ipc_unavailable',
+              errorCode: 'startup_recovery_ipc_unavailable', retryable: false,
+              ipcUnavailable: true, degraded: false, pending: [], pendingCount: 0,
+              pendingReadOk: false, pendingReadFailed: true
+            };
+          });
+        } catch (__) {}
+        try {
+          _ipc.handle('voice-online:credential-recover-pending', function () {
+            return Promise.resolve({
+              ok: false, status: 'failed', reasonCode: 'startup_recovery_ipc_unavailable',
+              errorCode: 'startup_recovery_ipc_unavailable', retryable: false,
+              ipcUnavailable: true, rejected: true
+            });
+          });
+        } catch (__) {}
+      }
       _ipc.handle('voice-engine:list', function () { return { ok: true, engines: voiceEngine.listEngines() }; });
       // v1.20.10：返回完整目录（含 healthPaths / framework / synthesizePath）
       _ipc.handle('voice-engine:list-full', function () { return { ok: true, engines: voiceEngine.listEnginesFull() }; });
@@ -7538,13 +8832,61 @@ app.whenReady().then(() => {
           return { ok: false, error: 'probe-exception:' + ((e && e.message) || e) };
         }
       });
+      // v1.22 统一本地可用性检测：单引擎
+      _ipc.handle('voice-engine:detect-local', async function (_e, payload) {
+        try {
+          var did = (payload && payload.engineId) || '';
+          var dcfg = (payload && payload.config) || {};
+          var dr = await voiceEngine.detectLocalAvailability(did, dcfg);
+          return dr;
+        } catch (e) {
+          return {
+            ok: false, engineId: (payload && payload.engineId) || '', ready: false,
+            connectionStatus: 'connection_failed', responseStatus: 'no_response',
+            modelStatus: 'unknown', modelStatusText: '无法确认模型安装/加载状态',
+            failureCode: 'detect-exception', failureReason: '检测异常：' + ((e && e.message) || e),
+            actionableHint: '请稍后点击「重新检测」。', checkedAt: new Date().toISOString()
+          };
+        }
+      });
+      // v1.22 统一本地可用性检测：全部本地引擎独立检测（结果互不污染）
+      _ipc.handle('voice-engine:detect-local-all', async function (_e, payload) {
+        try {
+          var configs = (payload && payload.configs) || {};
+          var locals = voiceEngine.listEngines().filter(function (x) { return x.kind === voiceEngine.KIND_LOCAL; });
+          var out = [];
+          for (var di = 0; di < locals.length; di++) {
+            var lid = locals[di].id;
+            var lcfg = configs[lid] || {};
+            try {
+              out.push(await voiceEngine.detectLocalAvailability(lid, lcfg));
+            } catch (le) {
+              out.push({
+                ok: false, engineId: lid, engineLabel: locals[di].label || lid, ready: false,
+                connectionStatus: 'connection_failed', responseStatus: 'no_response',
+                modelStatus: 'unknown', modelStatusText: '无法确认模型安装/加载状态',
+                failureCode: 'detect-exception', failureReason: '检测异常：' + ((le && le.message) || le),
+                actionableHint: '请稍后点击「重新检测」。', checkedAt: new Date().toISOString()
+              });
+            }
+          }
+          return { ok: true, results: out };
+        } catch (e) {
+          return { ok: false, results: [], error: 'detect-all-exception:' + ((e && e.message) || e) };
+        }
+      });
       // 测试生成：返回 { ok, mime, audio: { base64 }, durationSec }，audio 通过 base64 传到渲染层
       _ipc.handle('voice-engine:test-generate', async function (_e, payload) {
         try {
           var id = (payload && payload.engineId) || '';
           var cfg = (payload && payload.config) || {};
           var pl = (payload && payload.payload) || {};
-          var r = await voiceEngine.testGenerate(id, cfg, pl);
+          if (_isRegisteredOnlineProvider(id)) {
+            // Phase 2B/3 + provider expansion：已注册的在线 TTS（经 online-tts-service → 在线目录 → Provider → AudioResultStore）
+            var onlineResult = await _getOnlineTtsService().generateLegacy({ engineId: id, config: cfg, payload: pl });
+            return Object.assign({ ok: onlineResult && onlineResult.ok === true }, onlineResult || {});
+          }
+          var r = await legacyVoiceBridge.generate({ engineId: id, config: cfg, payload: pl });
           if (r && r.ok && r.audio && Buffer.isBuffer(r.audio)) {
             // 限制：超过 25 MB 强制失败（防止 OSS 直推）
             if (r.audio.length > 25 * 1024 * 1024) {
@@ -7968,8 +9310,238 @@ app.whenReady().then(() => {
   // 注册录屏共享 IPC（capture:list-sources / capture:probe / capture:get-rokit-bounds / demo:save-recording / demo:export-mp4）
   try { aiDemo && aiDemo.attachIpc(ipcMain, { app: app }); }
   catch (_e) { logger.warn('[ai-demo] IPC 注册失败', { error: String(_e && _e.message || _e) }); }
+
+  // ---------- Phase 1：AI Capability Registry / Credential Reference ----------
+  // 启动顺序（0005–0008）：创建 Registry → 遗留租约恢复 → 未完成操作恢复 →
+  //   一致性校验 → 开放 Resolver。全部在 createWindow() 之前完成，Renderer 不可先调用。
+  // 旧槽位（llm-api-key / voice-cred:<providerId>:api-key）仅只读兼容，绝不自动迁移。
+  // Repair 006 / R7：启动恢复门闩——恢复全部完成前保持 pending（拒绝建窗）。
+  // 独立源码切片执行环境（无模块级门闩变量）保持既有同步建窗行为：
+  // 正常 Electron 启动门闩为 pending，此处恒不触发。
+  if (startupRecoveryGate !== 'pending' && startupRecoveryGate !== 'failed') {
+    createWindow();
+  }
+  (async function () {
+  let _startupRecoveryFailed = false;
+  let _startupRecoveryRetryPending = false;
+  let _startupRecoveryPendingReason = null;
+  startupRecoveryDegraded = false;
+  startupRecoveryDiagnostic = null;
+  startupRecoveryGate = 'pending';
+  startupRecoveryPendingRequest = false;
+  try {
+    const voiceCredentials = require('./voice/credentials');
+    function acquireSharedLegacyLock(key, opts) {
+      if (!aiCredentialService || typeof aiCredentialService.acquireLegacyLock !== 'function') {
+        return Promise.resolve({ ok: false, reasonCode: 'legacy_lock_unavailable' });
+      }
+      return aiCredentialService.acquireLegacyLock(key, opts);
+    }
+    const legacyReader = {
+      readLlmApiKey: function () { return secrets.getApiKey(); },
+      getLlmProviderId: function () {
+        try {
+          const s = store && typeof store.getSettings === 'function' ? store.getSettings() : null;
+          return (s && s.provider) ? String(s.provider) : '';
+        } catch (_e) { return ''; }
+      },
+      readVoiceKey: function (providerId) {
+        if (!voiceLegacyCredentialStore) {
+          voiceLegacyCredentialStore = voiceCredentials.createVoiceCredentialStore({
+            acquireLegacyLock: acquireSharedLegacyLock
+          });
+        }
+        return voiceLegacyCredentialStore.getApiKey(providerId);
+      },
+      getVoiceKeyStatus: function (providerId) {
+        if (!voiceLegacyCredentialStore) {
+          voiceLegacyCredentialStore = voiceCredentials.createVoiceCredentialStore({
+            acquireLegacyLock: acquireSharedLegacyLock
+          });
+        }
+        return readLegacyVoiceStatusFromStore(voiceLegacyCredentialStore, providerId);
+      }
+    };
+    aiCredentialService = createAiCredentialService({
+      store: store,
+      legacyReader: legacyReader,
+      onCredentialRefChanged: applyAiCredentialRefChange
+    });
+    try { setAiCredentialService(aiCredentialService); } catch (_e) {}
+    aiCredentialService.registerIpc(ipcMain, {
+      isTrustedSender: function (event) {
+        try {
+          return !!(event && event.sender && mainWindow && !mainWindow.isDestroyed() &&
+            event.sender === mainWindow.webContents);
+        } catch (_e) { return false; }
+      },
+      // Repair 009 / N-A：AI 凭据 IPC 统一启动门禁（主进程权威 gate，忽略 Renderer 声明）。
+      //   ready 放行；degraded 仅放行只读查询；failed/pending/非法 gate 一律拒绝。
+      checkStartupGate: function (channel) {
+        try {
+          if (typeof startupRecoveryGate === 'undefined') {
+            return { ok: false, reasonCode: 'startup_recovery_gate_invalid' };
+          }
+          var gate = startupRecoveryGate;
+          var readChannels = {
+            'ai-capability:list': true,
+            'ai-credential:list': true,
+            'ai-credential:status': true,
+            'ai-credential:impact': true
+          };
+          if (gate === 'ready') return { ok: true };
+          if (gate === 'degraded') {
+            if (readChannels[channel] === true) return { ok: true };
+            return { ok: false, reasonCode: 'startup_recovery_degraded' };
+          }
+          if (gate === 'failed') return { ok: false, reasonCode: 'startup_recovery_failed' };
+          if (gate === 'pending') return { ok: false, reasonCode: 'startup_recovery_pending' };
+          return { ok: false, reasonCode: 'startup_recovery_gate_invalid' };
+        } catch (_e) {
+          return { ok: false, reasonCode: 'startup_recovery_gate_invalid' };
+        }
+      }
+    });
+    const aiInit = await aiCredentialService.initialize();
+    // Repair 008 / NEW-002 + Final Gap A：initialize() 结果必须 fail-closed。
+    //   · 只有明确可识别且 ok===true 才视为初始化成功；
+    //   · ok===false && retryable===true → 可重试降级（degraded），保留脱敏诊断；
+    //   · ok===false && retryable!==true → 硬失败（failed，fail-closed）；
+    //   · undefined / null / {} / 缺少 ok 字段 / 非对象等无法识别的返回值 → 一律硬失败（failed），
+    //     不得默认为成功，不得落入 ready、对账或自动恢复。
+    const _aiInitRecognized = !!aiInit && typeof aiInit === 'object' && !Array.isArray(aiInit);
+    const _aiInitExplicitSuccess = _aiInitRecognized && aiInit.ok === true;
+    if (!_aiInitExplicitSuccess) {
+      const _aiInitReason = (_aiInitRecognized && (aiInit.reasonCode || aiInit.errorCode)) ||
+        (_aiInitRecognized ? 'ai_credential_init_failed' : 'ai_credential_init_result_invalid');
+      const _aiInitRetryable = _aiInitRecognized && aiInit.ok === false && aiInit.retryable === true;
+      if (_aiInitRetryable) {
+        _startupRecoveryRetryPending = true;
+        _startupRecoveryPendingReason = _aiInitReason;
+        startupRecoveryDiagnostic = {
+          reasonCode: _aiInitReason,
+          retryable: true,
+          degraded: true,
+          pending: 0,
+          failed: 0,
+          retryAction: 'voice-online:credential-recover-pending',
+          note: 'degraded start: AI credential initialization retryable failure; explicit retry required'
+        };
+      } else {
+        _startupRecoveryFailed = true;
+        _startupRecoveryPendingReason = _aiInitReason;
+      }
+    }
+    try {
+      logger.info('[ai-credential] initialized', {
+        ok: _aiInitExplicitSuccess,
+        recognized: _aiInitRecognized,
+        reason: (_aiInitRecognized && aiInit.reasonCode) || 'unknown',
+        available: !!(aiCredentialService && aiCredentialService.available)
+      });
+    } catch (_e) {}
+    if (!_startupRecoveryFailed && !_startupRecoveryRetryPending) {
+      try {
+        const reconciled = await reconcileVoiceAiCredentialRefs();
+        logger.info('[ai-credential] voice refs reconciled', {
+          ok: !!(reconciled && reconciled.ok),
+          updated: (reconciled && reconciled.updated) || 0,
+          mismatches: (reconciled && reconciled.mismatches) || 0,
+          mismatchProviders: (reconciled && reconciled.mismatchProviders) || [],
+          reason: (reconciled && reconciled.reasonCode) || null
+        });
+      } catch (_e) {}
+    }
+    // Repair 005 / P0-2 + Repair 006 / R7：真实启动生命周期内扫描并恢复未完成的 replaceRecovery。
+    //   恢复返回失败/异常时门闩进入 failed，不得无条件放行建窗。
+    //   Repair 008 / NEW-002：AI 初始化已失败（硬失败或可重试降级）时不得继续自动恢复副作用。
+    if (!_startupRecoveryFailed && !_startupRecoveryRetryPending) try {
+      if (typeof onlineVoicePendingReplaceRecovery === 'function') {
+        const _recRes = await onlineVoicePendingReplaceRecovery();
+        if (!_recRes || _recRes.ok !== true) {
+          const _recReason = (_recRes && (_recRes.reasonCode || _recRes.errorCode)) || 'recover_scan_failed';
+          // Repair 007 / ISS-005：区分可重试 pending（读取失败/仍有待恢复项）与硬失败。
+          const _recRetryable = !!(_recRes && (
+            _recRes.retryable === true ||
+            _recRes.readFailed === true ||
+            _recReason === 'recover_scan_failed' ||
+            _recReason === 'recover_scan_unavailable' ||
+            _recReason === 'operation_state_read_failed' ||
+            _recReason === 'operation_state_parse_failed' ||
+            _recReason === 'operation_state_corrupt' ||
+            ((_recRes.pending || 0) > 0 && !((_recRes.failed || 0) > 0))
+          ));
+          if (_recRetryable) {
+            _startupRecoveryRetryPending = true;
+            _startupRecoveryPendingReason = _recReason;
+            startupRecoveryDiagnostic = {
+              reasonCode: _recReason,
+              retryable: true,
+              degraded: true,
+              scanned: (_recRes && _recRes.scanned) || 0,
+              recovered: (_recRes && _recRes.recovered) || 0,
+              pending: (_recRes && _recRes.pending) || 0,
+              failed: (_recRes && _recRes.failed) || 0,
+              retryAction: 'voice-online:credential-recover-replace',
+              note: 'degraded start: no automatic conflicting recovery; retry explicitly after storage is readable'
+            };
+          } else {
+            _startupRecoveryFailed = true;
+          }
+          try {
+            logger.warn('[online-voice] startup replace recovery incomplete', {
+              ok: !!( _recRes && _recRes.ok),
+              pending: (_recRes && _recRes.pending) || 0,
+              failed: (_recRes && _recRes.failed) || 0,
+              reason: (_recRes && _recRes.reasonCode) || null,
+              retryable: _recRetryable
+            });
+          } catch (_e) {}
+        }
+      }
+    } catch (_e) {
+      _startupRecoveryFailed = true;
+      try { logger.warn('[online-voice] startup replace recovery failed', { error: String((_e && _e.message) || _e) }); } catch (__) {}
+    }
+  } catch (_e) {
+    _startupRecoveryFailed = true;
+    try { logger.warn('[ai-credential] 初始化失败', { error: String(_e && _e.message || _e) }); } catch (__) {}
+  }
+
+  // Repair 006 / R7 + Repair 007 / ISS-005：恢复门闩结算。
+  //   ready：恢复完成；degraded：可重试 pending（安全降级进入界面，保留诊断与重试）；
+  //   failed：硬失败，保持 fail-closed（不建窗、不放行挂起请求）。
+  startupRecoveryGate = _startupRecoveryFailed ? 'failed' : 'ready';
+  if (startupRecoveryGate === 'ready' && _startupRecoveryRetryPending) {
+    startupRecoveryGate = 'degraded';
+  }
+  startupRecoveryDegraded = startupRecoveryGate === 'degraded';
+  if (startupRecoveryDegraded) {
+    try {
+      logger.warn('[startup-recovery] 启动恢复存在可重试待办，降级进入界面（禁止冲突自动恢复）', {
+        reason: _startupRecoveryPendingReason || 'unknown',
+        diagnostic: startupRecoveryDiagnostic
+      });
+    } catch (_e) {}
+  }
+  if (_startupRecoveryFailed) {
+    startupRecoveryDiagnostic = {
+      reasonCode: (_startupRecoveryPendingReason || (aiCredentialService && aiCredentialService.getInitResult && (aiCredentialService.getInitResult() || {}).reasonCode)) || 'startup_recovery_failed',
+      retryable: false,
+      degraded: false,
+      recoveryPath: '检查 AI 凭据存储与一致性校验结果后重启；若为 replace 恢复失败可经 voice-online:credential-recover-replace 显式恢复'
+    };
+    try { logger.error('[startup-recovery] 启动恢复失败，主窗口保持未创建（fail-closed）', { diagnostic: startupRecoveryDiagnostic }); } catch (_e) {}
+    return;
+  }
   createWindow();
   stageMark('window-created');
+  // 恢复完成后刷新在 pending 期间挂起的 second-instance / activate 请求。
+  if (startupRecoveryPendingRequest) {
+    startupRecoveryPendingRequest = false;
+    try { ensureMainWindow('startup-recovery-complete'); } catch (_e) {}
+  }
+  })();
   // attachWindowControls 已在 createWindow() 内部挂载（避免 macOS activate 新窗口漏挂）
 
   // v1.30（Rokit 账号接入）：恢复上次登录状态。
@@ -8192,13 +9764,27 @@ app.whenReady().then(() => {
 
   // v1.21：清理旧版独立凭据槽位（github-pat / youtube-api-key）。
   //   github-pat 若为老用户唯一凭据，会先迁移进 oauth-github 再删，避免 GitHub 发布失效。
+  // v1.25：同时清理旧版独立在线 TTS 槽位（openai-tts-api-key / elevenlabs-tts-api-key），
+  //   不迁移、不影响 llm-api-key。
   try {
     secrets.purgeLegacySecretSlots().then(function (r) {
-      if (r && (r.githubPat !== 'absent' || r.youtubeApiKey !== 'absent')) {
+      if (r && (r.githubPat !== 'absent' || r.youtubeApiKey !== 'absent' || r.openaiTts !== 'absent' || r.elevenlabsTts !== 'absent')) {
         logger.info('[secrets] legacy secret slots purged', r);
       }
     }).catch(function (e) { logger.warn('[secrets] purge legacy slots failed', { error: String((e && e.message) || e) }); });
   } catch (_e) {}
+
+  // v1.25（ROKIT-LEGACY-TTS-CLEANUP-001）：清理旧版独立在线 TTS 的非敏感配置行
+  //   （settings_kv: onlineTtsConfig.openai-tts / onlineTtsConfig.elevenlabs-tts）。
+  //   仅清理固定旧键，幂等；失败只记日志，不阻断启动。
+  try {
+    const r = legacyTtsCleanup.purgeLegacyOnlineTtsConfig(store);
+    if (r && (r.cleaned.length || r.failed.length)) {
+      logger.info('[legacy-tts-cleanup] onlineTtsConfig purged', r);
+    }
+  } catch (e) {
+    logger.warn('[legacy-tts-cleanup] purge failed', { error: String((e && e.message) || e) });
+  }
 
   // v1.29（ROKIT-WECHAT-CREDENTIAL-ENCRYPTION-001）：公众号凭据一次性迁移
   //   旧版：AppID / AppSecret 以**明文**存于 keytar 槽位

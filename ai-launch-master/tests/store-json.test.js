@@ -83,50 +83,72 @@ describe('Store JSON 兜底 · Settings', () => {
   it('默认应返回 deepseek 占位配置', () => {
     const s = new Store(dbPath);
     const out = s.getSettings();
-    expect(out.base_url).toBe('https://api.deepseek.com/v1');
+    expect(out.provider).toBe('');
+    expect(out.base_url).toBe('https://api.deepseek.com');
     expect(out.api_key).toBe('');
-    expect(out.model).toBe('deepseek-chat');
+    expect(out.model).toBe('deepseek-flash');
   });
 
-  it('saveSettings 后应落盘到 jsonFile', () => {
+  it('saveSettings 后应落盘到 jsonFile（不落新明文 api_key）', () => {
     const s = new Store(dbPath);
-    s.saveSettings({ api_key: 'k1', model: 'm1', base_url: 'https://x.com/v1' });
+    s.saveSettings({ provider: 'deepseek', api_key: 'k1', model: 'm1', base_url: 'https://x.com/v1' });
     expect(fs.existsSync(jsonFile)).toBe(true);
     const data = JSON.parse(fs.readFileSync(jsonFile, 'utf8'));
-    expect(data.settings.api_key).toBe('k1');
+    expect(data.settings.provider).toBe('deepseek');
+    expect(data.settings.api_key).toBeUndefined();
     expect(data.settings.model).toBe('m1');
     expect(data.settings.base_url).toBe('https://x.com/v1');
+    expect(s.getSettings().api_key).toBe('');
   });
 
   it('部分字段缺失时应回退到默认值并写盘', () => {
     const s = new Store(dbPath);
     s.saveSettings({ api_key: 'only-key' });
-    expect(s.getSettings().api_key).toBe('only-key');
-    expect(s.getSettings().base_url).toBe('https://api.deepseek.com/v1');
-    expect(s.getSettings().model).toBe('deepseek-chat');
+    expect(s.getSettings().api_key).toBe('');
+    expect(s.getSettings().provider).toBe('');
+    expect(s.getSettings().base_url).toBe('https://api.deepseek.com');
+    expect(s.getSettings().model).toBe('deepseek-flash');
     const data = JSON.parse(fs.readFileSync(jsonFile, 'utf8'));
-    expect(data.settings.api_key).toBe('only-key');
+    expect(data.settings.api_key).toBeUndefined();
+  });
+
+  it('JSON 兜底：历史遗留 api_key 保留但不会被新值覆盖', () => {
+    fs.writeFileSync(jsonFile, JSON.stringify({
+      settings: { base_url: 'https://x.com/v1', api_key: 'legacy-plain', model: 'old' },
+      works: [], pubs: [], channels: []
+    }), 'utf8');
+    const s = new Store(dbPath);
+    s.saveSettings({ provider: 'custom', api_key: 'new-plain', model: 'new', base_url: 'https://y.com/v1' });
+    const data = JSON.parse(fs.readFileSync(jsonFile, 'utf8'));
+    expect(data.settings.api_key).toBe('legacy-plain');
+    expect(data.settings.provider).toBe('custom');
+    expect(data.settings.model).toBe('new');
+    expect(s.getSettings().api_key).toBe('legacy-plain');
+    s.clearPlaintextApiKey();
+    expect(s.getSettings().api_key).toBe('');
   });
 
   it('连续多次 saveSettings 应保持单条记录（upsert 语义）', () => {
     const s = new Store(dbPath);
-    s.saveSettings({ api_key: 'k1' });
-    s.saveSettings({ api_key: 'k2' });
-    expect(s.getSettings().api_key).toBe('k2');
+    s.saveSettings({ provider: 'deepseek', model: 'm1' });
+    s.saveSettings({ provider: 'openai', model: 'm2' });
+    expect(s.getSettings().provider).toBe('openai');
+    expect(s.getSettings().model).toBe('m2');
     const data = JSON.parse(fs.readFileSync(jsonFile, 'utf8'));
     // 只应有 1 条 settings
-    expect(data.settings.api_key).toBe('k2');
+    expect(data.settings.provider).toBe('openai');
+    expect(data.settings.model).toBe('m2');
   });
 
   it('updated_at 字段应在每次保存时被刷新', () => {
     const s = new Store(dbPath);
-    s.saveSettings({ api_key: 'a' });
+    s.saveSettings({ model: 'a' });
     const t1 = s.getSettings().updated_at;
     expect(t1).toBeTruthy();
     // 等 10ms 保证 ISO 时间戳差
     return new Promise((resolve) => {
       setTimeout(() => {
-        s.saveSettings({ api_key: 'b' });
+        s.saveSettings({ model: 'b' });
         const t2 = s.getSettings().updated_at;
         expect(t2 > t1).toBe(true);
         resolve();
@@ -316,7 +338,7 @@ describe('Store JSON 兜底 · Channels', () => {
 describe('Store JSON 兜底 · 持久化往返', () => {
   it('关闭再打开后所有数据应可恢复（模拟进程重启）', () => {
     let s1 = new Store(dbPath);
-    s1.saveSettings({ api_key: 'persist-key' });
+    s1.saveSettings({ provider: 'deepseek', base_url: 'https://api.deepseek.com/v1', model: 'persist-model', api_key: 'persist-key' });
     s1.saveWork({ id: 'w1', name: '持久化作品' });
     s1.addPub({ work_id: 'w1', platform: 'GitHub', title: 't' });
     s1.saveChannel({ name: '钉钉', kind: 'custom' });
@@ -324,7 +346,9 @@ describe('Store JSON 兜底 · 持久化往返', () => {
     // 模拟进程重启：丢弃 in-memory 实例，重新构造
     s1 = null;
     const s2 = new Store(dbPath);
-    expect(s2.getSettings().api_key).toBe('persist-key');
+    expect(s2.getSettings().provider).toBe('deepseek');
+    expect(s2.getSettings().model).toBe('persist-model');
+    expect(s2.getSettings().api_key).toBe('');
     expect(s2.listWorks()).toHaveLength(1);
     expect(s2.listWorks()[0].name).toBe('持久化作品');
     expect(s2.listPubs()).toHaveLength(1);
@@ -334,7 +358,7 @@ describe('Store JSON 兜底 · 持久化往返', () => {
 
   it('JSON 文件体积应保持人可读（pretty-printed）', () => {
     const s = new Store(dbPath);
-    s.saveSettings({ api_key: 'k' });
+    s.saveSettings({ provider: 'deepseek', model: 'm' });
     s.saveWork({ id: 'w1', name: 'A' });
     const raw = fs.readFileSync(jsonFile, 'utf8');
     // 含换行和缩进（pretty-printed）

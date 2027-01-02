@@ -89,6 +89,43 @@ function isDuplicateColumnError(e, columnName) {
   return String(m[1]).toLowerCase() === String(columnName).toLowerCase();
 }
 
+// 第二阶段：自定义模型可选配置（全部可选，缺省即旧行为：Bearer + /chat/completions）
+const SETTINGS_OPTIONAL_DEFAULTS = {
+  api_path: '',
+  api_protocol: '', // '' 等价 chat-completions（OpenAI 兼容）；可选 responses / anthropic-messages / gemini-native / system-one
+  auth_type: 'bearer',
+  auth_header_name: '',
+  auth_query_param: '',
+  custom_header_names: '',
+  max_tokens_field: '',
+  omit_temperature: ''
+};
+function normalizeOptionalSettings(s) {
+  const src = (s && typeof s === 'object') ? s : {};
+  const out = {};
+  Object.keys(SETTINGS_OPTIONAL_DEFAULTS).forEach(function (k) {
+    let v = src[k] !== undefined && src[k] !== null ? String(src[k]).trim() : SETTINGS_OPTIONAL_DEFAULTS[k];
+    if (k === 'auth_type') {
+      v = v.toLowerCase();
+      if (['bearer', 'api-key', 'header', 'query'].indexOf(v) < 0) v = 'bearer';
+    } else if (k === 'max_tokens_field') {
+      if (v !== 'max_tokens' && v !== 'max_completion_tokens') v = '';
+    } else if (k === 'omit_temperature') {
+      if (v !== '0' && v !== '1') v = '';
+    } else if (k === 'api_protocol') {
+      v = v.toLowerCase();
+      if (['', 'chat-completions', 'responses', 'anthropic-messages', 'gemini-native', 'system-one'].indexOf(v) < 0) v = '';
+    } else if (k === 'custom_header_names') {
+      if (v.length > 4096) v = '';
+    } else {
+      const max = k === 'auth_header_name' || k === 'auth_query_param' ? 128 : 2048;
+      if (v.length > max) v = v.slice(0, max);
+    }
+    out[k] = v;
+  });
+  return out;
+}
+
 // 当前 schema 版本号。修改表结构时需追加新迁移，勿直接修改旧迁移。
 //   v1：初始表结构
 //   v2：新增 channels 表
@@ -745,7 +782,10 @@ class Store {
       try {
         this.db = new Database(file);
         try { this.db.exec('PRAGMA journal_mode = WAL;'); } catch (_e) {}
+        // Repair 005：多连接/跨进程并发写 settings_kv 原子 CAS 时等待锁而非立即 SQLITE_BUSY。
+        try { this.db.exec('PRAGMA busy_timeout = 5000;'); } catch (_e) {}
         this.migrate();
+        this.ensureSettingsColumns();
       } catch (e) {
         this.mode = 'error';
         this.db = null;
@@ -897,6 +937,36 @@ class Store {
     //     （用户后来把重复数据修好了也不会自愈）。
     //     现在它每次启动都重试一次 → 失败不阻断启动，数据修好后下次启动自愈。
     this.ensurePubsPubKeyIndex();
+  }
+
+  // 防御性补列：settings 的可选配置列（provider + 第二阶段自定义模型配置）
+  //   - 历史库（user_version=14）缺列时自动补上，不改动已有行，也不提升版本号；
+  //   - 幂等：逐列检查，已存在则跳过；只忽略 duplicate column，真实异常照常抛出。
+  ensureSettingsColumns() {
+    if (this.mode !== 'sqlite') return;
+    let cols = null;
+    try { cols = this.all('PRAGMA table_info(settings)'); } catch (_e) { return; }
+    if (!cols || !cols.length) return;
+    const have = new Set(cols.map(function (c) { return c && c.name; }));
+    const want = [
+      ['provider', "ALTER TABLE settings ADD COLUMN provider TEXT DEFAULT ''"],
+      ['api_path', "ALTER TABLE settings ADD COLUMN api_path TEXT DEFAULT ''"],
+      ['api_protocol', "ALTER TABLE settings ADD COLUMN api_protocol TEXT DEFAULT ''"],
+      ['auth_type', "ALTER TABLE settings ADD COLUMN auth_type TEXT DEFAULT 'bearer'"],
+      ['auth_header_name', "ALTER TABLE settings ADD COLUMN auth_header_name TEXT DEFAULT ''"],
+      ['auth_query_param', "ALTER TABLE settings ADD COLUMN auth_query_param TEXT DEFAULT ''"],
+      ['custom_header_names', "ALTER TABLE settings ADD COLUMN custom_header_names TEXT DEFAULT ''"],
+      ['max_tokens_field', "ALTER TABLE settings ADD COLUMN max_tokens_field TEXT DEFAULT ''"],
+      ['omit_temperature', "ALTER TABLE settings ADD COLUMN omit_temperature TEXT DEFAULT ''"]
+    ];
+    for (const w of want) {
+      if (have.has(w[0])) continue;
+      try {
+        this.exec(w[1]);
+      } catch (e) {
+        if (!isDuplicateColumnError(e, w[0])) throw e;
+      }
+    }
   }
 
   // 防御性：为 pubs.pub_key 建**部分唯一索引**（只约束非空键）
@@ -1255,7 +1325,13 @@ class Store {
       throw this._planPersistErr('JSON_RECOVERY_FAILED',
         '本地数据尚未恢复成功，已阻止写入以保护原始文件与候选文件：' + String(this.initError || ''));
     }
-    try { fs.writeFileSync(this.jsonFile, JSON.stringify(this.data, null, 2)); } catch (_e) {}
+    // Repair 006 / R2：普通写异常不得静默吞掉（写失败必须让调用方感知并回滚内存）。
+    try {
+      fs.writeFileSync(this.jsonFile, JSON.stringify(this.data, null, 2));
+    } catch (e) {
+      throw this._planPersistErr('JSON_WRITE_FAILED',
+        '本地 JSON 写入失败：' + String((e && e.message) || e), e);
+    }
   }
 
   // ---------- 设置（BYOK） ----------
@@ -1263,36 +1339,53 @@ class Store {
   // 这里仍保留对 base_url / model 的存储；迁移过程中若发现 settings.api_key 仍存在，
   // 由 main.js 触发一次性明文迁移（详见 secrets.migratePlaintextApiKey）。
   getSettings() {
-    const def = { base_url: 'https://api.deepseek.com/v1', api_key: '', model: 'deepseek-chat', updated_at: '' };
+    const optDef = normalizeOptionalSettings(null);
+    const def = Object.assign({ provider: '', base_url: 'https://api.deepseek.com', api_key: '', model: 'deepseek-flash', updated_at: '' }, optDef);
     if (this.mode === 'sqlite') {
-      const row = this.get('SELECT base_url, api_key, model, updated_at FROM settings WHERE id = 1');
+      // api_key 仅用于兼容读取历史明文并交给启动迁移，不再由 saveSettings 写入；
+      // settings:get IPC 会在返回渲染层前移除该字段。
+      const row = this.get('SELECT provider, base_url, api_key, model, updated_at, api_path, api_protocol, auth_type, auth_header_name, auth_query_param, custom_header_names, max_tokens_field, omit_temperature FROM settings WHERE id = 1');
       return row
-        ? { base_url: row.base_url, api_key: row.api_key || '', model: row.model, updated_at: row.updated_at }
+        ? Object.assign({ provider: row.provider || '', base_url: row.base_url, api_key: row.api_key || '', model: row.model, updated_at: row.updated_at }, normalizeOptionalSettings(row))
         : def;
     }
     const s = this.data.settings || def;
-    return { base_url: s.base_url, api_key: s.api_key || '', model: s.model, updated_at: s.updated_at };
+    return Object.assign({ provider: s.provider || '', base_url: s.base_url, api_key: s.api_key || '', model: s.model, updated_at: s.updated_at }, normalizeOptionalSettings(s));
   }
   saveSettings(s) {
     const now = new Date().toISOString();
-    const row = {
-      base_url: (s && s.base_url) || 'https://api.deepseek.com/v1',
-      api_key: (s && s.api_key) || '',
-      model: (s && s.model) || 'deepseek-chat',
+    const optional = normalizeOptionalSettings(s);
+    const row = Object.assign({
+      provider: (s && s.provider) || '',
+      base_url: (s && s.base_url) || 'https://api.deepseek.com',
+      model: (s && s.model) || 'deepseek-flash',
       updated_at: now
-    };
+    }, optional);
     if (this.mode === 'sqlite') {
-      // v1.5 起仅写入 base_url / model，api_key 一律由 secrets.js 负责
-      // 仍保留 api_key 列的写入，仅当调用方显式传入时（例如一次性迁移或回退路径）
+      // 安全约束：saveSettings 不再接收或写入 api_key。API Key 只能经 secrets.js → keytar。
+      // 这里也不清空历史 api_key 列：若 keytar 不可用/迁移失败，启动迁移负责保留旧值；
+      // 只有显式清除 Key 或迁移确认持久化成功后才清空。
       this.run(`
-        INSERT INTO settings (id, base_url, api_key, model, updated_at)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO settings (id, provider, base_url, model, updated_at, api_path, api_protocol, auth_type, auth_header_name, auth_query_param, custom_header_names, max_tokens_field, omit_temperature)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
-          base_url = excluded.base_url, api_key = excluded.api_key,
-          model = excluded.model, updated_at = excluded.updated_at
-      `, [1, row.base_url, row.api_key, row.model, row.updated_at]);
+          provider = excluded.provider,
+          base_url = excluded.base_url,
+          model = excluded.model,
+          updated_at = excluded.updated_at,
+          api_path = excluded.api_path,
+          api_protocol = excluded.api_protocol,
+          auth_type = excluded.auth_type,
+          auth_header_name = excluded.auth_header_name,
+          auth_query_param = excluded.auth_query_param,
+          custom_header_names = excluded.custom_header_names,
+          max_tokens_field = excluded.max_tokens_field,
+          omit_temperature = excluded.omit_temperature
+      `, [1, row.provider, row.base_url, row.model, row.updated_at, row.api_path, row.api_protocol, row.auth_type, row.auth_header_name, row.auth_query_param, row.custom_header_names, row.max_tokens_field, row.omit_temperature]);
     } else {
-      this.data.settings = row;
+      // JSON 兜底同样不接收新明文 Key；仅保留历史遗留值（若有）交给迁移处理。
+      const legacy = this.data.settings && this.data.settings.api_key ? this.data.settings.api_key : '';
+      this.data.settings = Object.assign({}, row, legacy ? { api_key: legacy } : {});
       this.saveJson();
     }
     return this.getSettings();
@@ -4120,9 +4213,22 @@ class Store {
       this.run('INSERT INTO settings_kv (k, v, updated_at) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = excluded.updated_at',
         [key, value == null ? null : String(value), new Date().toISOString()]);
     } else {
-      if (!this.data.settings_kv) this.data.settings_kv = {};
-      this.data.settings_kv[key] = value;
-      this.saveJson();
+      // Repair 006 / R2：JSON 兜底模式先改内存再落盘，写失败必须回滚内存再抛错。
+      //   注意：JSON 模式无跨进程原子保证，仅保证单进程内存与磁盘一致。
+      const hadKv = !!(this.data && this.data.settings_kv && typeof this.data.settings_kv === 'object');
+      const kv = hadKv ? this.data.settings_kv : {};
+      if (!hadKv) this.data.settings_kv = kv;
+      const hadKey = Object.prototype.hasOwnProperty.call(kv, key);
+      const oldValue = hadKey ? kv[key] : undefined;
+      kv[key] = value;
+      try {
+        this.saveJson();
+      } catch (e) {
+        if (hadKey) kv[key] = oldValue;
+        else { try { delete kv[key]; } catch (_e) {} }
+        if (!hadKv) { try { delete this.data.settings_kv; } catch (_e) {} }
+        throw e;
+      }
     }
   }
   getSettingKv(key) {
@@ -4133,6 +4239,121 @@ class Store {
     }
     return this.data.settings_kv ? this.data.settings_kv[key] : null;
   }
+  // Repair 005 / P0-3：settings_kv 原子条件更新（CAS）。
+  //   · expectedValue = null 表示要求键当前不存在或值为 null；
+  //   · SQLite 模式用 BEGIN IMMEDIATE 事务串行化读-比较-写，跨 Manager 实例/跨连接原子；
+  //   · JSON 兜底模式在单进程内同步比较-写（无跨进程原子保证）。
+  // 返回：{ ok:true, conflict:false, current:next } 或 { ok:false, conflict:true, current }
+  compareAndSwapSettingKv(key, expectedValue, nextValue) {
+    const k = String(key || '');
+    const norm = function (v) { return (v === undefined || v === null) ? null : String(v); };
+    const expect = norm(expectedValue);
+    const next = norm(nextValue);
+    if (this.mode === 'sqlite') {
+      // Repair 006 / R1：BEGIN / 读 / 写 / COMMIT / ROLLBACK 任何失败都不得被吞掉或伪装成
+      //   普通冲突；事务结果不确定时禁止继续兜底写入。仅真实嵌套事务（better-sqlite3 的
+      //   db.inTransaction 或 node:sqlite 的 db.isTransaction）才使用单语句条件更新兜底，
+      //   且兜底失败同样显式返回持久化失败。
+      this.ensureSettingsKvTable();
+      try { this.db.exec('PRAGMA busy_timeout = 5000;'); } catch (_e0) {}
+      const persistFailed = function (e, extra) {
+        const out = {
+          ok: false,
+          conflict: false,
+          persistFailed: true,
+          reasonCode: 'setting_kv_persist_failed',
+          current: null,
+          error: String((e && e.message) || e)
+        };
+        return Object.assign(out, extra || {});
+      };
+      const singleStatementFallback = () => {
+        try {
+          if (expect === null) {
+            // Repair 007 / CAS：expected=null 表示“键不存在或值为 null”。
+            //   先更新已有的 null 值行，再尝试插入不存在的行；不能只用 INSERT OR IGNORE。
+            const upd0 = this.run('UPDATE settings_kv SET v = ?, updated_at = ? WHERE k = ? AND v IS NULL', [next, new Date().toISOString(), k]);
+            if (Number(upd0 && upd0.changes) > 0) return { ok: true, conflict: false, current: next };
+            const ins = this.run('INSERT OR IGNORE INTO settings_kv (k, v, updated_at) VALUES (?, ?, ?)', [k, next, new Date().toISOString()]);
+            if (Number(ins && ins.changes) > 0) return { ok: true, conflict: false, current: next };
+          } else {
+            const upd = this.run('UPDATE settings_kv SET v = ?, updated_at = ? WHERE k = ? AND v = ?', [next, new Date().toISOString(), k, expect]);
+            if (Number(upd && upd.changes) > 0) return { ok: true, conflict: false, current: next };
+          }
+          const row2 = this.get('SELECT v FROM settings_kv WHERE k = ?', [k]);
+          return { ok: false, conflict: true, current: norm(row2 ? row2.v : null) };
+        } catch (e3) {
+          return persistFailed(e3);
+        }
+      };
+      const dbInTransaction = () => !!(this.db && (this.db.inTransaction === true || this.db.isTransaction === true));
+      const beganNested = dbInTransaction();
+      try {
+        this.db.exec('BEGIN IMMEDIATE');
+      } catch (eBegin) {
+        if (beganNested || dbInTransaction()) {
+          // 调用方已在事务中：BEGIN 失败属于嵌套事务场景，允许单语句条件更新兜底。
+          return singleStatementFallback();
+        }
+        return persistFailed(eBegin);
+      }
+      try {
+        const row = this.get('SELECT v FROM settings_kv WHERE k = ?', [k]);
+        const cur = norm(row ? row.v : null);
+        if (cur !== expect) {
+          try {
+            this.db.exec('COMMIT');
+          } catch (eCommit) {
+            let rollbackFailed = false;
+            try { this.db.exec('ROLLBACK'); } catch (_eRb) { rollbackFailed = true; }
+            return persistFailed(eCommit, { rollbackFailed: rollbackFailed });
+          }
+          return { ok: false, conflict: true, current: cur };
+        }
+        this.run('INSERT INTO settings_kv (k, v, updated_at) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = excluded.updated_at',
+          [k, next, new Date().toISOString()]);
+        try {
+          this.db.exec('COMMIT');
+        } catch (eCommit) {
+          // COMMIT 失败：事务可能已部分/未提交，禁止继续兜底写入，尽力回滚并暴露失败。
+          let rollbackFailed = false;
+          try { this.db.exec('ROLLBACK'); } catch (_eRb) { rollbackFailed = true; }
+          return persistFailed(eCommit, { rollbackFailed: rollbackFailed });
+        }
+        return { ok: true, conflict: false, current: next };
+      } catch (e) {
+        let rollbackFailed = false;
+        try { this.db.exec('ROLLBACK'); } catch (_e2) { rollbackFailed = true; }
+        return persistFailed(e, { rollbackFailed: rollbackFailed });
+      }
+    }
+    // Repair 006 / R2：JSON 兜底模式。无跨进程原子保证；先快照再改内存，写失败必须回滚
+    //   内存并返回明确持久化失败（persistFailed + reasonCode），不得伪装成冲突。
+    const hadKv = !!(this.data && this.data.settings_kv && typeof this.data.settings_kv === 'object');
+    const kv = hadKv ? this.data.settings_kv : {};
+    const cur = norm(kv[k]);
+    if (cur !== expect) return { ok: false, conflict: true, current: cur };
+    if (!hadKv) this.data.settings_kv = kv;
+    const hadKey = Object.prototype.hasOwnProperty.call(kv, k);
+    const oldValue = hadKey ? kv[k] : undefined;
+    kv[k] = next;
+    try {
+      this.saveJson();
+    } catch (e) {
+      if (hadKey) kv[k] = oldValue;
+      else { try { delete kv[k]; } catch (_e) {} }
+      if (!hadKv) { try { delete this.data.settings_kv; } catch (_e) {} }
+      return {
+        ok: false,
+        conflict: false,
+        persistFailed: true,
+        reasonCode: 'setting_kv_persist_failed',
+        current: cur,
+        error: String((e && e.message) || e)
+      };
+    }
+    return { ok: true, conflict: false, current: next };
+  }
   // 删除一个 KV（逾期计划「暂停自动执行」标记解除时使用）
   deleteSettingKv(key) {
     const k = String(key || '');
@@ -4141,8 +4362,23 @@ class Store {
       this.ensureSettingsKvTable();
       this.run('DELETE FROM settings_kv WHERE k = ?', [k]);
     } else if (this.data.settings_kv) {
-      delete this.data.settings_kv[k];
-      this.saveJson();
+      // Repair 006 / R2：JSON 兜底模式写失败时恢复被删键并返回失败。
+      const kv = this.data.settings_kv;
+      const hadKey = Object.prototype.hasOwnProperty.call(kv, k);
+      const oldValue = hadKey ? kv[k] : undefined;
+      delete kv[k];
+      try {
+        this.saveJson();
+      } catch (e) {
+        if (hadKey) kv[k] = oldValue;
+        return {
+          ok: false,
+          key: k,
+          persistFailed: true,
+          reasonCode: 'setting_kv_persist_failed',
+          error: String((e && e.message) || e)
+        };
+      }
     }
     return { ok: true, key: k };
   }

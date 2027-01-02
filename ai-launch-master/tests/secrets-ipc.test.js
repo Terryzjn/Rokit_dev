@@ -138,14 +138,16 @@ describe('secrets-ipc · secrets:set-api-key', () => {
     expect(r).toEqual({ ok: true, persisted: true });
   });
 
-  it('setApiKey 返回 false 时 persisted 为 false', async () => {
+  it('setApiKey 返回 false（keytar 不可用）时返回失败且不清空 SQLite 历史明文', async () => {
     const secrets = fakeSecrets({ setApiKey: vi.fn(async function () { return false; }) });
-    const { handlers } = createHarness({ secrets: secrets });
+    const store = { clearPlaintextApiKey: vi.fn(function () { return 1; }) };
+    const { handlers } = createHarness({ secrets: secrets, store: store });
     const h = handlerOf(handlers, 'secrets:set-api-key');
 
     const r = await h({}, 'sk-test');
 
-    expect(r).toEqual({ ok: true, persisted: false });
+    expect(r).toEqual({ ok: false, persisted: false, error: 'keytar-unavailable' });
+    expect(store.clearPlaintextApiKey).not.toHaveBeenCalled();
   });
 
   it('store 为 null 时不报错、不调用 clearPlaintextApiKey', async () => {
@@ -238,25 +240,31 @@ describe('secrets-ipc · secrets:set-api-key', () => {
 });
 
 describe('secrets-ipc · secrets:clear-api-key', () => {
-  it('调用 clearApiKey 并返回 { ok:true }', async () => {
-    const { handlers, secrets } = createHarness();
+  it('调用 clearApiKey 并同时清空 SQLite 历史明文，返回 { ok:true }', async () => {
+    const store = { clearPlaintextApiKey: vi.fn(function () { return 1; }) };
+    const { handlers, secrets } = createHarness({ store: store });
     const h = handlerOf(handlers, 'secrets:clear-api-key');
 
     const r = await h({});
 
     expect(secrets.clearApiKey).toHaveBeenCalledTimes(1);
+    expect(store.clearPlaintextApiKey).toHaveBeenCalledTimes(1);
     expect(r).toEqual({ ok: true });
   });
 
-  it('不触碰 setApiKey / getApiKey / getStore', async () => {
-    const { handlers, secrets, getStore } = createHarness();
+  it('不触碰 setApiKey / getApiKey；store 为 null 或抛错时仍正常返回', async () => {
+    const { handlers, secrets } = createHarness();
     const h = handlerOf(handlers, 'secrets:clear-api-key');
 
     await h({});
 
     expect(secrets.setApiKey).not.toHaveBeenCalled();
     expect(secrets.getApiKey).not.toHaveBeenCalled();
-    expect(getStore).not.toHaveBeenCalled();
+
+    const badStore = { clearPlaintextApiKey: vi.fn(function () { throw new Error('db-locked'); }) };
+    const h2 = createHarness({ store: badStore }).handlers.get('secrets:clear-api-key');
+    await expect(h2({})).resolves.toEqual({ ok: true });
+    expect(badStore.clearPlaintextApiKey).toHaveBeenCalledTimes(1);
   });
 });
 

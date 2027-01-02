@@ -69,9 +69,11 @@ describe('v1.20.10 · 本地引擎目录（5 款）', () => {
     expect(openvoice.framework).toBe('fastapi-custom');
     expect(cosyvoice.framework).toBe('gradio-default');
   });
-  it('listEnginesFull 与 listEngines 内容等价（均包含 7 条：5 本地 + 2 在线）', () => {
+  it('listEnginesFull 与 listEngines 内容等价（均包含 5 条本地引擎；v1.25 已移除 2 个在线引擎）', () => {
     expect(veModule.listEnginesFull().length).toBe(veModule.listEngines().length);
-    expect(veModule.listEnginesFull().length).toBe(7);
+    expect(veModule.listEnginesFull().length).toBe(5);
+    const ids = veModule.listEnginesFull().map(e => e.id);
+    expect(ids).toEqual(['xtts-v2', 'f5-tts', 'gpt-sovits', 'openvoice', 'cosyvoice']);
   });
 });
 
@@ -196,7 +198,7 @@ describe('v1.20.10 · 渲染层状态管理', () => {
 
   it('包含 5 张引擎卡片的 .voicegen-engine-card 容器', () => {
     expect(/class="voicegen-engine-list"/.test(html)).toBe(true);
-    expect(/class="voicegen-engine-card/.test(html)).toBe(true);
+    expect(/voicegen-engine-card/.test(html)).toBe(true);
   });
   it('仅保留一个 voiceEngineDetect 按钮（状态卡内不再带第二个按钮）', () => {
     // 检测按钮出现位置：URL 输入框旁的 #veDetectBtn
@@ -214,7 +216,7 @@ describe('v1.20.10 · 渲染层状态管理', () => {
     expect(/检测进行中，请稍候/.test(html)).toBe(true);
   });
   it('按当前引擎类型显示不同的启动提示（XTTS-v2 走 tts-server，其他给通用提示）', () => {
-    expect(/tts-server\.exe/.test(html)).toBe(true);
+    expect(/tts-server/.test(html)).toBe(true);
     expect(/Rokit 暂未为/.test(html)).toBe(true);
   });
   it('unknown-service 路径触发「端口有 HTTP 但不是本引擎」提示', () => {

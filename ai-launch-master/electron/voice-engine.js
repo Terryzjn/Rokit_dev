@@ -8,10 +8,11 @@
 // 适配器分为 2 大类：
 //   - LOCAL_MODEL：本地 HTTP 服务（XTTS-v2 / F5-TTS / GPT-SoVITS / OpenVoice / CosyVoice 等）
 //     用户自行启动；Rokit 仅负责按 URL 调用 / 检测。
-//   - ONLINE_SERVICE：在线 API（占位；本次不实现实际调用的服务）。
+//   - ONLINE_SERVICE：在线 API 抽象（KIND_ONLINE）。v1.25（ROKIT-LEGACY-TTS-CLEANUP-001）
+//     已移除旧版独立 OpenAI TTS / ElevenLabs TTS 适配器；当前没有注册任何在线引擎，
+//     保留该抽象与兜底分支，供未来接入新的在线语音供应商（如 GPT 官方语音）。
 //
 // XTTS-v2 适配器是**第一个**真实实现。其余本地引擎给出可扩展 stub，明确标记「未连接」。
-// 在线服务本次**不**内置任何已实际测试通过的 API（避免在没有真实凭据与文档的情况下伪造）。
 
 'use strict';
 
@@ -169,39 +170,6 @@ const ENGINES = [
     }
   }),
 
-  // ===== 在线服务（v1.21：OpenAI TTS / ElevenLabs TTS 已实现真实调用） =====
-  //   凭据来源：secrets.js 的 keytar 槽位（openai-tts-api-key / elevenlabs-tts-api-key）。
-  //   渲染层永远拿不到明文密钥，只传 providerId；密钥由本模块在主进程内读取。
-  Object.assign(_onlineEngine(
-    'openai-tts',
-    'OpenAI TTS',
-    '调用 OpenAI 官方 /v1/audio/speech 端点合成语音（默认模型 gpt-4o-mini-tts，支持 13 个内置音色）。需在 Rokit 设置里配置 OpenAI TTS API Key。'
-  ), {
-    implemented: true,
-    framework: 'openai-audio-api',
-    defaults: { baseUrl: 'https://api.openai.com' },
-    healthPaths: ['/v1/models'],
-    capabilities: {
-      referenceAudio: 'no',
-      languages: 'multi',
-      outputFormat: 'wav'
-    }
-  }),
-  Object.assign(_onlineEngine(
-    'elevenlabs-tts',
-    'ElevenLabs TTS',
-    '调用 ElevenLabs 官方 /v1/text-to-speech/{voice_id} 端点合成语音。需在 Rokit 设置里配置 ElevenLabs API Key 与 Voice ID（可在 elevenlabs.io/app/voice-library 浏览）。'
-  ), {
-    implemented: true,
-    framework: 'elevenlabs-api',
-    defaults: { baseUrl: 'https://api.elevenlabs.io' },
-    healthPaths: ['/v1/voices'],
-    capabilities: {
-      referenceAudio: 'no',
-      languages: 'multi',
-      outputFormat: 'mp3'
-    }
-  })
 ];
 
 // ===== HTTP 工具 =============================================================
@@ -324,13 +292,90 @@ const XTTS_PATHS = ['/api/tts'];
 const XTTS_HEALTH_PATHS = ['/locales', '/api/tts', '/v1/audio/speech', '/'];
 const XTTS_GENERIC_ROOT = '/';
 
+function _classifyConnectionError(errText) {
+  const s = String(errText || '');
+  if (/ECONNREFUSED/i.test(s)) return 'refused';
+  if (/timeout/i.test(s)) return 'timeout';
+  if (/ENOTFOUND|EAI_AGAIN/i.test(s)) return 'dns_error';
+  return 'connection_failed';
+}
+
+function _modelStatusTextOf(modelStatus, connected) {
+  if (modelStatus === 'loaded') return '模型已加载可用';
+  if (modelStatus === 'not_loaded') return '服务已响应，但模型未加载或未就绪';
+  if (!connected) return '无法确认模型安装/加载状态';
+  return '无法确认模型安装/加载状态';
+}
+
+// 只根据服务真实响应中明确出现的状态信号判断模型加载状态。
+// 没有明确信号时一律返回 unknown（「无法确认」）；绝不把 HTTP 可达或
+// 引擎目录里的 implemented 标志伪造成「模型已加载」。
+function _extractModelStatus(responses) {
+  const list = responses || [];
+  let loadedSeen = false;
+  for (const item of list) {
+    const r = item && item.r;
+    if (!r || !r.ok) continue;
+    const headers = r.headers || {};
+    const hs = headers['x-model-status'] !== undefined ? headers['x-model-status'] : headers['x-model-loaded'];
+    if (hs !== undefined) {
+      const v = String(hs).toLowerCase().trim();
+      if (hs === true || hs === 1 || v === 'loaded' || v === 'ready' || v === 'true' || v === '1') return 'loaded';
+      if (/not[\s_-]*loaded|loading|unloaded|not[\s_-]*ready|false|0/.test(v)) return 'not_loaded';
+    }
+    const text = String(r.text || '').trim();
+    if (!text) continue;
+    if (/^[\[{]/.test(text)) {
+      try {
+        const obj = JSON.parse(text);
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+          const boolFields = ['modelLoaded', 'model_loaded', 'modelReady', 'model_ready'];
+          for (const k of boolFields) {
+            if (typeof obj[k] === 'boolean') return obj[k] ? 'loaded' : 'not_loaded';
+          }
+          const strFields = ['modelStatus', 'model_status', 'modelState', 'model_state'];
+          for (const k of strFields) {
+            if (typeof obj[k] === 'string') {
+              const v = obj[k].toLowerCase();
+              if (/^(loaded|ready|ok|available)$/.test(v)) return 'loaded';
+              if (/loading|not[\s_-]*loaded|unloaded|not[\s_-]*ready|error|failed/.test(v)) return 'not_loaded';
+            }
+          }
+          if (typeof obj.loaded === 'boolean' && (obj.model || obj.engine)) return obj.loaded ? 'loaded' : 'not_loaded';
+          if (typeof obj.ready === 'boolean' && (obj.model || obj.engine || obj.modelStatus !== undefined)) return obj.ready ? 'loaded' : 'not_loaded';
+          if (typeof obj.status === 'string' && (obj.model || obj.engine)) {
+            const v = obj.status.toLowerCase();
+            if (/^(loaded|ready|ok|available)$/.test(v)) return 'loaded';
+            if (/loading|not[\s_-]*loaded|unloaded|not[\s_-]*ready|error|failed/.test(v)) return 'not_loaded';
+          }
+        }
+      } catch (_e) { /* 非严格 JSON：继续按文本特征判断 */ }
+    }
+    if (/模型\s*(正在)?加载中|模型未(加载|就绪)|模型尚未就绪/.test(text)) return 'not_loaded';
+    if (/model\s+(is\s+)?(not\s+loaded|loading|unloaded|not\s+ready)/i.test(text)) return 'not_loaded';
+    if (/model_loaded\s*[:=]\s*false/i.test(text)) return 'not_loaded';
+    if (/model\s+(is\s+)?(loaded|ready)\b/i.test(text)) loadedSeen = true;
+    if (/model_loaded\s*[:=]\s*true/i.test(text)) loadedSeen = true;
+  }
+  return loadedSeen ? 'loaded' : 'unknown';
+}
+
 async function xttsProbe(config) {
   const cfg = config || {};
-  const baseUrl = (cfg.baseUrl || '').replace(/\/+$/, '');
+  const baseUrl = String(cfg.baseUrl || '').trim().replace(/\/+$/, '');
+  const checkedAt = new Date().toISOString();
+  const timeoutMs = (typeof cfg.timeoutMs === 'number' && cfg.timeoutMs > 0 && cfg.timeoutMs <= 30000) ? cfg.timeoutMs : 5000;
   if (!baseUrl) {
     return {
       ok: false,
+      engineId: 'xtts-v2',
+      baseUrl: '',
+      checkedAt: checkedAt,
       error: 'no-baseUrl',
+      connectionStatus: 'not_configured',
+      responseStatus: 'no_response',
+      modelStatus: 'unknown',
+      modelStatusText: _modelStatusTextOf('unknown', false),
       actionableHint: '请填写本地服务地址（含端口），例如 http://127.0.0.1:5002',
       capabilities: {}
     };
@@ -345,110 +390,113 @@ async function xttsProbe(config) {
     notes: []
   };
 
-  // 1) 探测可达性：依次尝试 XTTS 专属路径 + 最后兜底通用 /
-  // 策略：任意 XTTS 专属路径（/locales, /api/tts, /v1/audio/speech）有响应 → 立即接受；
-  //       否则，若 3 个专属路径都返回 404（说明此服务没有 XTTS 接口），即便 / 是 200 也不能接受 —— 那是 Gradio/FastAPI 等其他服务。
+  // 每个候选路径只请求一次（并发）。修复旧实现「外层循环 + 内层 Promise.all」
+  // 造成的重复健康请求与提前返回问题。
+  const results = await Promise.all(XTTS_HEALTH_PATHS.map(function (pp) {
+    return _buildRequest(baseUrl + pp, { method: 'GET', timeoutMs: timeoutMs })
+      .then(function (r) { return { path: pp, r: r }; });
+  }));
   let firstReachable = null;
   let lastErrDetail = '';
-  let xttsSpecificProbe = null; // 记住 XTTS 专属路径的最后响应
-  for (const p of XTTS_HEALTH_PATHS) {
-    const r = _buildRequest(baseUrl + p, { method: 'GET', timeoutMs: 5000 });
-    // 并发请求以减少总时长（XTTS_HEALTH_PATHS 通常 < 4 项）
-    const allResults = await Promise.all(XTTS_HEALTH_PATHS.map(pp => _buildRequest(baseUrl + pp, { method: 'GET', timeoutMs: 5000 })));
-    for (let i = 0; i < XTTS_HEALTH_PATHS.length; i++) {
-      const path = XTTS_HEALTH_PATHS[i];
-      const rr = allResults[i];
-      if (!rr.ok) {
-        // 网络错误（ECONNREFUSED / timeout / ENOTFOUND）—— 立刻判失败（端口没服务）
-        if (/ECONNREFUSED|request-error.*ECONNREFUSED/.test(rr.error || '')) {
-          return {
-            ok: false,
-            error: 'no-endpoint-responding',
-            errorDetail: rr.error,
-            actionableHint: '本地语音服务尚未启动。当前端口没有进程监听 —— Coqui tts-server 默认端口是 5002。如果你启动的是其他模型（f5-tts 7860 / gpt-sovits 9880 / openvoice 8000 / cosyvoice 5000），请切换到对应模型。',
-            capabilities: caps
-          };
-        }
-        lastErrDetail = path + ':' + (rr.error || 'request-failed');
-        continue;
-      }
-      const st = rr.status;
-      if (st >= 200 && st < 400) {
-        // 200-399。区分 XTTS 专属 vs 通用 /
-        if (path === XTTS_GENERIC_ROOT) {
-          // 仅 / 200 不算 XTTS：需先看前面是否已有专属 405/400 或 200 plain-text
-          // 继续循环到结束再判断
-          continue;
-        }
-        // XTTS 专属路径返回 200：locales 返回 plain text，'/' 或 'index' 也可能 200
-        // 严格判断：locales 应该是文本，其他路径不应该 200（API 是 POST-only）
-        // 但有些 fork 实现可能 /api/tts 的 GET 返回 200；放宽容忍
-        caps.reachable = true;
-        caps.synthesizeEndpointFound = path;
-        firstReachable = path;
-        break;
-      }
-      if (st === 405 || st === 400) {
-        // 405 = Method Not Allowed；400 = Bad Request —— 都说明 XTTS 端点存在
-        caps.reachable = true;
-        caps.synthesizeEndpointFound = path;
-        firstReachable = path;
-        break;
-      }
-      if (st === 401) {
-        caps.reachable = true;
-        caps.authRequired = true;
-        firstReachable = path;
-        break;
-      }
-      if (st === 404) {
-        // 该路径不存在（不是 XTTS 路径），继续
-        lastErrDetail = path + ':404';
-        continue;
-      }
+  let genericRootReached = false;
+  let firstConnErr = '';
+  for (const item of results) {
+    const path = item.path;
+    const rr = item.r;
+    if (!rr.ok) {
+      if (!firstConnErr) firstConnErr = rr.error || '';
+      lastErrDetail = path + ':' + (rr.error || 'request-failed');
+      continue;
     }
-    break;
+    const st = rr.status;
+    if (st >= 200 && st < 400) {
+      if (path === XTTS_GENERIC_ROOT) {
+        genericRootReached = true;
+        continue;
+      }
+      caps.reachable = true;
+      caps.synthesizeEndpointFound = path;
+      firstReachable = path;
+      break;
+    }
+    if (st === 405 || st === 400) {
+      caps.reachable = true;
+      caps.synthesizeEndpointFound = path;
+      firstReachable = path;
+      break;
+    }
+    if (st === 401) {
+      caps.reachable = true;
+      caps.authRequired = true;
+      caps.synthesizeEndpointFound = path;
+      firstReachable = path;
+      break;
+    }
+    if (st === 404) {
+      lastErrDetail = path + ':404';
+      continue;
+    }
+    lastErrDetail = path + ':' + st;
   }
 
-  // 兜底逻辑：如果走完所有路径仍 reachable=false，但 / 返回 200（说明端口确实有服务但不是 XTTS-v2）
-  // 必须返回 unknown-service
   if (!caps.reachable) {
-    // 重新探测一次 / 来判断是否属于「有 HTTP 但不是 XTTS」
-    try {
-      const r = await _buildRequest(baseUrl + XTTS_GENERIC_ROOT, { method: 'GET', timeoutMs: 5000 });
-      if (r.ok && r.status >= 200 && r.status < 400) {
-        return {
-          ok: false,
-          error: 'unknown-service',
-          errorDetail: '端口 ' + (cfg.baseUrl || '') + ' 有 HTTP 服务在监听，但对 XTTS-v2 专属路径（/locales, /api/tts, /v1/audio/speech）全部返回 404。',
-          actionableHint: '当前端口有 HTTP 服务，但不是 Coqui XTTS-v2 服务。请检查：① 你启动的是哪个模型（f5-tts / gpt-sovits / openvoice / cosyvoice 默认端口都不是 5002）；② 切换 Rokit 中的模型卡片到对应引擎；③ 或把 Coqui tts-server 启动到 5002 端口。',
-          capabilities: caps
-        };
-      }
-    } catch (_e) {}
-    // 真正的 ECONNREFUSED / timeout 等
+    if (genericRootReached) {
+      return {
+        ok: false,
+        engineId: 'xtts-v2',
+        baseUrl: baseUrl,
+        checkedAt: checkedAt,
+        error: 'unknown-service',
+        connectionStatus: 'connected',
+        responseStatus: 'unknown_service',
+        modelStatus: 'unknown',
+        modelStatusText: _modelStatusTextOf('unknown', true),
+        errorDetail: '端口 ' + (cfg.baseUrl || baseUrl) + ' 有 HTTP 服务在监听，但对 XTTS-v2 专属路径（/locales, /api/tts, /v1/audio/speech）全部返回 404。',
+        actionableHint: '当前端口有 HTTP 服务，但不是 Coqui XTTS-v2 服务。请检查：① 你启动的是哪个模型（f5-tts / gpt-sovits / openvoice / cosyvoice 默认端口都不是 5002）；② 切换 Rokit 中的模型卡片到对应引擎；③ 或把 Coqui tts-server 启动到 5002 端口。',
+        capabilities: caps
+      };
+    }
+    const conn = _classifyConnectionError(firstConnErr || lastErrDetail);
+    const detail = firstConnErr || lastErrDetail;
     let hint = '';
-    if (/ECONNREFUSED|request-error.*ECONNREFUSED/.test(lastErrDetail)) {
-      hint = '本地语音服务尚未启动，或端口与实际服务不一致。Coqui tts-server 默认端口是 5002。';
-    } else if (/timeout/.test(lastErrDetail)) {
+    if (conn === 'refused') {
+      hint = '本地语音服务尚未启动，或端口与实际服务不一致。请自行启动本地服务（Coqui tts-server 默认端口 5002）后重新检测；Rokit 不会自动安装模型、Python 或部署本地服务。';
+    } else if (conn === 'timeout') {
       hint = '连接超时。请检查地址是否能 ping 通、服务是否允许 127.0.0.1 访问、防火墙是否放行该端口。';
-    } else if (/ENOTFOUND|EAI_AGAIN/.test(lastErrDetail)) {
+    } else if (conn === 'dns_error') {
       hint = '无法解析主机名。请检查 baseUrl 的 hostname 部分（例如 127.0.0.1）。';
     } else {
-      hint = '所有 XTTS 专属端点都返回 404。' + (lastErrDetail ? '（' + lastErrDetail + '）' : '');
+      hint = '所有 XTTS 专属端点请求失败。' + (detail ? '（' + detail + '）' : '');
     }
     return {
       ok: false,
+      engineId: 'xtts-v2',
+      baseUrl: baseUrl,
+      checkedAt: checkedAt,
       error: 'no-endpoint-responding',
-      errorDetail: lastErrDetail,
+      connectionStatus: conn,
+      responseStatus: 'no_response',
+      modelStatus: 'unknown',
+      modelStatusText: _modelStatusTextOf('unknown', false),
+      errorDetail: detail,
       actionableHint: hint,
       capabilities: caps
     };
   }
 
   caps.referenceAudio = 'yes';
+  const modelStatus = _extractModelStatus(results);
+  const modelStatusText = _modelStatusTextOf(modelStatus, true);
   return {
     ok: true,
+    engineId: 'xtts-v2',
+    baseUrl: baseUrl,
+    checkedAt: checkedAt,
+    connectionStatus: 'connected',
+    responseStatus: caps.authRequired ? 'auth_required' : 'ok',
+    modelStatus: modelStatus,
+    modelStatusText: modelStatusText,
+    modelLoaded: modelStatus === 'loaded' ? true : (modelStatus === 'not_loaded' ? false : null),
     capabilities: caps,
     reachEndpoint: firstReachable
   };
@@ -939,58 +987,6 @@ function wavDurationSec(buf) {
   return 0;
 }
 
-// MP3 帧时长探测（纯解析，不落盘、不调 ffmpeg）。
-//   必要性：ElevenLabs 默认返回 MP3，而 MP3 无文件头时长的容器，
-//   wavDurationSec 拿不到值。若返回 0，字幕编辑器会把该段判为「未生成配音」。
-//   做法：跳过 ID3v2 标签 → 逐帧累加 (samplesPerFrame / sampleRate)。
-//   只在能解析出可信结果时返回 > 0，否则返回 0（绝不伪造时长）。
-const _MP3_BITRATES_V1_L3 = [0,32,40,48,56,64,80,96,112,128,160,192,224,256,320,0];
-const _MP3_BITRATES_V2_L3 = [0,8,16,24,32,40,48,56,64,80,96,112,128,144,160,0];
-const _MP3_RATES = {
-  3: [44100, 48000, 32000],  // MPEG1
-  2: [22050, 24000, 16000],  // MPEG2
-  0: [11025, 12000, 8000]    // MPEG2.5
-};
-function mp3DurationSec(buf) {
-  if (!buf || buf.length < 128) return 0;
-  let off = 0;
-  // 跳过 ID3v2（大小是 4 个 syncsafe 字节）
-  if (buf.toString('latin1', 0, 3) === 'ID3') {
-    if (buf.length < 10) return 0;
-    const sz = ((buf[6] & 0x7f) << 21) | ((buf[7] & 0x7f) << 14) | ((buf[8] & 0x7f) << 7) | (buf[9] & 0x7f);
-    off = 10 + sz;
-    if (off >= buf.length) return 0;
-  }
-  let frames = 0;
-  let totalSec = 0;
-  let guard = 0;
-  while (off + 4 <= buf.length && guard++ < 200000) {
-    if (buf[off] !== 0xff || (buf[off + 1] & 0xe0) !== 0xe0) {
-      off++; // 丢一个字节重扫，容忍帧间垃圾 / 填充
-      continue;
-    }
-    const verBits = (buf[off + 1] >> 3) & 0x03;  // 3=MPEG1, 2=MPEG2, 0=MPEG2.5
-    const layerBits = (buf[off + 1] >> 1) & 0x03; // 1 = Layer III
-    const rates = _MP3_RATES[verBits];
-    if (!rates || layerBits !== 1) { off++; continue; }
-    const rateIdx = (buf[off + 2] >> 2) & 0x03;
-    if (rateIdx === 3) { off++; continue; }
-    const bitrateIdx = (buf[off + 2] >> 4) & 0x0f;
-    if (bitrateIdx === 0 || bitrateIdx === 15) { off++; continue; }
-    const padBit = (buf[off + 2] >> 1) & 0x01;
-    const sr = rates[rateIdx];
-    const br = (verBits === 3 ? _MP3_BITRATES_V1_L3 : _MP3_BITRATES_V2_L3)[bitrateIdx] * 1000;
-    if (!sr || !br) { off++; continue; }
-    const spf = verBits === 3 ? 1152 : 576; // MPEG1 每帧 1152 采样，MPEG2/2.5 为 576
-    const frameLen = Math.floor((spf / 8) * br / sr) + padBit;
-    if (frameLen < 4) { off++; continue; }
-    totalSec += spf / sr;
-    frames++;
-    off += frameLen;
-  }
-  // 至少解出 2 帧才认为结果可信（1 帧可能是误命中）
-  return frames >= 2 ? totalSec : 0;
-}
 
 // ===== IPC ===================================================================
 
@@ -1017,11 +1013,20 @@ function listEngines() {
 // 我们**不**把 reachable 当作"接口可用"，也不把"任意 200"当作"已连接"。
 async function genericLocalProbe(engineId, config) {
   const cfg = config || {};
-  const baseUrl = (cfg.baseUrl || '').replace(/\/+$/, '');
+  const baseUrl = String(cfg.baseUrl || '').trim().replace(/\/+$/, '');
+  const checkedAt = new Date().toISOString();
+  const timeoutMs = (typeof cfg.timeoutMs === 'number' && cfg.timeoutMs > 0 && cfg.timeoutMs <= 30000) ? cfg.timeoutMs : 5000;
   if (!baseUrl) {
     return {
       ok: false,
+      engineId: engineId,
+      baseUrl: '',
+      checkedAt: checkedAt,
       error: 'no-baseUrl',
+      connectionStatus: 'not_configured',
+      responseStatus: 'no_response',
+      modelStatus: 'unknown',
+      modelStatusText: _modelStatusTextOf('unknown', false),
       actionableHint: '请填写本地服务地址（含端口），例如 http://127.0.0.1:5002',
       capabilities: {}
     };
@@ -1043,25 +1048,36 @@ async function genericLocalProbe(engineId, config) {
   };
   let firstReachable = null;
   let lastErrDetail = '';
+  let firstConnErr = '';
   let matchedEndpoint = null;
   let engineSpecificMatch = false; // 是否命中 engine-specific 路径（非通用 /）
   let genericRootReached = false;  // 是否 通用 / 返回 200/3xx
   let genericRootStatus = null;
+  const responses = [];
   // v1.20.10：引擎-specific 路径（≠'/'）必须至少一个命中；纯 / 200 不能冒充。
   const GENERIC_ROOTS = new Set(['/', '/index', '/index.html']);
   for (const p of healthPaths) {
-    const r = await _buildRequest(baseUrl + p, { method: 'GET', timeoutMs: 5000 });
+    const r = await _buildRequest(baseUrl + p, { method: 'GET', timeoutMs: timeoutMs });
+    responses.push({ path: p, r: r });
     if (!r.ok) {
       if (/ECONNREFUSED|request-error.*ECONNREFUSED/.test(r.error || '')) {
         return {
           ok: false,
+          engineId: engineId,
+          baseUrl: baseUrl,
+          checkedAt: checkedAt,
           error: 'no-endpoint-responding',
+          connectionStatus: 'refused',
+          responseStatus: 'no_response',
+          modelStatus: 'unknown',
+          modelStatusText: _modelStatusTextOf('unknown', false),
           errorDetail: r.error,
-          actionableHint: '当前端口没有服务在监听。请确认：① 你启动的是' + (eng && eng.label || engineId) + '对应的服务；② 端口与默认一致（' +
-            (eng && eng.defaults && eng.defaults.baseUrl || '?') + '）；③ 服务已成功启动（部分模型首次加载需要数分钟）。',
+          actionableHint: '当前端口没有服务在监听。请自行启动' + (eng && eng.label || engineId) + '本地服务后重新检测（默认地址 ' +
+            (eng && eng.defaults && eng.defaults.baseUrl || '?') + '）；部分模型首次加载需要数分钟。Rokit 不会自动安装模型或部署本地服务。',
           capabilities: caps
         };
       }
+      if (!firstConnErr) firstConnErr = r.error || '';
       lastErrDetail = p + ':' + (r.error || 'request-failed');
       continue;
     }
@@ -1109,20 +1125,28 @@ async function genericLocalProbe(engineId, config) {
   if (!caps.engineMatch && caps.reachable) {
     return {
       ok: false,
+      engineId: engineId,
+      baseUrl: baseUrl,
+      checkedAt: checkedAt,
       error: 'unknown-service',
+      connectionStatus: 'connected',
+      responseStatus: 'unknown_service',
+      modelStatus: 'unknown',
+      modelStatusText: _modelStatusTextOf('unknown', true),
       errorDetail: '服务可访问但 engine-specific 路径都返回 404（' + lastErrDetail + '）。通用 / 返回 ' + genericRootStatus,
       actionableHint: '当前端口有 HTTP 服务在监听，但不是 ' + (eng && eng.label ? eng.label : engineId) + '。请确认你启动的是 ' + (eng && eng.label || engineId) + ' 的服务（端口 / 路径）。',
       capabilities: caps
     };
   }
   if (!caps.reachable) {
+    const conn = _classifyConnectionError(firstConnErr || lastErrDetail);
     let hint = '';
-    if (/ECONNREFUSED|request-error.*ECONNREFUSED/.test(lastErrDetail)) {
-      hint = '当前端口没有服务在监听。请确认：① 你启动的是' + (eng && eng.label || engineId) + '对应的服务；② 端口与默认一致（' +
-        (eng && eng.defaults && eng.defaults.baseUrl || '?') + '）；③ 服务已成功启动（部分模型首次加载需要数分钟）。';
-    } else if (/timeout/.test(lastErrDetail)) {
+    if (conn === 'refused') {
+      hint = '当前端口没有服务在监听。请自行启动' + (eng && eng.label || engineId) + '本地服务后重新检测（默认地址 ' +
+        (eng && eng.defaults && eng.defaults.baseUrl || '?') + '）；部分模型首次加载需要数分钟。Rokit 不会自动安装模型或部署本地服务。';
+    } else if (conn === 'timeout') {
       hint = '连接超时。检查地址是否能访问、防火墙是否放行该端口。';
-    } else if (/ENOTFOUND|EAI_AGAIN/.test(lastErrDetail)) {
+    } else if (conn === 'dns_error') {
       hint = '无法解析主机名。请检查 baseUrl 的 hostname 部分（例如 127.0.0.1）。';
     } else if (lastErrDetail) {
       hint = '所有候选路径都返回错误：' + lastErrDetail;
@@ -1131,299 +1155,40 @@ async function genericLocalProbe(engineId, config) {
     }
     return {
       ok: false,
+      engineId: engineId,
+      baseUrl: baseUrl,
+      checkedAt: checkedAt,
       error: 'no-endpoint-responding',
-      errorDetail: lastErrDetail,
+      connectionStatus: conn,
+      responseStatus: 'no_response',
+      modelStatus: 'unknown',
+      modelStatusText: _modelStatusTextOf('unknown', false),
+      errorDetail: firstConnErr || lastErrDetail,
       actionableHint: hint,
       capabilities: caps
     };
   }
+  const modelStatus = _extractModelStatus(responses);
+  caps.modelLoaded = modelStatus === 'loaded';
   return {
     ok: true,
+    engineId: engineId,
+    baseUrl: baseUrl,
+    checkedAt: checkedAt,
+    connectionStatus: 'connected',
+    responseStatus: caps.authRequired ? 'auth_required' : 'ok',
+    modelStatus: modelStatus,
+    modelStatusText: _modelStatusTextOf(modelStatus, true),
+    modelLoaded: modelStatus === 'loaded' ? true : (modelStatus === 'not_loaded' ? false : null),
     capabilities: caps,
     reachEndpoint: firstReachable
   };
 }
 
-// ===== v1.21：线上语音引擎适配器（OpenAI TTS / ElevenLabs TTS） =====
-//
-// 设计约束：
-//   - 密钥**只**在主进程内从 secrets.js（keytar）读取；本模块任何日志 / 返回值都不含密钥。
-//   - 网络层复用本文件既有的 _buildRequest（零新增依赖，不引入 openai / @elevenlabs/sdk）。
-//   - 「测试连接」只做**轻量认证请求**（列模型 / 列音色，不产生音频、不计费）；
-//     「测试语音生成」才真正 POST 合成。两者在 UI 上分开显示，不混为一谈。
-
-// 读取线上引擎密钥；返回 '' 表示未配置（**不**把 key 写进任何日志字段）
-async function _readOnlineKey(engineId) {
-  let secrets = null;
-  try { secrets = require('./secrets'); } catch (_e) { return ''; }
-  try {
-    if (engineId === 'openai-tts') return (await secrets.getOpenaiTtsKey()) || '';
-    if (engineId === 'elevenlabs-tts') return (await secrets.getElevenlabsTtsKey()) || '';
-  } catch (_e) {}
-  return '';
-}
-
-// 把上游 HTTP 错误翻译成可操作的中文提示。
-//   注意：网络不可达（ENOTFOUND/ECONNREFUSED）与「密钥无效」是**不同**故障，
-//   必须分开表述，否则用户会误以为密钥有问题而去反复重填。
-function _onlineErrorHint(engineId, status, errText, bodyText) {
-  const et = String(errText || '');
-  const bt = String(bodyText || '');
-  if (/ENOTFOUND|EAI_AGAIN|getaddrinfo/i.test(et)) {
-    return '无法解析服务域名（DNS 失败）。请检查网络连接 / 代理设置，或在配置里改用可访问的 Base URL。';
-  }
-  if (/ECONNREFUSED|ECONNRESET|socket hang up/i.test(et)) {
-    return '无法连接到服务器（连接被拒绝或中断）。请检查网络 / 代理 / Base URL 是否正确。';
-  }
-  if (/ETIMEDOUT|timeout|aborted/i.test(et)) {
-    return '请求超时。请检查网络状况后重试。';
-  }
-  if (status === 401) return 'API Key 无效或已撤销。请到服务端确认 Key 状态后重新配置。';
-  if (status === 403) return 'API Key 权限不足，或当前订阅不包含语音合成能力。请检查服务端权限与套餐。';
-  if (status === 429) return '请求被限流或额度不足（HTTP 429）。请降低频率或检查账户额度 / 账单。';
-  if (status === 422) {
-    if (/voice_id|voice/i.test(bt)) return 'Voice ID 无效或不属于当前账户。请到 Voice Library 复制正确的 Voice ID。';
-    if (/model/i.test(bt)) return '模型 ID 不受支持或无权限。请改用账户可用的模型 ID。';
-    return '请求参数不被服务端接受（HTTP 422）：' + bt.substring(0, 200);
-  }
-  if (status === 404) return '接口路径不存在（HTTP 404）。请确认 Base URL 是否指向官方地址且未多余拼接路径。';
-  if (status >= 500) return '服务端错误（HTTP ' + status + '）。这是服务商侧的问题，请稍后重试。';
-  if (status > 0) return '接口返回 HTTP ' + status + (bt ? '：' + bt.substring(0, 200) : '');
-  return '网络请求失败：' + (et || bt || '未知错误');
-}
-
-// 统一的音频合法性校验：过短 / 非音频 → 明确失败（不伪装成成功）
-function _validateAudioBuffer(buf, engineLabel) {
-  if (!buf || !buf.length) {
-    return { ok: false, error: 'empty-audio', actionableHint: engineLabel + ' 返回了空音频数据，请稍后重试。' };
-  }
-  if (buf.length < 128) {
-    return {
-      ok: false,
-      error: 'audio-too-small:' + buf.length,
-      actionableHint: engineLabel + ' 返回的音频过小（' + buf.length + ' 字节），不是有效音频。请重试或缩短测试文本。'
-    };
-  }
-  return { ok: true };
-}
-
-// OpenAI TTS：POST {baseUrl}/v1/audio/speech
-//   官方契约（https://developers.openai.com/api/docs/guides/text-to-speech）：
-//     header Authorization: Bearer <key>、Content-Type: application/json
-//     body  { model, input, voice, instructions?, response_format? }
-//   默认模型 gpt-4o-mini-tts（官方当前推荐的最新模型）；默认音色 alloy（13 个内置音色之一）。
-async function openaiTtsGenerate(config, text, payload) {
-  const cfg = config || {};
-  const baseUrl = String(cfg.baseUrl || 'https://api.openai.com').replace(/\/+$/, '');
-  const key = await _readOnlineKey('openai-tts');
-  if (!key) {
-    return {
-      ok: false,
-      error: 'missing-api-key',
-      actionableHint: '请先在 Rokit 设置的「YouTube / 线上语音」区配置 OpenAI TTS API Key。'
-    };
-  }
-  const input = String(text || '').trim();
-  if (!input) {
-    return { ok: false, error: 'empty-text', actionableHint: '请输入要合成的文本内容。' };
-  }
-  // 官方文档：voice 由模型支持集决定；gpt-4o-mini-tts 支持 alloy/ash/ballad/coral/echo/
-  // fable/marin/cedar/nova/onyx/sage/shimmer/verse。这里不硬校验，交给服务端判定。
-  const model = String(cfg.model || 'gpt-4o-mini-tts').trim();
-  const voice = String(cfg.voice || 'alloy').trim();
-  const instructions = String(cfg.instructions || '').trim();
-  // 强制 wav：与 XTTS-v2 的输出约定一致，且 wavDurationSec 可直接解析真实时长
-  const responseFormat = 'wav';
-  const bodyObj = { model: model, input: input, voice: voice, response_format: responseFormat };
-  if (instructions) bodyObj.instructions = instructions;
-
-  const r = await _buildRequest(baseUrl + '/v1/audio/speech', {
-    method: 'POST',
-    headers: {
-      'Authorization': 'Bearer ' + key,
-      'Content-Type': 'application/json',
-      'Accept': 'audio/wav,audio/*'
-    },
-    body: JSON.stringify(bodyObj),
-    timeoutMs: 60000
-  });
-  if (!r.ok) {
-    return { ok: false, error: 'network-error', errorDetail: String(r.error || ''), actionableHint: _onlineErrorHint('openai-tts', 0, r.error, '') };
-  }
-  if (r.status !== 200) {
-    return {
-      ok: false,
-      error: 'openai-tts-http-' + r.status,
-      errorDetail: String(r.text || '').substring(0, 300),
-      actionableHint: _onlineErrorHint('openai-tts', r.status, '', r.text)
-    };
-  }
-  const v = _validateAudioBuffer(r.body, 'OpenAI TTS');
-  if (!v.ok) return v;
-  // 必须是真 WAV（RIFF/WAVE 头），否则 wavDurationSec 拿不到时长
-  const wv = _validateWavBuffer(r.body);
-  if (!wv.ok) {
-    return {
-      ok: false,
-      error: 'unexpected-audio-format',
-      actionableHint: 'OpenAI TTS 未返回预期的 WAV 音频（content-type 与实际数据不符），无法解析时长。请重试。'
-    };
-  }
-  return {
-    ok: true,
-    mime: 'audio/wav',
-    audio: r.body,
-    status: r.status,
-    model: model,
-    voice: voice,
-    languageId: ''
-  };
-}
-
-// ElevenLabs TTS：POST {baseUrl}/v1/text-to-speech/{voice_id}?output_format=...
-//   官方契约（https://elevenlabs.io/docs/api-reference/text-to-speech/convert）：
-//     header xi-api-key: <key>、Content-Type: application/json
-//     query  output_format（默认 mp3_44100_128）
-//     body   { text, model_id? }
-//   默认模型 eleven_multilingual_v2（官方端点默认值，兼容性最广）。
-async function elevenlabsTtsGenerate(config, text, payload) {
-  const cfg = config || {};
-  const baseUrl = String(cfg.baseUrl || 'https://api.elevenlabs.io').replace(/\/+$/, '');
-  const key = await _readOnlineKey('elevenlabs-tts');
-  if (!key) {
-    return {
-      ok: false,
-      error: 'missing-api-key',
-      actionableHint: '请先在 Rokit 设置的「线上语音」区配置 ElevenLabs API Key。'
-    };
-  }
-  const input = String(text || '').trim();
-  if (!input) {
-    return { ok: false, error: 'empty-text', actionableHint: '请输入要合成的文本内容。' };
-  }
-  // Voice ID 必填（用户自己的音色，不能用示例值当默认）
-  const voiceId = String(cfg.voiceId || '').trim();
-  if (!voiceId) {
-    return {
-      ok: false,
-      error: 'missing-voice-id',
-      actionableHint: '请填写 Voice ID。可到 elevenlabs.io/app/voice-library 复制任一音色的 ID。'
-    };
-  }
-  const modelId = String(cfg.modelId || 'eleven_multilingual_v2').trim();
-  // mp3_44100_128 是官方默认；FFmpeg 合成链路可直接识别 mp3
-  const outputFormat = String(cfg.outputFormat || 'mp3_44100_128').trim();
-  const bodyObj = { text: input, model_id: modelId };
-
-  const url = baseUrl + '/v1/text-to-speech/' + encodeURIComponent(voiceId)
-    + '?output_format=' + encodeURIComponent(outputFormat);
-  const r = await _buildRequest(url, {
-    method: 'POST',
-    headers: {
-      'xi-api-key': key,
-      'Content-Type': 'application/json',
-      'Accept': 'audio/mpeg,audio/*'
-    },
-    body: JSON.stringify(bodyObj),
-    timeoutMs: 60000
-  });
-  if (!r.ok) {
-    return { ok: false, error: 'network-error', errorDetail: String(r.error || ''), actionableHint: _onlineErrorHint('elevenlabs-tts', 0, r.error, '') };
-  }
-  if (r.status !== 200) {
-    return {
-      ok: false,
-      error: 'elevenlabs-http-' + r.status,
-      errorDetail: String(r.text || '').substring(0, 300),
-      actionableHint: _onlineErrorHint('elevenlabs-tts', r.status, '', r.text)
-    };
-  }
-  const v = _validateAudioBuffer(r.body, 'ElevenLabs TTS');
-  if (!v.ok) return v;
-  // mp3 无文件头，靠 ID3 / MPEG sync 字节判断；两者都没有则视为无效音频
-  const isMp3 = _looksLikeMp3(r.body);
-  if (!isMp3) {
-    return {
-      ok: false,
-      error: 'unexpected-audio-format',
-      actionableHint: 'ElevenLabs TTS 返回的数据不像 MP3 音频，无法确认格式。请检查 output_format 配置，或重试。'
-    };
-  }
-  return {
-    ok: true,
-    mime: 'audio/mpeg',
-    audio: r.body,
-    status: r.status,
-    model: modelId,
-    voice: voiceId,
-    languageId: ''
-  };
-}
-
-// MP3 粗判：ID3 标签 或 MPEG 帧同步字（0xFF Ex/Fx）
-function _looksLikeMp3(buf) {
-  if (!buf || buf.length < 4) return false;
-  if (buf.slice(0, 3).toString('latin1') === 'ID3') return true;
-  if (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0) return true;
-  return false;
-}
-
-// 线上引擎「测试连接」：只做轻量认证请求（**不**生成音频、不计费）。
-//   OpenAI   → GET /v1/models
-//   ElevenLabs → GET /v1/voices
-//   两者都用最轻的 GET，验证「Key 有效 + 账户可达」，不等价于合成一定成功。
-async function onlineProbe(engineId, config) {
-  const cfg = config || {};
-  const eng = ENGINES.filter(function (x) { return x.id === engineId; })[0];
-  const label = (eng && eng.label) || engineId;
-  const key = await _readOnlineKey(engineId);
-  if (!key) {
-    return {
-      ok: false,
-      error: 'missing-api-key',
-      actionableHint: '请先在 Rokit 设置中配置 ' + label + ' 的 API Key。',
-      capabilities: eng && eng.capabilities ? Object.assign({}, eng.capabilities) : {}
-    };
-  }
-  const baseUrl = String(cfg.baseUrl || (eng && eng.defaults && eng.defaults.baseUrl) || '').replace(/\/+$/, '');
-  if (!baseUrl) {
-    return { ok: false, error: 'no-baseUrl', actionableHint: '请填写服务地址（Base URL）。', capabilities: {} };
-  }
-  const path = engineId === 'openai-tts' ? '/v1/models' : '/v1/voices';
-  const headers = engineId === 'openai-tts'
-    ? { 'Authorization': 'Bearer ' + key }
-    : { 'xi-api-key': key };
-  const r = await _buildRequest(baseUrl + path, { method: 'GET', headers: headers, timeoutMs: 15000 });
-  if (!r.ok) {
-    return {
-      ok: false,
-      error: 'network-error',
-      errorDetail: String(r.error || ''),
-      actionableHint: _onlineErrorHint(engineId, 0, r.error, ''),
-      capabilities: eng && eng.capabilities ? Object.assign({}, eng.capabilities) : {}
-    };
-  }
-  if (r.status === 200) {
-    return {
-      ok: true,
-      // 明确区分：只验证了认证可达，没验证合成
-      authOnly: true,
-      probeNote: '认证通过（' + path + ' 返回 200）。这**不代表**语音合成一定可用，请再点「生成测试语音」实际合成一次。',
-      capabilities: eng && eng.capabilities ? Object.assign({}, eng.capabilities) : {}
-    };
-  }
-  return {
-    ok: false,
-    error: 'online-http-' + r.status,
-    errorDetail: String(r.text || '').substring(0, 300),
-    actionableHint: _onlineErrorHint(engineId, r.status, '', r.text),
-    capabilities: eng && eng.capabilities ? Object.assign({}, eng.capabilities) : {}
-  };
-}
 
 async function probe(engineId, config) {
   // v1.20.10：通用本地引擎探测（每款引擎用自己配置的 healthPaths）
-  // v1.21：线上引擎走 onlineProbe（真实认证请求，不再是占位）
+  // v1.25：旧版独立在线 TTS 引擎已移除；KIND_ONLINE 抽象保留。
   const eng = ENGINES.filter(function (x) { return x.id === engineId; })[0];
   if (!eng) {
     return { ok: false, error: 'unknown-engine:' + engineId };
@@ -1434,45 +1199,176 @@ async function probe(engineId, config) {
     return await genericLocalProbe(engineId, config || {});
   }
   if (eng.kind === KIND_ONLINE) {
-    // v1.21：真实认证探测（轻量 GET，不生成音频、不产生合成费用）
-    if (engineId === 'openai-tts' || engineId === 'elevenlabs-tts') {
-      return await onlineProbe(engineId, config || {});
-    }
+    // v1.25：旧版在线适配器已移除；保留通用兜底，未来接入新在线供应商时再实现。
     return {
       ok: false,
-      error: 'online-service-pending-key',
-      actionableHint: '请先在 Rokit 设置中配置 ' + eng.label + ' 的凭据（API Key）。',
-      capabilities: { referenceAudio: eng.capabilities && eng.capabilities.referenceAudio || 'unknown' }
+      error: 'online-service-not-configured',
+      actionableHint: '当前未配置可用的在线语音适配器。',
+      capabilities: { referenceAudio: (eng.capabilities && eng.capabilities.referenceAudio) || 'unknown' }
     };
   }
   return { ok: false, error: 'engine-not-implemented:' + engineId };
 }
 
+// 统一的本地 AI 语音可用性检测结果（v1.22）
+// 不依赖任何引擎专属分支；各引擎通过 probe 适配器给出连接/响应/模型状态。
+// 重要约束：modelStatus 只来自服务真实响应；没有明确信号时统一为 unknown，
+// 绝不把「HTTP 可达」或「目录里 implemented=true」当作「模型已加载」。
+async function detectLocalAvailability(engineId, config) {
+  const cfg = config || {};
+  const checkedAt = new Date().toISOString();
+  const eng = ENGINES.filter(function (x) { return x.id === engineId; })[0];
+  const baseUrl = String(cfg.baseUrl !== undefined ? cfg.baseUrl : ((eng && eng.defaults && eng.defaults.baseUrl) || '')).trim().replace(/\/+$/, '');
+  if (!eng) {
+    return {
+      ok: false, engineId: engineId || '', engineLabel: engineId || '', engineImplemented: false,
+      baseUrl: baseUrl, connectionStatus: 'not_configured', responseStatus: 'no_response',
+      modelStatus: 'unknown', modelStatusText: _modelStatusTextOf('unknown', false), modelLoaded: null,
+      capabilities: {}, checkedAt: checkedAt,
+      failureCode: 'unknown-engine', failureReason: '未找到该本地引擎（' + (engineId || '') + '）',
+      actionableHint: '请重新选择引擎。', ready: false
+    };
+  }
+  const engineLabel = eng.label || engineId;
+  if (eng.kind !== KIND_LOCAL) {
+    return {
+      ok: false, engineId: engineId, engineLabel: engineLabel, engineImplemented: !!eng.implemented,
+      baseUrl: baseUrl, connectionStatus: 'not_configured', responseStatus: 'no_response',
+      modelStatus: 'unknown', modelStatusText: _modelStatusTextOf('unknown', false), modelLoaded: null,
+      capabilities: eng.capabilities ? Object.assign({}, eng.capabilities) : {}, checkedAt: checkedAt,
+      failureCode: 'not-local-engine', failureReason: engineLabel + ' 是在线语音服务，不走本地检测',
+      actionableHint: '在线服务请在设置中配置 API Key 并做在线连接检测。', ready: false
+    };
+  }
+  // v1.23 修复：若调用方未提供 baseUrl（undefined），使用引擎默认地址，并把它真正传入 probe；
+  //   旧实现只计算了 baseUrl 展示字段，却把原始 cfg（不含 baseUrl）传给 probe，导致默认地址不生效。
+  //   显式传入空字符串仍视为「未配置」，以便区分用户清空地址的情况。
+  const probeCfg = Object.assign({}, cfg, { baseUrl: baseUrl });
+  let p;
+  try {
+    p = await probe(engineId, probeCfg);
+  } catch (e) {
+    p = { ok: false, error: 'probe-exception', errorDetail: String((e && e.message) || e) };
+  }
+  const connectionStatus = p.connectionStatus || (p.error === 'no-baseUrl' ? 'not_configured' : 'connection_failed');
+  const responseStatus = p.responseStatus || 'no_response';
+  const modelStatus = (p.modelStatus === 'loaded' || p.modelStatus === 'not_loaded') ? p.modelStatus : 'unknown';
+  const modelStatusText = p.modelStatusText || _modelStatusTextOf(modelStatus, connectionStatus === 'connected');
+  const modelLoaded = modelStatus === 'loaded' ? true : (modelStatus === 'not_loaded' ? false : null);
+  const capabilities = (p.capabilities && p.capabilities.referenceAudio !== undefined)
+    ? Object.assign({}, p.capabilities)
+    : (eng.capabilities ? Object.assign({}, eng.capabilities) : {});
+  const base = {
+    ok: !!(p.ok && p.ok !== false),
+    engineId: engineId,
+    engineLabel: engineLabel,
+    engineImplemented: !!eng.implemented,
+    baseUrl: baseUrl,
+    connectionStatus: connectionStatus,
+    responseStatus: responseStatus,
+    modelStatus: modelStatus,
+    modelStatusText: modelStatusText,
+    modelLoaded: modelLoaded,
+    capabilities: capabilities,
+    checkedAt: checkedAt,
+    failureCode: null,
+    failureReason: '',
+    actionableHint: '',
+    ready: false
+  };
+  if (connectionStatus === 'not_configured') {
+    return Object.assign(base, {
+      ok: false,
+      failureCode: 'no-baseUrl',
+      failureReason: '服务地址未配置',
+      actionableHint: p.actionableHint || '请填写本地服务地址（含端口），例如 http://127.0.0.1:5002'
+    });
+  }
+  if (connectionStatus === 'refused') {
+    return Object.assign(base, {
+      ok: false,
+      failureCode: 'service-not-started',
+      failureReason: '本地服务未启动（端口无进程监听）',
+      actionableHint: p.actionableHint || ('请先自行启动 ' + engineLabel + ' 本地服务后再点击「重新检测」。Rokit 不会自动安装模型或部署本地服务。')
+    });
+  }
+  if (connectionStatus === 'timeout') {
+    return Object.assign(base, {
+      ok: false,
+      failureCode: 'connection-timeout',
+      failureReason: '连接本地服务超时',
+      actionableHint: p.actionableHint || '连接超时。请检查服务是否正常运行、地址端口是否正确、防火墙是否放行。'
+    });
+  }
+  if (connectionStatus !== 'connected') {
+    return Object.assign(base, {
+      ok: false,
+      failureCode: connectionStatus === 'dns_error' ? 'dns-error' : 'connection-failed',
+      failureReason: connectionStatus === 'dns_error' ? '无法解析服务地址（域名/主机名错误）' : '连接本地服务失败',
+      actionableHint: p.actionableHint || '请检查服务地址与端口是否正确，并确认服务已启动。'
+    });
+  }
+  if (responseStatus === 'unknown_service' || p.error === 'unknown-service') {
+    return Object.assign(base, {
+      ok: false,
+      failureCode: 'unknown-service',
+      failureReason: '服务可连接，但响应不符合该引擎接口',
+      actionableHint: p.actionableHint || '当前端口有 HTTP 服务，但不是所选本地引擎。请核对启动的引擎与端口，或返回引擎选择切换。'
+    });
+  }
+  if (responseStatus === 'auth_required') {
+    return Object.assign(base, {
+      ok: false,
+      failureCode: 'auth-required',
+      failureReason: '本地服务要求认证，当前配置无法访问',
+      actionableHint: p.actionableHint || '请检查本地服务的认证配置。'
+    });
+  }
+  if (responseStatus !== 'ok' || !base.ok) {
+    return Object.assign(base, {
+      ok: false,
+      failureCode: 'connection-failed',
+      failureReason: '本地服务未正常响应',
+      actionableHint: p.actionableHint || '请检查服务状态后重试。'
+    });
+  }
+  if (!eng.implemented) {
+    return Object.assign(base, {
+      ok: false,
+      failureCode: 'engine-not-implemented',
+      failureReason: engineLabel + ' 适配器尚未实现（目录占位），无法由 Rokit 生成语音',
+      actionableHint: p.actionableHint || 'Rokit 暂未为 ' + engineLabel + ' 实现适配器。请选择已支持的本地引擎。'
+    });
+  }
+  if (modelStatus === 'not_loaded') {
+    return Object.assign(base, {
+      ok: false,
+      failureCode: 'model-not-loaded',
+      failureReason: '服务可连接，但模型未加载或未就绪',
+      actionableHint: '请等待本地服务完成模型加载，或重启该服务后再点击「重新检测」。Rokit 不会替你下载或安装模型。'
+    });
+  }
+  if (modelStatus === 'loaded') {
+    return Object.assign(base, { ready: true });
+  }
+  // modelStatus === 'unknown'：服务可连接且适配器已实现，但无法从服务响应确认模型是否安装/加载。
+  // 保持可用（避免阻断真实 XTTS 现有流程），同时明确提示「无法确认」。
+  return Object.assign(base, {
+    ready: true,
+    actionableHint: '服务可连接，但无法确认模型安装/加载状态（该服务没有返回模型状态信号）。请生成测试语音以实际验证。'
+  });
+}
+
 async function testGenerate(engineId, config, payload) {
   // payload: { text, refBase64, refMime }
   // v1.20.10：xtts-v2 是第一个真实实现。
-  // v1.21：OpenAI TTS / ElevenLabs TTS 也已实现（走 testGenerate 统一约定）。
+  // v1.25：旧版 OpenAI TTS / ElevenLabs TTS 已移除，当前仅保留 xtts-v2 真实生成。
   if (engineId === 'xtts-v2') {
     // v1.20.10 紧急回归修复：把整个 payload 传下去，让 _payload.refMime 真正生效
     const r = await xttsTestGenerate(config || {}, (payload || {}).text || '', (payload || {}).refBase64 || '', payload || {});
     if (r.ok) {
       const dur = wavDurationSec(r.audio);
       r.durationSec = dur;
-    }
-    return r;
-  }
-  // v1.21：线上引擎。真实 HTTP 调用，失败时返回可识别错误，不伪装成功。
-  if (engineId === 'openai-tts' || engineId === 'elevenlabs-tts') {
-    const text = (payload || {}).text || '';
-    const cfg = config || {};
-    const r = engineId === 'openai-tts'
-      ? await openaiTtsGenerate(cfg, text, payload || {})
-      : await elevenlabsTtsGenerate(cfg, text, payload || {});
-    if (r && r.ok) {
-      // WAV 直接解析 RIFF 头；MP3 逐帧累加。两者都取不到就留 0（不伪造时长）。
-      r.durationSec = (r.mime === 'audio/wav')
-        ? wavDurationSec(r.audio)
-        : mp3DurationSec(r.audio);
     }
     return r;
   }
@@ -1497,6 +1393,7 @@ module.exports = {
   listEngines: listEngines,
   listEnginesFull: listEnginesFull,
   probe: probe,
+  detectLocalAvailability: detectLocalAvailability,
   testGenerate: testGenerate,
   getEngineDefaults: getEngineDefaults,
   // 仅测试 / 调试导出
@@ -1505,12 +1402,5 @@ module.exports = {
     testGenerate: xttsTestGenerate
   },
   _genericLocalProbe: genericLocalProbe,
-  _online: {
-    probe: onlineProbe,
-    openaiTtsGenerate: openaiTtsGenerate,
-    elevenlabsTtsGenerate: elevenlabsTtsGenerate,
-    looksLikeMp3: _looksLikeMp3
-  },
-  wavDurationSec: wavDurationSec,
-  mp3DurationSec: mp3DurationSec
+  wavDurationSec: wavDurationSec
 };

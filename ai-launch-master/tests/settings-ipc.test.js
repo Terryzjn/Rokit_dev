@@ -99,8 +99,8 @@ describe('settings-ipc · 注册契约', () => {
 });
 
 describe('settings-ipc · settings:get', () => {
-  it('原样返回 store.getSettings() 的返回值（保持对象身份）', () => {
-    const payload = { base_url: 'https://api.deepseek.com', model: 'deepseek-chat' };
+  it('返回 store.getSettings() 的非敏感字段，并剥离 api_key', () => {
+    const payload = { provider: 'deepseek', base_url: 'https://api.deepseek.com', model: 'deepseek-chat', api_key: 'sk-secret' };
     const store = fakeStore({ getSettings: vi.fn(function () { return payload; }) });
     const { handlers } = createHarness({ store: store });
     const h = handlerOf(handlers, 'settings:get');
@@ -108,7 +108,10 @@ describe('settings-ipc · settings:get', () => {
     const r = h({});
 
     expect(store.getSettings).toHaveBeenCalledTimes(1);
-    expect(r).toBe(payload);
+    expect(r).toEqual({ provider: 'deepseek', base_url: 'https://api.deepseek.com', model: 'deepseek-chat' });
+    expect(r).not.toBe(payload);
+    expect('api_key' in r).toBe(false);
+    expect(payload.api_key).toBe('sk-secret');
   });
 
   it('每次调用都重新执行 getStore()，不缓存 store 实例', () => {
@@ -161,8 +164,8 @@ describe('settings-ipc · settings:get', () => {
 });
 
 describe('settings-ipc · settings:save', () => {
-  it('参数原样透传给 store.saveSettings(s)', () => {
-    const payload = { base_url: 'https://x', api_key: 'sk-1' };
+  it('透传非敏感设置给 store.saveSettings(s)，并剥离 api_key', () => {
+    const payload = { provider: 'deepseek', base_url: 'https://x', model: 'm', api_key: 'sk-1' };
     const store = fakeStore({
       saveSettings: vi.fn(function (_s) { return { ok: true }; })
     });
@@ -172,7 +175,10 @@ describe('settings-ipc · settings:save', () => {
     h({}, payload);
 
     expect(store.saveSettings).toHaveBeenCalledTimes(1);
-    expect(store.saveSettings.mock.calls[0][0]).toBe(payload);
+    const passed = store.saveSettings.mock.calls[0][0];
+    expect(passed).toEqual({ provider: 'deepseek', base_url: 'https://x', model: 'm' });
+    expect(passed).not.toBe(payload);
+    expect('api_key' in passed).toBe(false);
   });
 
   it('原样返回 saveSettings 的返回值', () => {

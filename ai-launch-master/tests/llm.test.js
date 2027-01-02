@@ -1,6 +1,9 @@
 // Rokit · LLM 接入层单元测试
 // 覆盖：URL 拼接、错误信息映射、超时控制、缺 api_key 处理
 // vitest 全局由 vitest.config.js globals:true 注入
+// 测试统一打桩 secrets.getApiKey，禁止读取真实 OS 凭据
+const secretsMock = require('../electron/secrets');
+const getApiKeyMock = vi.spyOn(secretsMock, 'getApiKey').mockResolvedValue('mock-api-key');
 
 describe('llm.chatComplete · URL 拼接', () => {
   beforeEach(() => {
@@ -36,7 +39,7 @@ describe('llm.chatComplete · URL 拼接', () => {
       { base_url: '', api_key: 'k', model: 'deepseek-chat' },
       { messages: [{ role: 'user', content: 'hi' }] }
     );
-    expect(fetchMock.mock.calls[0][0]).toBe('https://api.deepseek.com/v1/chat/completions');
+    expect(fetchMock.mock.calls[0][0]).toBe('https://api.deepseek.com/chat/completions');
   });
 
   it('缺 api_key 时应主动抛错（v1.5：避免发送空 Bearer 后被 401 迷惑）', async () => {
@@ -46,6 +49,8 @@ describe('llm.chatComplete · URL 拼接', () => {
     });
     globalThis.fetch = fetchMock;
 
+    // 显式模拟“未配置 Key”，同时确保不读取真实系统凭据
+    getApiKeyMock.mockResolvedValueOnce('');
     const { chatComplete } = require('../electron/llm');
     await expect(chatComplete(
       { base_url: 'https://api.deepseek.com/v1', api_key: '', model: 'm' },
@@ -125,6 +130,37 @@ describe('llm.chatComplete · 错误处理', () => {
     ).rejects.toThrow(/ECONNREFUSED|x\.com/);
   });
 
+  it('401/403 应归类为鉴权失败', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: false, status: 403, text: async () => 'forbidden' });
+    const { chatComplete } = require('../electron/llm');
+    await expect(chatComplete({ base_url: 'https://x.com/v1', api_key: 'k', model: 'm' }, { messages: [] }))
+      .rejects.toThrow(/鉴权失败.*403/);
+  });
+
+  it('404 或模型不存在错误应归类为模型不存在', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: false, status: 404, text: async () => 'not found' });
+    const { chatComplete } = require('../electron/llm');
+    await expect(chatComplete({ base_url: 'https://x.com/v1', api_key: 'k', model: 'm' }, { messages: [] }))
+      .rejects.toThrow(/模型不存在.*404/);
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: false, status: 400, text: async () => 'model_not_found' });
+    await expect(chatComplete({ base_url: 'https://x.com/v1', api_key: 'k', model: 'm' }, { messages: [] }))
+      .rejects.toThrow(/模型不存在/);
+  });
+
+  it('5xx 应归类为模型服务端错误', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: false, status: 502, text: async () => 'bad gateway' });
+    const { chatComplete } = require('../electron/llm');
+    await expect(chatComplete({ base_url: 'https://x.com/v1', api_key: 'k', model: 'm' }, { messages: [] }))
+      .rejects.toThrow(/服务端错误.*502/);
+  });
+
+  it('网络异常应归类为网络错误', async () => {
+    globalThis.fetch = vi.fn().mockRejectedValue(new Error('ECONNREFUSED'));
+    const { chatComplete } = require('../electron/llm');
+    await expect(chatComplete({ base_url: 'https://x.com/v1', api_key: 'k', model: 'm' }, { messages: [] }))
+      .rejects.toThrow(/网络错误/);
+  });
+
   it('HTTP 错误的 body 应被截断到 300 字符以内', async () => {
     const longBody = 'x'.repeat(1000);
     const fetchMock = vi.fn().mockResolvedValue({
@@ -143,7 +179,7 @@ describe('llm.chatComplete · 错误处理', () => {
     }
   });
 
-  it('响应结构异常（无 choices）应返回空字符串而非崩溃', async () => {
+  it('响应结构异常（无 choices）应抛出结构异常错误', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       json: async () => ({ error: 'malformed' })
@@ -151,8 +187,36 @@ describe('llm.chatComplete · 错误处理', () => {
     globalThis.fetch = fetchMock;
 
     const { chatComplete } = require('../electron/llm');
-    const r = await chatComplete({ base_url: 'https://x.com/v1', api_key: 'k', model: 'm' }, { messages: [] });
-    expect(r).toBe('');
+    await expect(chatComplete({ base_url: 'https://x.com/v1', api_key: 'k', model: 'm' }, { messages: [] }))
+      .rejects.toThrow(/结构异常/);
+  });
+
+  it('响应缺少 content 或 content 为空时应抛错', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ choices: [{ message: {} }] })
+    });
+    let { chatComplete } = require('../electron/llm');
+    await expect(chatComplete({ base_url: 'https://x.com/v1', api_key: 'k', model: 'm' }, { messages: [] }))
+      .rejects.toThrow(/结构异常/);
+
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ choices: [{ message: { content: '   ' } }] })
+    });
+    ({ chatComplete } = require('../electron/llm'));
+    await expect(chatComplete({ base_url: 'https://x.com/v1', api_key: 'k', model: 'm' }, { messages: [] }))
+      .rejects.toThrow(/为空/);
+  });
+
+  it('非 JSON 响应应抛出结构异常错误', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => { throw new Error('bad json'); }
+    });
+    const { chatComplete } = require('../electron/llm');
+    await expect(chatComplete({ base_url: 'https://x.com/v1', api_key: 'k', model: 'm' }, { messages: [] }))
+      .rejects.toThrow(/结构异常/);
   });
 });
 

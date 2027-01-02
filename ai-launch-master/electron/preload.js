@@ -19,19 +19,15 @@ contextBridge.exposeInMainWorld('api', {
   secretsSetApiKey: (v) => ipcRenderer.invoke('secrets:set-api-key', v),
   secretsClearApiKey: () => ipcRenderer.invoke('secrets:clear-api-key'),
   secretsStatus: () => ipcRenderer.invoke('secrets:status'),
+  // 第二阶段：自定义模型额外请求 Header（值只写安全存储，读取仅状态/名称）
+  llmConfigStatus: () => ipcRenderer.invoke('llm-config:status'),
+  llmConfigSetCustomHeaders: (headers) => ipcRenderer.invoke('llm-config:set-custom-headers', headers || {}),
+  llmConfigClearCustomHeaders: () => ipcRenderer.invoke('llm-config:clear-custom-headers'),
   // v1.21：GitHub Token / YouTube Data API Key 的写入 IPC 已移除 ——
   //   GitHub Token 改由 oauth:save-credential 写入（设置 → GitHub 发布）；
   //   YouTube 改用 Google 官方 OAuth 授权（设置 → YouTube 发布）。
   //   secretsMigratePlaintext 同步移除：renderer 从未调用，启动迁移由 main 直调。
-  // v1.21：线上语音引擎（OpenAI TTS / ElevenLabs TTS）凭据。
-  //   渲染层只能写入 / 清除 / 查状态，**读不到**明文密钥。
-  secretsOnlineTtsKey: (provider) => ipcRenderer.invoke('secrets:online-tts-key', { provider }),
-  secretsSetOnlineTtsKey: (provider, value) => ipcRenderer.invoke('secrets:set-online-tts-key', { provider, value }),
-  secretsClearOnlineTtsKey: (provider) => ipcRenderer.invoke('secrets:clear-online-tts-key', { provider }),
-  // 非敏感参数（Base URL / 模型 / 音色），与密钥走两条独立通道
-  onlineTtsConfig: (provider) => ipcRenderer.invoke('online-tts:config', { provider }),
-  onlineTtsSaveConfig: (provider, config) => ipcRenderer.invoke('online-tts:save-config', { provider, config: config || {} }),
-  onlineTtsClearConfig: (provider) => ipcRenderer.invoke('online-tts:clear-config', { provider }),
+  // v1.25：旧版独立在线 TTS（OpenAI TTS / ElevenLabs TTS）IPC 已移除。
   // 主推队列
   queueSchedule: () => ipcRenderer.invoke('queue:schedule'),
   // 旧版 AI 反馈分析（采集 / 分析 / 列表）
@@ -249,7 +245,44 @@ contextBridge.exposeInMainWorld('api', {
   voiceEngineListFull: () => ipcRenderer.invoke('voice-engine:list-full'),
   voiceEngineDefaults: (payload) => ipcRenderer.invoke('voice-engine:defaults', payload || {}),
   voiceEngineProbe: (payload) => ipcRenderer.invoke('voice-engine:probe', payload || {}),
+  voiceEngineDetectLocal: (payload) => ipcRenderer.invoke('voice-engine:detect-local', payload || {}),
+  voiceEngineDetectLocalAll: (payload) => ipcRenderer.invoke('voice-engine:detect-local-all', payload || {}),
   voiceEngineTestGenerate: (payload) => ipcRenderer.invoke('voice-engine:test-generate', payload || {}),
+  // Phase 2B：在线语音服务（已注册 Qwen TTS）。仅传递非敏感配置；API Key 输入后只进主进程凭据存储，
+  //   任何接口都不会把 API Key 返回 renderer；旧 voiceEngine* 通道保持不变。
+  voiceOnlineListEngines: () => ipcRenderer.invoke('voice-online:list'),
+  voiceOnlineQwenStatus: () => ipcRenderer.invoke('voice-online:qwen-status'),
+  voiceOnlineQwenConfig: () => ipcRenderer.invoke('voice-online:qwen-config'),
+  voiceOnlineQwenSave: (payload) => ipcRenderer.invoke('voice-online:qwen-save', payload || {}),
+  voiceOnlineQwenClearKey: () => ipcRenderer.invoke('voice-online:qwen-clear-key'),
+  voiceOnlineQwenCancel: (payload) => ipcRenderer.invoke('voice-online:qwen-cancel', payload || {}),
+  // Phase 3：在线语音服务（MiniMax Speech）。独立配置与凭据命名空间；API Key 永不返回 renderer。
+  voiceOnlineMinimaxStatus: () => ipcRenderer.invoke('voice-online:minimax-status'),
+  voiceOnlineMinimaxConfig: () => ipcRenderer.invoke('voice-online:minimax-config'),
+  voiceOnlineMinimaxSave: (payload) => ipcRenderer.invoke('voice-online:minimax-save', payload || {}),
+  voiceOnlineMinimaxClearKey: () => ipcRenderer.invoke('voice-online:minimax-clear-key'),
+  voiceOnlineMinimaxCancel: (payload) => ipcRenderer.invoke('voice-online:minimax-cancel', payload || {}),
+  // Provider expansion：通用在线 Provider 通道（独立凭据槽位；API Key 永不返回 renderer）。
+  voiceOnlineProviderStatus: (providerId) => ipcRenderer.invoke('voice-online:provider-status', { providerId: String(providerId || '') }),
+  voiceOnlineProviderConfig: (providerId) => ipcRenderer.invoke('voice-online:provider-config', { providerId: String(providerId || '') }),
+  voiceOnlineProviderSave: (providerId, payload) => ipcRenderer.invoke('voice-online:provider-save', Object.assign({}, payload || {}, { providerId: String(providerId || '') })),
+  voiceOnlineProviderClearKey: (providerId) => ipcRenderer.invoke('voice-online:provider-clear-key', { providerId: String(providerId || '') }),
+  voiceOnlineProviderCancel: (payload) => ipcRenderer.invoke('voice-online:provider-cancel', payload || {}),
+  voiceOnlineVoicesList: (providerId) => ipcRenderer.invoke('voice-online:voices-list', { providerId: String(providerId || '') }),
+  voiceOnlineVoiceClone: (providerId, payload) => ipcRenderer.invoke('voice-online:voice-clone', Object.assign({}, payload || {}, { providerId: String(providerId || '') })),
+  voiceOnlineVoiceDelete: (providerId, voiceId) => ipcRenderer.invoke('voice-online:voice-delete', { providerId: String(providerId || ''), voiceId: String(voiceId || '') }),
+  // P2-3（N-3）：在线语音凭据操作状态（主进程唯一权威；Renderer 不持久化明文/操作状态）。
+  voiceOnlineCredentialPrepare: (payload) => ipcRenderer.invoke('voice-online:credential-prepare', payload || {}),
+  voiceOnlineCredentialCreate: (payload) => ipcRenderer.invoke('voice-online:credential-create', payload || {}),
+  voiceOnlineCredentialGet: (payload) => ipcRenderer.invoke('voice-online:credential-get', typeof payload === 'string' ? { operationId: payload } : (payload || {})),
+  voiceOnlineCredentialList: (payload) => ipcRenderer.invoke('voice-online:credential-list', payload || {}),
+  voiceOnlineCredentialReconcile: (payload) => ipcRenderer.invoke('voice-online:credential-reconcile', typeof payload === 'string' ? { operationId: payload } : (payload || {})),
+  voiceOnlineCredentialTerminate: (payload) => ipcRenderer.invoke('voice-online:credential-terminate', typeof payload === 'string' ? { operationId: payload } : (payload || {})),
+  voiceOnlineCredentialReplace: (payload) => ipcRenderer.invoke('voice-online:credential-replace', payload || {}),
+  voiceOnlineCredentialRecoverReplace: (payload) => ipcRenderer.invoke('voice-online:credential-recover-replace', payload || {}),
+  // Repair 008 / NEW-001：启动恢复只读诊断 + 显式批量重试（无 operationId；仅用户点击触发）。
+  voiceOnlineStartupRecoveryDiagnostic: () => ipcRenderer.invoke('voice-online:startup-recovery-diagnostic'),
+  voiceOnlineCredentialRecoverPending: () => ipcRenderer.invoke('voice-online:credential-recover-pending'),
   // AI 生成语音的自动清除（只清 AI 生成物；用户原始音源不动）
   aiVoiceCleanup: () => ipcRenderer.invoke('ai-voice:cleanup'),
   // 临时成品视频的自动清除（只清 temp/videos/final/ 下不再被需要的 final-*.mp4）
@@ -434,5 +467,24 @@ contextBridge.exposeInMainWorld('api', {
     occurredAt: String((payload && payload.occurredAt) || '')
   }),
   // 客户端版本查询（只查版本信息，**不下载任何文件**）
-  clientVersionLatest: (channel) => ipcRenderer.invoke('version:latest', { channel: String(channel || 'stable') })
+  clientVersionLatest: (channel) => ipcRenderer.invoke('version:latest', { channel: String(channel || 'stable') }),
+  // ── Phase 1：AI Capability Registry / Credential Reference（OpenAI / Gemini 试点）──
+  // 安全边界：这里**没有**读取已有密钥的通道；renderer 只能拿到非敏感元数据与稳定 credentialRef。
+  // 新密钥只能通过 aiCredentialSecretInput 提交，主进程立即写入 OS 凭据管理器，绝不回传明文。
+  aiCapabilityList: (filters) => ipcRenderer.invoke('ai-capability:list', filters || {}),
+  aiCapabilityDiagnostics: () => ipcRenderer.invoke('ai-capability:diagnostics', {}),
+  aiCredentialList: (filters) => ipcRenderer.invoke('ai-credential:list', filters || {}),
+  aiCredentialStatus: (payload) => ipcRenderer.invoke('ai-credential:status', payload || {}),
+  aiCredentialRecoverOperation: (payload) => ipcRenderer.invoke('ai-credential:recover-operation', payload || {}),
+  aiCredentialAdoptLegacy: (payload) => ipcRenderer.invoke('ai-credential:adopt-legacy', payload || {}),
+  // 自动复用：把已保存的 AI 模型 API Key 登记为同供应商在线语音凭据（无密钥参数）。
+  aiCredentialAutoReuseVoice: (payload) => ipcRenderer.invoke('ai-credential:auto-reuse-voice', payload || {}),
+  aiCredentialBind: (payload) => ipcRenderer.invoke('ai-credential:bind', payload || {}),
+  aiCredentialUnbind: (payload) => ipcRenderer.invoke('ai-credential:unbind', payload || {}),
+  aiCredentialSecretInput: (payload) => ipcRenderer.invoke('ai-credential:secret-input', payload || {}),
+  aiCredentialUpdateScope: (payload) => ipcRenderer.invoke('ai-credential:update-scope', payload || {}),
+  aiCredentialUpdateAuthScheme: (payload) => ipcRenderer.invoke('ai-credential:update-auth-scheme', payload || {}),
+  aiCredentialImpact: (payload) => ipcRenderer.invoke('ai-credential:impact', payload || {}),
+  aiCredentialRevoke: (payload) => ipcRenderer.invoke('ai-credential:revoke', payload || {}),
+  aiCredentialDelete: (payload) => ipcRenderer.invoke('ai-credential:delete', payload || {})
 });

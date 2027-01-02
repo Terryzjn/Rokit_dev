@@ -1,5 +1,5 @@
 // voice-engine module 测试 (v1.20.6)
-//   - listEngines 至少返回 LOCAL_MODEL + ONLINE_SERVICE
+//   - listEngines 返回本地引擎；保留 KIND_ONLINE 抽象（v1.25 起无在线引擎）
 //   - XTTS-v2 标记为 implemented: true
 //   - probe('xtts-v2', {baseUrl:''}) 应返回 ok:false（无地址）
 //   - probe('xtts-v2', {baseUrl:'http://127.0.0.1:1'}) 应不可达
@@ -19,13 +19,15 @@ describe('voice-engine module', () => {
     expect(xtts.defaults && xtts.defaults.baseUrl).toBe('http://127.0.0.1:5002');
     expect(xtts.defaults.baseUrl).not.toMatch(/:8020\b/); // v1.20.9: 不再用 8020
   });
-  it('列出引擎：LOCAL_MODEL + ONLINE_SERVICE 同时存在', () => {
+  it('列出引擎：本地引擎存在；保留 KIND_ONLINE 抽象但已无在线引擎', () => {
     const engines = veModule.listEngines();
     expect(Array.isArray(engines)).toBe(true);
     const locals = engines.filter(e => e.kind === veModule.KIND_LOCAL);
     const onlines = engines.filter(e => e.kind === veModule.KIND_ONLINE);
-    expect(locals.length).toBeGreaterThan(0);
-    expect(onlines.length).toBeGreaterThan(0);
+    expect(locals.length).toBe(5);
+    expect(onlines.length).toBe(0);
+    // KIND_ONLINE 抽象保留，供未来接入在线语音供应商
+    expect(veModule.KIND_ONLINE).toBe('ONLINE_SERVICE');
   });
   it('XTTS-v2 标记为 implemented', () => {
     const xtts = veModule.listEngines().filter(e => e.id === 'xtts-v2')[0];

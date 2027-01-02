@@ -120,6 +120,24 @@ describe('secrets · migratePlaintextApiKey', () => {
     expect(r.migrated).toBe(false);
   });
 
+  it('keytar 写入失败时应保留 SQLite 历史明文并返回失败', async () => {
+    // 清模块缓存，让 secrets 重新绑定本次注入的、写入会失败的 mock keytar
+    mockKeytar.setPassword = async function () { throw new Error('keytar unavailable'); };
+    delete require.cache[require.resolve('../electron/secrets')];
+    const s = require('../electron/secrets');
+    s._cache.apiKey = null;
+    let cleared = false;
+    const fakeStore = {
+      getSettings: () => ({ api_key: 'sk-plain-keep' }),
+      clearPlaintextApiKey: () => { cleared = true; }
+    };
+    const r = await s.migratePlaintextApiKey(fakeStore);
+    expect(r).toEqual({ migrated: false, reason: 'keytar-unavailable' });
+    expect(cleared).toBe(false);
+    // 避免失败 mock 污染后续用例
+    delete require.cache[require.resolve('../electron/secrets')];
+  });
+
   it('明文迁移：写入 keytar + 清空 SQLite 字段', async () => {
     const s = require('../electron/secrets');
     s._cache.apiKey = null;
@@ -207,6 +225,35 @@ describe('secrets · purgeLegacySecretSlots（v1.21 一次性清理）', () => {
     const r = await s.purgeLegacySecretSlots();
     expect(r.githubPat).toBe('absent');
     expect(r.youtubeApiKey).toBe('absent');
+    expect(r.openaiTts).toBe('absent');
+    expect(r.elevenlabsTts).toBe('absent');
+  });
+
+  it('v1.25：旧版在线 TTS 槽位应被清掉，且不影响 llm-api-key', async () => {
+    const s = require('../electron/secrets');
+    await s.setSecret('llm-api-key', 'llm_keep_me');
+    await s.setSecret('openai-tts-api-key', 'sk-tts-legacy');
+    await s.setSecret('elevenlabs-tts-api-key', 'el_legacy');
+    const r = await s.purgeLegacySecretSlots();
+    expect(r.openaiTts).toBe('dropped');
+    expect(r.elevenlabsTts).toBe('dropped');
+    expect(await s.getSecret('openai-tts-api-key')).toBe(null);
+    expect(await s.getSecret('elevenlabs-tts-api-key')).toBe(null);
+    // GPT 文本凭据绝不能被误删，也不能被 TTS Key 覆盖
+    expect(await s.getSecret('llm-api-key')).toBe('llm_keep_me');
+    expect(typeof s.getOpenaiTtsKey).toBe('undefined');
+    expect(typeof s.setOpenaiTtsKey).toBe('undefined');
+    expect(typeof s.getElevenlabsTtsKey).toBe('undefined');
+  });
+
+  it('v1.25：TTS 槽位清理幂等（连续两次第二次为 absent）', async () => {
+    const s = require('../electron/secrets');
+    await s.setSecret('openai-tts-api-key', 'sk-tts-legacy');
+    const first = await s.purgeLegacySecretSlots();
+    expect(first.openaiTts).toBe('dropped');
+    const second = await s.purgeLegacySecretSlots();
+    expect(second.openaiTts).toBe('absent');
+    expect(second.elevenlabsTts).toBe('absent');
   });
 
   it('幂等：连续跑两次第二次应全为 absent', async () => {

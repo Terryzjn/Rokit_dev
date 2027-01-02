@@ -918,9 +918,9 @@ describe('E · preload 与设置页 UI 契约', () => {
     expect(seg).not.toContain('filePath');
   });
 
-  it('E49 · 设置页存在缓存分区，且原有六个分区不变', () => {
+  it('E49 · 设置页存在缓存分区，且其余原有分区不变（v1.25 已移除线上配音分区）', () => {
     expect(HTML_SRC).toContain('id="cfg-sec-cache"');
-    ['cfg-sec-model', 'cfg-sec-voice', 'cfg-sec-github', 'cfg-sec-youtube', 'cfg-sec-wechat', 'cfg-sec-theme']
+    ['cfg-sec-model', 'cfg-sec-github', 'cfg-sec-youtube', 'cfg-sec-wechat', 'cfg-sec-theme']
       .forEach((id) => { expect(HTML_SRC).toContain('id="' + id + '"'); });
     expect(HTML_SRC).toContain("cfgNavJump('cfg-sec-cache')");
   });

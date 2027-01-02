@@ -1,16 +1,17 @@
-/* Rokit · Rokit 账号面板（设置 → Rokit 账号）
+/* Rokit · 首页右上角账号入口 + 登录 / 注册 / 账号信息面板
  *
- * 任务 ROKIT-STAGE3-DESKTOP-ACCOUNT-INTEGRATION-001 §3.1 / §3.6
+ * 任务 ROKIT-ACCOUNT-HOME-ENTRY-REDESIGN-001
+ *   · 首页顶栏右上角独立账号入口：未登录显示「登录 / 注册」；已登录显示头像 + 账号标识 + 下拉菜单
+ *   · 认证界面与账号信息视图复用原设置页账号面板逻辑（原 cfgAccount* 元素 id 保持不变）
+ *   · 设置页只负责软件配置，不再承担登录 / 注册 / 验证码 / 退出登录入口
  *
- * 设计要点：
+ * 安全边界（沿用 ROKIT-STAGE3-DESKTOP-ACCOUNT-INTEGRATION-001）：
  *   1. **Renderer 不持有任何 Token** —— 所有认证动作都通过 window.api.account* 发往
  *      Electron Main；本文件只负责表单交互与状态展示。
- *   2. **不新增一级导航** —— 账号入口是设置页里的一个分区（cfg-sec-account），
- *      沿用既有 cfg-nav-item + cfg-section 结构。
- *   3. **登录可选** —— 账号区只是设置页的一个分区；未登录不影响任何本地功能。
- *   4. 所有用户输入 / 服务端文案一律用 textContent 写入，**绝不**拼进 innerHTML
- *      （与服务端返回的 message 可能含用户输入，必须防 XSS）。
- *   5. 错误按 `kind` 分支（不解析文案），与平台侧口径一致。
+ *   2. 登录可选：未登录不影响任何本地创作 / 作品 / 素材功能；账号服务不可用静默降级。
+ *   3. 所有用户输入 / 服务端文案一律用 textContent 写入，**绝不**拼进 innerHTML。
+ *   4. 错误按 kind 分支（不解析文案），与平台侧口径一致。
+ *   5. 不虚构账号资料：邮箱 / 用户 ID / 注册时间 / 权限只来自 Main 返回的 status 视图。
  */
 (function () {
   'use strict';
@@ -29,6 +30,11 @@
     mode: 'login'
   };
 
+  // 账号菜单是否展开（仅已登录时可用）
+  var menuOpen = false;
+  // 账号弹窗当前视图：auth | info
+  var modalView = 'auth';
+
   function $(id) { return document.getElementById(id); }
 
   function el(tag, cls, text) {
@@ -36,6 +42,20 @@
     if (cls) n.className = cls;
     if (text != null) n.textContent = String(text);
     return n;
+  }
+
+  function setClass(node, cls, on) {
+    if (!node || !node.classList) return;
+    if (on) node.classList.add(cls); else node.classList.remove(cls);
+  }
+
+  function setAttr(node, name, value) {
+    if (node && typeof node.setAttribute === 'function') node.setAttribute(name, value);
+  }
+
+  function setText(id, text) {
+    var e = $(id);
+    if (e) e.textContent = text == null ? '' : String(text);
   }
 
   /** 统一的状态提示条（用 textContent，绝不 innerHTML）。 */
@@ -57,7 +77,7 @@
 
   function setBusy(on) {
     acct.busy = !!on;
-    var ids = ['cfgAccountLoginBtn', 'cfgAccountRegisterBtn', 'cfgAccountCodeBtn', 'cfgAccountLogoutBtn'];
+    var ids = ['cfgAccountLoginBtn', 'cfgAccountRegisterBtn', 'cfgAccountCodeBtn', 'cfgAccountLogoutBtn', 'accountMenuLogoutBtn'];
     for (var i = 0; i < ids.length; i++) {
       var b = $(ids[i]);
       if (b) b.disabled = acct.busy;
@@ -102,6 +122,125 @@
   // 渲染
   // -------------------------------------------------------------------------
 
+  function formatCreated(v) {
+    if (!v) return '';
+    var d = new Date(v);
+    if (isNaN(d.getTime())) return String(v);
+    return d.toLocaleString('zh-CN');
+  }
+
+  function statusText() {
+    if (acct.status === 'signed-in') {
+      return acct.serviceUnavailable ? '已登录（账号服务当前不可达）' : '已登录';
+    }
+    if (acct.status === 'session-invalid') return '会话已失效，请重新登录';
+    return '未登录';
+  }
+
+  function renderMenu() {
+    var menu = $('accountMenu');
+    var signedIn = acct.status === 'signed-in';
+    if (menuOpen && !signedIn) {
+      menuOpen = false;
+      setClass(menu, 'show', false);
+      setAttr(menu, 'aria-hidden', 'true');
+    }
+
+    if (menu) {
+      setClass(menu, 'show', !!menuOpen);
+      setAttr(menu, 'aria-hidden', menuOpen ? 'false' : 'true');
+    }
+    var entry = $('accountBtn');
+    setAttr(entry, 'aria-expanded', menuOpen ? 'true' : 'false');
+
+    if (!signedIn) return;
+
+    var account = acct.account || {};
+    var email = account.email ? String(account.email) : '';
+    var idText = (account.id != null && account.id !== '') ? String(account.id) : '';
+    var createdText = formatCreated(account.createdAt);
+
+    setText('accountMenuEmail', email || '已登录');
+    setText('accountMenuState', statusText());
+    setText('accountMenuStatus', statusText());
+    setText('accountMenuInitial', (email || '已').trim().charAt(0).toUpperCase());
+
+    // 仅展示服务端真实提供的字段；缺失则隐藏对应行，不虚构资料。
+    var emailRow = $('accountMenuEmailRow');
+    if (emailRow && emailRow.style) emailRow.style.display = email ? '' : 'none';
+    if (email) setText('accountMenuEmailValue', email);
+
+    var idRow = $('accountMenuIdRow');
+    if (idRow && idRow.style) idRow.style.display = idText ? '' : 'none';
+    if (idText) setText('accountMenuIdValue', idText);
+
+    var createdRow = $('accountMenuCreatedRow');
+    if (createdRow && createdRow.style) createdRow.style.display = createdText ? '' : 'none';
+    if (createdText) setText('accountMenuCreatedValue', createdText);
+
+    var svcNote = $('accountMenuServiceNote');
+    if (svcNote) {
+      if (acct.serviceUnavailable) {
+        svcNote.textContent = '账号服务当前不可达；本地创作、作品与素材管理不受影响。';
+        svcNote.style.display = '';
+      } else {
+        svcNote.textContent = '';
+        svcNote.style.display = 'none';
+      }
+    }
+
+    var permsEl = $('accountMenuPerms');
+    if (permsEl) {
+      permsEl.textContent = '';
+      var perms = acct.permissions || [];
+      if (!perms.length) {
+        permsEl.appendChild(el('div', 'account-menu-note', '尚未分配功能权限'));
+      } else {
+        perms.forEach(function (p) {
+          permsEl.appendChild(el('span', 'cfg-chip', p));
+        });
+      }
+    }
+  }
+
+  function renderTopbar() {
+    var signedIn = acct.status === 'signed-in';
+    var account = acct.account || {};
+    var email = account.email ? String(account.email) : '';
+    var labelText = signedIn ? (email || '已登录') : '登录 / 注册';
+
+    var btn = $('accountBtn');
+    if (btn) {
+      setClass(btn, 'signed-in', signedIn);
+      if (btn.style) btn.style.display = '';
+      if (typeof btn.setAttribute === 'function') {
+        var tip = signedIn
+          ? ('账号：' + labelText + (acct.serviceUnavailable ? '（账号服务当前不可达）' : ''))
+          : (acct.status === 'session-invalid' ? '登录会话已失效，点击重新登录' : '登录 / 注册 Rokit 账号');
+        btn.setAttribute('title', tip);
+        btn.setAttribute('aria-label', signedIn ? ('Rokit 账号：' + labelText) : '登录 / 注册 Rokit 账号');
+        btn.setAttribute('aria-expanded', menuOpen ? 'true' : 'false');
+      }
+    }
+    setText('accountLabel', labelText);
+    setText('accountInitial', signedIn ? (labelText.trim().charAt(0) || '').toUpperCase() : '');
+    renderMenu();
+  }
+
+  function updateModalTitle() {
+    var t = $('accountModalTitle');
+    if (!t) return;
+    if (acct.status === 'session-invalid') {
+      t.textContent = '重新登录 Rokit 账号';
+    } else if (acct.status === 'signed-in' && modalView === 'info') {
+      t.textContent = '账号信息';
+    } else if (acct.status === 'signed-in') {
+      t.textContent = 'Rokit 账号';
+    } else {
+      t.textContent = '登录 / 注册 Rokit 账号';
+    }
+  }
+
   function render() {
     var signedIn = acct.status === 'signed-in';
 
@@ -135,6 +274,12 @@
           });
         }
       }
+    } else if (!signedIn) {
+      // 退出 / 会话失效后清除界面上残留的账号资料（避免陈旧信息继续可见）
+      var eEmail = $('cfgAccountEmail'); if (eEmail) eEmail.textContent = '—';
+      var eId = $('cfgAccountId'); if (eId) eId.textContent = '—';
+      var eReg = $('cfgAccountCreated'); if (eReg) eReg.textContent = '—';
+      var ePerms = $('cfgAccountPerms'); if (ePerms) ePerms.textContent = '';
     }
 
     // ---- 状态徽章 ----
@@ -191,6 +336,71 @@
         ? '使用邮箱与密码登录 Rokit 账号。'
         : '还没有 Rokit 账号？填写邮箱获取验证码并注册。';
     }
+
+    renderTopbar();
+    updateModalTitle();
+  }
+
+  // -------------------------------------------------------------------------
+  // 按钮 / 菜单 / 弹窗交互
+  // -------------------------------------------------------------------------
+
+  function openMenu() {
+    if (acct.status !== 'signed-in') return;
+    menuOpen = true;
+    renderTopbar();
+  }
+
+  function closeMenu() {
+    if (!menuOpen) return;
+    menuOpen = false;
+    renderTopbar();
+  }
+
+  function toggleMenu() {
+    if (menuOpen) closeMenu(); else openMenu();
+  }
+
+  function showAccountModal() {
+    var modal = $('accountModal');
+    if (!modal) return;
+    if (typeof window.openModal === 'function') {
+      window.openModal('accountModal');
+    } else {
+      setClass(modal, 'show', true);
+    }
+  }
+
+  function hideAccountModal() {
+    var modal = $('accountModal');
+    if (!modal) return;
+    if (typeof window.closeModal === 'function') {
+      window.closeModal('accountModal');
+    } else {
+      setClass(modal, 'show', false);
+    }
+  }
+
+  function openView(view) {
+    modalView = (view === 'info' && acct.status === 'signed-in') ? 'info' : 'auth';
+    closeMenu();
+    if (modalView === 'auth' && acct.status === 'session-invalid') acct.mode = 'login';
+    render();
+    showAccountModal();
+    return refreshStatus().then(function () {
+      if (modalView === 'info' && acct.status !== 'signed-in') modalView = 'auth';
+      render();
+      return acct.status;
+    });
+  }
+
+  /** 顶栏入口点击：已登录展开/收起账号菜单；未登录直接打开认证界面。 */
+  function handleEntry() {
+    if (acct.status === 'signed-in') {
+      toggleMenu();
+      return;
+    }
+    return openView('auth');
   }
 
   // -------------------------------------------------------------------------
@@ -210,7 +420,7 @@
       render();
       return s;
     }).catch(function (e) {
-      // 账号服务不可用**不应**影响设置页其它部分
+      // 账号服务不可用**不应**影响本地功能或其它界面
       acct.serviceUnavailable = true;
       render();
     });
@@ -219,8 +429,16 @@
   function onActionResult(res, okMsg) {
     setBusy(false);
     if (res && res.ok) {
-      setActiveHint(okMsg || '操作成功。', 'ok');
-      return refreshStatus();
+      var msg = okMsg || '操作成功。';
+      return refreshStatus().then(function () {
+        if (acct.status === 'signed-in') {
+          modalView = 'info';
+          updateModalTitle();
+          setHint('cfgAccountHintSignedIn', msg, 'ok');
+        } else {
+          setActiveHint(msg, 'ok');
+        }
+      });
     }
     setActiveHint(friendlyError(res), 'warn');
     return refreshStatus();
@@ -233,9 +451,13 @@
       setActiveHint('请先填写邮箱。', 'warn');
       return;
     }
+    if (!window.api || typeof window.api.accountRequestCode !== 'function') {
+      setActiveHint('账号功能当前不可用，本地功能不受影响。', 'warn');
+      return;
+    }
     setBusy(true);
     setActiveHint('正在获取验证码…');
-    window.api.accountRequestCode(email).then(function (res) {
+    return window.api.accountRequestCode(email).then(function (res) {
       setBusy(false);
       if (res && res.ok) {
         var msg = '验证码已发送。';
@@ -263,14 +485,18 @@
     if (!email) { setActiveHint('请填写邮箱。', 'warn'); return; }
     if (!pw) { setActiveHint('请填写密码。', 'warn'); return; }
     if (!code) { setActiveHint('请填写邮箱验证码。', 'warn'); return; }
+    if (!window.api || typeof window.api.accountRegister !== 'function') {
+      setActiveHint('账号功能当前不可用，本地功能不受影响。', 'warn');
+      return;
+    }
 
     setBusy(true);
     setActiveHint('正在注册…');
-    window.api.accountRegister({ email: email, password: pw, verificationCode: code }).then(function (res) {
+    return window.api.accountRegister({ email: email, password: pw, verificationCode: code }).then(function (res) {
       // 密码输入框立即清空（不留在 DOM 里）
       var pwEl = $('cfgAccountRegPasswordInput');
       if (pwEl) pwEl.value = '';
-      onActionResult(res, '注册成功，已登录。');
+      return onActionResult(res, '注册成功，已登录。');
     }).catch(function () {
       setBusy(false);
       var pwEl = $('cfgAccountRegPasswordInput');
@@ -285,13 +511,17 @@
     var pw = ($('cfgAccountPasswordInput') && $('cfgAccountPasswordInput').value || '');
     if (!email) { setActiveHint('请填写邮箱。', 'warn'); return; }
     if (!pw) { setActiveHint('请填写密码。', 'warn'); return; }
+    if (!window.api || typeof window.api.accountLogin !== 'function') {
+      setActiveHint('账号功能当前不可用，本地功能不受影响。', 'warn');
+      return;
+    }
 
     setBusy(true);
     setActiveHint('正在登录…');
-    window.api.accountLogin({ email: email, password: pw }).then(function (res) {
+    return window.api.accountLogin({ email: email, password: pw }).then(function (res) {
       var pwEl = $('cfgAccountPasswordInput');
       if (pwEl) pwEl.value = '';
-      onActionResult(res, '登录成功。');
+      return onActionResult(res, '登录成功。');
     }).catch(function () {
       setBusy(false);
       var pwEl = $('cfgAccountPasswordInput');
@@ -302,16 +532,22 @@
 
   // ---- 退出登录 ----
   function doLogout() {
+    closeMenu();
+    acct.mode = 'login';
+    if (!window.api || typeof window.api.accountLogout !== 'function') {
+      setActiveHint('账号功能当前不可用，本地功能不受影响。', 'warn');
+      return;
+    }
     setBusy(true);
     setActiveHint('正在退出…');
-    window.api.accountLogout().then(function (res) {
+    return window.api.accountLogout().then(function (res) {
       setBusy(false);
       var pwEl = $('cfgAccountPasswordInput');
       if (pwEl) pwEl.value = '';
-      onActionResult(res, '已退出登录。');
+      return onActionResult(res, '已退出登录。');
     }).catch(function () {
       setBusy(false);
-      onActionResult(null, '已退出登录。');
+      return onActionResult(null, '已退出登录。');
     });
   }
 
@@ -326,6 +562,14 @@
   // -------------------------------------------------------------------------
 
   function bind() {
+    var entryBtn = $('accountBtn');
+    if (entryBtn) entryBtn.onclick = handleEntry;
+
+    var menuInfoBtn = $('accountMenuInfoBtn');
+    if (menuInfoBtn) menuInfoBtn.onclick = function () { return openView('info'); };
+    var menuLogoutBtn = $('accountMenuLogoutBtn');
+    if (menuLogoutBtn) menuLogoutBtn.onclick = function () { closeMenu(); return doLogout(); };
+
     var btnLogin = $('cfgAccountLoginBtn');
     if (btnLogin) btnLogin.onclick = doLogin;
     var btnReg = $('cfgAccountRegisterBtn');
@@ -370,6 +614,22 @@
         doRegister();
       };
     }
+
+    // 点击菜单外部 / 按 Esc 关闭账号菜单（只在真实 DOM 生效；测试 stub 的 addEventListener 为空实现）
+    if (document && typeof document.addEventListener === 'function') {
+      document.addEventListener('click', function (e) {
+        if (!menuOpen) return;
+        var menu = $('accountMenu');
+        var btn = $('accountBtn');
+        var t = e && e.target;
+        if (menu && t && (t === menu || (menu.contains && menu.contains(t)))) return;
+        if (btn && t && (t === btn || (btn.contains && btn.contains(t)))) return;
+        closeMenu();
+      });
+      document.addEventListener('keydown', function (e) {
+        if (menuOpen && e && e.key === 'Escape') closeMenu();
+      });
+    }
   }
 
   // ---- 主进程推送状态变化（会话失效 / 被吊销 / 账号禁用）----
@@ -398,11 +658,20 @@
     refreshStatus();
   }
 
-  // 暴露给 index.html（设置页打开时调用刷新）
+  // 供 HTML 内联关闭按钮调用（账号弹窗使用统一 modal 控制器）
+  window.closeAccountModal = hideAccountModal;
+
+  // 暴露给 index.html / 测试
   window.rokitAccountPanel = {
     refresh: refreshStatus,
     render: render,
-    init: init
+    init: init,
+    handleEntry: handleEntry,
+    openAuth: function () { return openView('auth'); },
+    openInfo: function () { return openView('info'); },
+    closeMenu: closeMenu,
+    closeModal: hideAccountModal,
+    logout: doLogout
   };
 
   if (document.readyState === 'loading') {

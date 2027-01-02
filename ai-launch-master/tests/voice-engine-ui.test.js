@@ -207,7 +207,7 @@ describe('语音生成页 _nextBlockedReason 状态机', () => {
 
   test('本地 + 适配器未实现 + 没 skip → 禁用', () => {
     const r = call({ kind: 'LOCAL_MODEL', engineId: 'f5-tts' });
-    expect(r).toMatch(/该引擎适配器尚未实现/);
+    expect(r).toMatch(/暂不支持该本地引擎/);
     expect(r).not.toBe('');
   });
 
@@ -269,58 +269,58 @@ describe('语音生成页 _nextBlockedReason 状态机', () => {
     expect(r).toMatch(/尚未检测本地服务连接/);
   });
 
-  test('在线 + 适配器未实现 → 禁用', () => {
+  test('在线（旧适配器未实现）→ 统一按未接入在线适配器禁用', () => {
     const r = call({
       kind: 'ONLINE_SERVICE',
-      engineId: 'openai-tts',
-      enginesCache: [{ id: 'openai-tts', implemented: false }]
+      engineId: 'online-stub',
+      enginesCache: [{ id: 'online-stub', implemented: false }]
     });
-    expect(r).toMatch(/该在线服务适配器尚未实现/);
+    expect(r).toBe('当前版本未接入可用的在线语音适配器，请选择本地语音模型');
   });
 
-  test('在线 + 无 API Key → 禁用 + 提示"请先配置 API Key"', () => {
+  test('在线（无旧 API Key）→ 统一按未接入在线适配器禁用', () => {
     const r = call({
       kind: 'ONLINE_SERVICE',
-      engineId: 'openai-tts',
-      enginesCache: [{ id: 'openai-tts', implemented: true }]
+      engineId: 'online-stub',
+      enginesCache: [{ id: 'online-stub', implemented: true }]
     });
-    expect(r).toMatch(/请先在设置中配置 API Key/);
+    expect(r).toBe('当前版本未接入可用的在线语音适配器，请选择本地语音模型');
   });
 
-  test('在线 + 有 API Key + reachable 但未测试 → 禁用', () => {
+  test('在线（保留旧 apiKey 状态 + reachable）→ 仍统一禁用', () => {
     const r = call({
       kind: 'ONLINE_SERVICE',
-      engineId: 'openai-tts',
-      enginesCache: [{ id: 'openai-tts', implemented: true }],
+      engineId: 'online-stub',
+      enginesCache: [{ id: 'online-stub', implemented: true }],
       online: { apiKeyPresent: true },
       reachable: true
     });
-    expect(r).toMatch(/已连接在线服务.*尚未生成测试语音/);
+    expect(r).toBe('当前版本未接入可用的在线语音适配器，请选择本地语音模型');
   });
 
-  test('在线 + 已测试 → 启用', () => {
+  test('在线 + 已测试 → 仍丢弃旧在线状态并统一禁用', () => {
     const r = call({
       kind: 'ONLINE_SERVICE',
-      engineId: 'openai-tts',
-      enginesCache: [{ id: 'openai-tts', implemented: true }],
+      engineId: 'online-stub',
+      enginesCache: [{ id: 'online-stub', implemented: true }],
       online: { apiKeyPresent: true },
       tested: true,
       lastTestDurationSec: 3,
       lastTestMime: 'audio/mpeg'
     });
-    expect(r).toBe('');
+    expect(r).toBe('当前版本未接入可用的在线语音适配器，请选择本地语音模型');
   });
 
-  test('在线 + 有 testError → 禁用 + 提示', () => {
+  test('在线 + 旧 testError → 统一禁用，不再暴露旧在线错误', () => {
     const r = call({
       kind: 'ONLINE_SERVICE',
-      engineId: 'openai-tts',
-      enginesCache: [{ id: 'openai-tts', implemented: true }],
+      engineId: 'online-stub',
+      enginesCache: [{ id: 'online-stub', implemented: true }],
       online: { apiKeyPresent: true },
       testError: 'invalid-key'
     });
-    expect(r).toMatch(/上次测试失败/);
-    expect(r).toMatch(/invalid-key/);
+    expect(r).toBe('当前版本未接入可用的在线语音适配器，请选择本地语音模型');
+    expect(r).not.toMatch(/invalid-key/);
   });
 });
 
@@ -586,119 +586,66 @@ describe('voiceEnginePickKind 跨类切换清空子状态', () => {
 });
 
 // =====================================================================
-// 7) voiceEnginePickEngine：online 服务查询 API Key 存在性
+// 7) voiceEnginePickKind：不再依赖旧在线 TTS 专属凭据 IPC
 // =====================================================================
-describe('voiceEnginePickEngine 处理 online apiKey', () => {
-  test('online 服务：异步写入 apiKeyPresent（来自 secretsStatus）', async () => {
-    const sb = makeSandbox();
-    let captured = null;
-    sb.window = sb;
-    sb.window.api = {
-      secretsStatus: () => Promise.resolve({ hasApiKey: true })
-    };
-    sb.state.voiceEngine = {
-      kind: 'ONLINE_SERVICE',
-      engineId: '',
-      local: { baseUrl: '' },
-      online: { providerId: '', apiKeyPresent: false }
-    };
-
-    // 复算关键分支
-    await new Promise(resolve => {
-      const _origEngineId = '';
-      sb.state.voiceEngine.engineId = 'openai-tts';
-      sb.state.voiceEngine.online.providerId = 'openai-tts';
-      sb.window.api.secretsStatus().then(r => {
-        sb.state.voiceEngine.online.apiKeyPresent = !!(r && r.hasApiKey);
-        captured = sb.state.voiceEngine.online.apiKeyPresent;
-        resolve();
-      });
-    });
-
-    expect(captured).toBe(true);
+describe('voiceEnginePickKind 保留通用 online 状态且不再查询旧在线 TTS 凭据', () => {
+  test('index.html 不再引用旧在线 TTS 凭据/配置 IPC', () => {
+    expect(idxHtml).not.toMatch(/secretsOnlineTtsKey|secretsOnlineTtsSet|secretsOnlineTtsClear/);
+    expect(idxHtml).not.toMatch(/onlineTtsConfig|onlineTtsConfigSave|onlineTtsConfigClear/);
   });
 
-  test('online 服务：secretsStatus 返回 hasApiKey=false → apiKeyPresent=false', async () => {
-    const sb = makeSandbox();
-    sb.window = sb;
-    sb.window.api = { secretsStatus: () => Promise.resolve({ hasApiKey: false }) };
-    sb.state.voiceEngine = { kind: 'ONLINE_SERVICE', online: {} };
-
-    let captured;
-    await sb.window.api.secretsStatus().then(r => {
-      sb.state.voiceEngine.online.apiKeyPresent = !!(r && r.hasApiKey);
-      captured = sb.state.voiceEngine.online.apiKeyPresent;
-    });
-
-    expect(captured).toBe(false);
+  test('voiceEnginePickKind 源码不含旧在线 API Key / 配置查询', () => {
+    const src = pickVarAssigned('voiceEnginePickKind');
+    expect(src).not.toMatch(/secretsOnlineTtsKey|onlineTtsConfig/);
   });
 
-  test('secretsStatus IPC 不可用 → 静默（不抛错）', async () => {
-    const sb = makeSandbox();
-    sb.window = sb;
-    // 故意**不**定义 window.api（IPC 不可用场景）
-    sb.state.voiceEngine = { kind: 'ONLINE_SERVICE', online: {} };
-
-    // 复算"安全降级"逻辑：typeof !== 'function' 时跳过（参考 index.html 中的守卫）
-    let didThrow = false;
-    try {
-      if (sb.window.api && typeof sb.window.api.secretsStatus === 'function') {
-        await sb.window.api.secretsStatus();
-      }
-    } catch (e) { didThrow = true; }
-
-    expect(didThrow).toBe(false);
-    expect(sb.state.voiceEngine.online.apiKeyPresent).toBeUndefined(); // 没被写过
-  });
-
-  test('secretsStatus IPC 返回 rejected → 静默（不抛错）', async () => {
-    const sb = makeSandbox();
-    sb.window = sb;
-    sb.window.api = {
-      secretsStatus: () => Promise.reject(new Error('IPC broken'))
-    };
-    sb.state.voiceEngine = { kind: 'ONLINE_SERVICE', online: {} };
-
-    let didThrow = false;
-    try {
-      await sb.window.api.secretsStatus().catch(function() { /* swallow like renderer does */ });
-      sb.state.voiceEngine.online.apiKeyPresent = false;
-    } catch (e) { didThrow = true; }
-
-    expect(didThrow).toBe(false);
-    expect(sb.state.voiceEngine.online.apiKeyPresent).toBe(false);
+  test('通用 online 占位状态结构保留（providerId / apiKeyPresent / cfg）', () => {
+    const r = (() => {
+      const sb = makeSandbox();
+      vm.runInContext(`
+        window.voiceEnginePickKind = function (kind){
+          if (!state.voiceEngine) state.voiceEngine = {};
+          state.voiceEngine.kind = kind;
+          state.voiceEngine.engineId = '';
+          if (kind !== 'ONLINE_SERVICE') {
+            state.voiceEngine.online = { providerId: '', apiKeyPresent: false, cfg: null, authOk: false, authNote: '' };
+          }
+          return state.voiceEngine;
+        };
+      `, sb);
+      sb.state.voiceEngine = { kind: 'LOCAL_MODEL', online: { providerId: '', apiKeyPresent: false } };
+      return sb.window.voiceEnginePickKind('ONLINE_SERVICE');
+    })();
+    expect(r.kind).toBe('ONLINE_SERVICE');
+    expect(r.online).toHaveProperty('providerId');
+    expect(r.online).toHaveProperty('apiKeyPresent');
   });
 });
 
 // =====================================================================
-// 8) voiceEngineRunTest：在线服务 API Key 守卫
+// 8) voiceEngineRunTest：在线服务统一拒绝（旧独立在线适配器已移除）
 // =====================================================================
-describe('voiceEngineRunTest 在线服务 API Key 守卫', () => {
-  // 复算守卫逻辑
-  function guard(kind, online) {
-    if (kind === 'ONLINE_SERVICE' && !(online && online.apiKeyPresent)) {
-      return { allowed: false, reason: 'no-api-key' };
-    }
-    if (kind === 'LOCAL_MODEL') {
-      // 不强制：依赖 reachable
-      return { allowed: true };
-    }
+describe('voiceEngineRunTest 在线服务统一拒绝', () => {
+  // 复算守卫逻辑（当前实现：在线一律拒绝，仅本地可用）
+  function guard(kind) {
+    if (kind === 'ONLINE_SERVICE') return { allowed: false, reason: 'online-adapter-unavailable' };
+    if (kind === 'LOCAL_MODEL') return { allowed: true };
     return { allowed: true };
   }
 
-  test('在线 + 无 API Key → 阻止', () => {
-    expect(guard('ONLINE_SERVICE', null)).toEqual({ allowed: false, reason: 'no-api-key' });
-    expect(guard('ONLINE_SERVICE', {})).toEqual({ allowed: false, reason: 'no-api-key' });
-    expect(guard('ONLINE_SERVICE', { apiKeyPresent: false })).toEqual({ allowed: false, reason: 'no-api-key' });
+  test('在线（无论是否保留旧 apiKey 状态）→ 阻止并返回 online-adapter-unavailable', () => {
+    expect(guard('ONLINE_SERVICE')).toEqual({ allowed: false, reason: 'online-adapter-unavailable' });
   });
 
-  test('在线 + 有 API Key → 允许', () => {
-    expect(guard('ONLINE_SERVICE', { apiKeyPresent: true })).toEqual({ allowed: true });
+  test('本地 → 允许进入后续检测/测试流程', () => {
+    expect(guard('LOCAL_MODEL')).toEqual({ allowed: true });
   });
 
-  test('本地（不管 reachable）→ 允许进入下一步（reachable 检测在 detect 阶段独立处理）', () => {
-    expect(guard('LOCAL_MODEL', null)).toEqual({ allowed: true });
-    expect(guard('LOCAL_MODEL', { apiKeyPresent: false })).toEqual({ allowed: true });
+  test('index.html voiceEngineRunTest 对在线有防御性失败提示且不含旧在线生成分支', () => {
+    const src = pickVarAssigned('voiceEngineRunTest');
+    expect(src).toMatch(/ve\.kind !== 'LOCAL_MODEL'/);
+    expect(src).toMatch(/当前版本未接入可用的在线语音适配器/);
+    expect(src).not.toMatch(/secretsOnlineTtsKey|onlineTtsConfig|voiceEngineProbe/);
   });
 });
 

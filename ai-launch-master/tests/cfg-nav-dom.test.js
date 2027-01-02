@@ -27,7 +27,7 @@ while ((m = secRe.exec(html))) sectionIds.push({ id: m[1], data: m[2] });
 const uniqNav = Array.from(new Set(navIds));
 
 describe('设置页 · 导航 id ↔ 分区 id 匹配', () => {
-  it('至少有 4 个导航项（AI 模型 + 线上配音 + GitHub + YouTube + 公众号 + 主题）', () => {
+  it('至少有 6 个导航项（AI 模型 + GitHub + YouTube + 公众号 + 统计与隐私 + 主题 + 视频缓存管理）', () => {
     expect(uniqNav.length).toBeGreaterThanOrEqual(6);
   });
 
@@ -68,7 +68,7 @@ describe('设置页 · 冗余自动发布 UI 已移除', () => {
   });
 
   it('其他设置分区仍然保留', () => {
-    ['cfg-sec-model', 'cfg-sec-voice', 'cfg-sec-github', 'cfg-sec-youtube', 'cfg-sec-wechat', 'cfg-sec-theme']
+    ['cfg-sec-model', 'cfg-sec-github', 'cfg-sec-youtube', 'cfg-sec-wechat', 'cfg-sec-theme']
       .forEach((id) => { expect(html).toContain('id="' + id + '"'); });
   });
 

@@ -396,7 +396,9 @@ module.exports = function registerWechatIpc(ctx) {
 
 受影响的测试（2026-10-23 观察）：
 
-`ai-demo-next-enabled.js`、`ai-demo-voice-flow.test.js`、`ai-scroll-capture-v120.test.js`、`audit-ux.js`、`audit.js`、`cfg-nav-dom.test.js`、`fmt-check.js`、`gh-pages-publish.test.js`、`github-video-publish.test.js`、`local-video-flow.test.js`、`online-tts-no-key-boot.test.js`、`online-tts-ui-static.test.js`、`producthunt-publisher.test.js`、`github-stats.test.js`。
+`ai-demo-next-enabled.js`、`ai-demo-voice-flow.test.js`、`ai-scroll-capture-v120.test.js`、`audit-ux.js`、`audit.js`、`cfg-nav-dom.test.js`、`fmt-check.js`、`gh-pages-publish.test.js`、`github-video-publish.test.js`、`local-video-flow.test.js`、`producthunt-publisher.test.js`、`github-stats.test.js`。
+
+> v1.25 更新：`online-tts-no-key-boot.test.js`、`online-tts-ui-static.test.js` 已随旧版独立在线 TTS 子系统一起删除。
 
 建议加一个 `tests/_source.js`，统一把 `renderer/**/*.js` 按加载顺序拼起来；测试里只改一行读取方式，不要每个测试手写路径。
 
@@ -541,7 +543,7 @@ module.exports = function registerWechatIpc(ctx) {
 | BYOK / 设置 | `hasApi()` | 2315 |
 | GitHub 凭据 UI | `cfgGhRefreshStatus()` | 2638 |
 | YouTube 凭据 UI | `cfgYtRefreshStatus()` | 2841 |
-| 在线 TTS | `ONLINE_TTS` | 2885 |
+| 旧版独立在线 TTS | 已移除（v1.25 / `ROKIT-LEGACY-TTS-CLEANUP-001`） | — |
 | AI 文案 / 聊天 UI | `pf()` / `genCopy()` | 3433 / 3445 |
 | 弹窗 / confirm | `openModal()` / `confirmModal()` | 4144 / 4184 |
 | 导航 | `go()` / `STAGES` | 4215 / 4269 |

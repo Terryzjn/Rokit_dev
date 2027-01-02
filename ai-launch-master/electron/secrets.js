@@ -21,10 +21,14 @@ const SERVICE = 'Rokit';
 const ACCOUNT_API_KEY = 'llm-api-key';
 const ACCOUNT_GITHUB_PAT = 'github-pat';
 const ACCOUNT_YOUTUBE_API_KEY = 'youtube-api-key';
-// v1.21：线上语音引擎凭据（OpenAI TTS / ElevenLabs TTS）。
-//   与本地 API Key 一样只进 OS 凭据管理器，**绝不**写入 SQLite / settings JSON / 日志。
+// v1.21 遗留：旧版独立在线 TTS（OpenAI TTS / ElevenLabs TTS）凭据槽位。
+//   v1.25 起该子系统已移除；常量仅保留给 purgeLegacySecretSlots() 做一次性清理，
+//   不再提供任何读写接口。
 const ACCOUNT_OPENAI_TTS_KEY = 'openai-tts-api-key';
 const ACCOUNT_ELEVENLABS_TTS_KEY = 'elevenlabs-tts-api-key';
+// 第二阶段：自定义模型额外请求 Header 值（JSON map）。
+//   settings 只存 Header 名称列表；值仅存 OS 凭据管理器，绝不回传渲染层或写日志。
+const ACCOUNT_LLM_CUSTOM_HEADERS = 'llm-custom-headers';
 
 // 模块级缓存（避免每次 LLM 调用都走 keytar）
 const cache = { apiKey: null, githubPat: null };
@@ -93,26 +97,45 @@ async function clearApiKey() {
   return deleteSecret(ACCOUNT_API_KEY);
 }
 
-// v1.21：线上语音引擎（OpenAI TTS / ElevenLabs TTS）专属凭据接口。
-//   - 密钥只落 OS 凭据管理器（keytar）；渲染层永远拿不到明文，只拿到「是否已配置」布尔值。
-//   - 清除后 getXxx 返回 null，后续请求自然不再携带旧密钥。
-async function getOpenaiTtsKey() {
-  return getSecret(ACCOUNT_OPENAI_TTS_KEY);
+// 第二阶段：自定义模型额外请求 Header（仅主进程调用；渲染层只拿状态/名称，不拿值）
+async function getCustomHeaders() {
+  const raw = await getSecret(ACCOUNT_LLM_CUSTOM_HEADERS);
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out = {};
+    Object.keys(parsed).forEach(function (k) {
+      if (typeof parsed[k] === 'string' && parsed[k]) out[k] = parsed[k];
+    });
+    return out;
+  } catch (_e) {
+    return {};
+  }
 }
-async function setOpenaiTtsKey(value) {
-  return setSecret(ACCOUNT_OPENAI_TTS_KEY, value);
+
+async function setCustomHeaders(headers, options) {
+  options = options || {};
+  if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return false;
+  const current = options.merge === false ? {} : await getCustomHeaders();
+  const next = Object.assign({}, current);
+  Object.keys(headers).forEach(function (k) {
+    const v = headers[k];
+    if (typeof v === 'string' && v) next[k] = v;
+  });
+  if (!Object.keys(next).length) return deleteSecret(ACCOUNT_LLM_CUSTOM_HEADERS).then(function () { return true; });
+  const before = await getSecret(ACCOUNT_LLM_CUSTOM_HEADERS);
+  const persisted = await setSecret(ACCOUNT_LLM_CUSTOM_HEADERS, JSON.stringify(next));
+  if (!persisted) {
+    // 写入失败时恢复旧缓存，避免内存里残留未持久化的新值被后续请求误用
+    cache[ACCOUNT_LLM_CUSTOM_HEADERS] = before;
+    return false;
+  }
+  return true;
 }
-async function clearOpenaiTtsKey() {
-  return deleteSecret(ACCOUNT_OPENAI_TTS_KEY);
-}
-async function getElevenlabsTtsKey() {
-  return getSecret(ACCOUNT_ELEVENLABS_TTS_KEY);
-}
-async function setElevenlabsTtsKey(value) {
-  return setSecret(ACCOUNT_ELEVENLABS_TTS_KEY, value);
-}
-async function clearElevenlabsTtsKey() {
-  return deleteSecret(ACCOUNT_ELEVENLABS_TTS_KEY);
+
+async function clearCustomHeaders() {
+  return deleteSecret(ACCOUNT_LLM_CUSTOM_HEADERS);
 }
 
 // v1.21：getGithubPat / getYoutubeApiKey 一并删除——
@@ -135,7 +158,12 @@ async function migratePlaintextApiKey(store) {
     store.clearPlaintextApiKey && store.clearPlaintextApiKey();
     return { migrated: true, reason: 'already-in-keytar' };
   }
-  await setApiKey(plaintext);
+  const persisted = await setApiKey(plaintext);
+  if (persisted !== true) {
+    // keytar 不可用 / 写入失败：绝不删除 SQLite 中的历史明文（它是当前唯一副本）。
+    logger.warn('[secrets] API Key 迁移失败：系统凭据管理器不可用，保留 SQLite 历史明文');
+    return { migrated: false, reason: 'keytar-unavailable' };
+  }
   store.clearPlaintextApiKey && store.clearPlaintextApiKey();
   logger.info('[secrets] API Key 已迁移到 OS 凭据管理器，SQLite 字段已清空');
   return { migrated: true };
@@ -149,9 +177,12 @@ async function migratePlaintextApiKey(store) {
 //         该槽位里的 PAT 是其唯一可用的 GitHub 凭据（github:put-file 与
 //         连通性测试都把它当兜底）。所以先迁移进 oauth-github 再删。
 //   幂等：迁移后 oauth-github 记录存在，下次启动直接走"已有"分支删槽位，无副作用。
-//   返回 { githubPat: 'migrated'|'dropped'|'absent', youtubeApiKey: 'dropped'|'absent' }
+//   v1.25：追加清理旧版独立在线 TTS 凭据槽位（openai-tts-api-key / elevenlabs-tts-api-key）。
+//         两个槽位不与 llm-api-key 共用，也不迁移到 llm-api-key，直接删除。
+//   返回 { githubPat: 'migrated'|'dropped'|'absent', youtubeApiKey: 'dropped'|'absent',
+//          openaiTts: 'dropped'|'absent', elevenlabsTts: 'dropped'|'absent' }
 async function purgeLegacySecretSlots() {
-  const result = { githubPat: 'absent', youtubeApiKey: 'absent' };
+  const result = { githubPat: 'absent', youtubeApiKey: 'absent', openaiTts: 'absent', elevenlabsTts: 'absent' };
 
   // --- GitHub PAT 槽位 ---
   try {
@@ -196,6 +227,30 @@ async function purgeLegacySecretSlots() {
     }
   } catch (e) {
     logger.warn('[secrets] 清理 youtube-api-key 槽位失败', { error: String(e && e.message || e) });
+  }
+
+  // --- 旧版独立在线 TTS 槽位（openai-tts-api-key / elevenlabs-tts-api-key） ---
+  // 旧版 OpenAI TTS / ElevenLabs TTS 独立子系统已移除；槽位直接删除，不迁移。
+  // llm-api-key 与这两个槽位完全独立，绝不受影响。
+  try {
+    const legacyOpenaiTts = await getSecret(ACCOUNT_OPENAI_TTS_KEY);
+    if (legacyOpenaiTts) {
+      await deleteSecret(ACCOUNT_OPENAI_TTS_KEY);
+      result.openaiTts = 'dropped';
+      logger.info('[secrets] legacy openai-tts-api-key slot purged');
+    }
+  } catch (e) {
+    logger.warn('[secrets] 清理 openai-tts-api-key 槽位失败', { error: String(e && e.message || e) });
+  }
+  try {
+    const legacyElevenlabsTts = await getSecret(ACCOUNT_ELEVENLABS_TTS_KEY);
+    if (legacyElevenlabsTts) {
+      await deleteSecret(ACCOUNT_ELEVENLABS_TTS_KEY);
+      result.elevenlabsTts = 'dropped';
+      logger.info('[secrets] legacy elevenlabs-tts-api-key slot purged');
+    }
+  } catch (e) {
+    logger.warn('[secrets] 清理 elevenlabs-tts-api-key 槽位失败', { error: String(e && e.message || e) });
   }
 
   return result;
@@ -293,13 +348,10 @@ module.exports = {
   getApiKey,
   setApiKey,
   clearApiKey,
-  // v1.21：线上语音引擎凭据
-  getOpenaiTtsKey,
-  setOpenaiTtsKey,
-  clearOpenaiTtsKey,
-  getElevenlabsTtsKey,
-  setElevenlabsTtsKey,
-  clearElevenlabsTtsKey,
+  // 第二阶段：自定义模型额外请求 Header（仅主进程；返回 map，不暴露给渲染层）
+  getCustomHeaders,
+  setCustomHeaders,
+  clearCustomHeaders,
   // OAuth Token（Phase 1：GitHub）
   setOauthToken,
   getOauthToken,

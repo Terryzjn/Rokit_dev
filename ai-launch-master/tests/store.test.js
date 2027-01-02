@@ -41,10 +41,12 @@ describe('Store · 初始化', () => {
   it('应当幂等调用 migrate（重复实例化不应抛错）', () => {
     const { Store } = require('../electron/store');
     const s1 = new Store(dbPath);
-    s1.saveSettings({ api_key: 'k1', model: 'm1' });
+    s1.saveSettings({ provider: 'deepseek', model: 'm1', api_key: 'k1' });
     const s2 = new Store(dbPath);
     const out = s2.getSettings();
-    expect(out.api_key).toBe('k1');
+    // 新保存不再写入明文 Key；provider 会随设置持久化
+    expect(out.api_key).toBe('');
+    expect(out.provider).toBe('deepseek');
     expect(out.model).toBe('m1');
   });
 });
@@ -54,21 +56,25 @@ describe('Store · Settings', () => {
     const { Store } = require('../electron/store');
     const store = new Store(dbPath);
     const s = store.getSettings();
-    expect(s.base_url).toBe('https://api.deepseek.com/v1');
+    expect(s.provider).toBe('');
+    expect(s.base_url).toBe('https://api.deepseek.com');
     expect(s.api_key).toBe('');
-    expect(s.model).toBe('deepseek-chat');
+    expect(s.model).toBe('deepseek-flash');
   });
 
   it('保存后能取回完整字段', () => {
     const { Store } = require('../electron/store');
     const store = new Store(dbPath);
     const r = store.saveSettings({
+      provider: 'openai',
       base_url: 'https://api.openai.com/v1',
-      api_key: 'sk-test',
+      api_key: 'sk-test-should-not-persist',
       model: 'gpt-4o-mini'
     });
+    expect(r.provider).toBe('openai');
     expect(r.base_url).toBe('https://api.openai.com/v1');
-    expect(r.api_key).toBe('sk-test');
+    // saveSettings 不接收新的明文 api_key
+    expect(r.api_key).toBe('');
     expect(r.model).toBe('gpt-4o-mini');
     expect(r.updated_at).toBeTruthy();
   });
@@ -77,9 +83,44 @@ describe('Store · Settings', () => {
     const { Store } = require('../electron/store');
     const store = new Store(dbPath);
     const r = store.saveSettings({ api_key: 'only-key' });
-    expect(r.base_url).toBe('https://api.deepseek.com/v1');
-    expect(r.model).toBe('deepseek-chat');
-    expect(r.api_key).toBe('only-key');
+    expect(r.provider).toBe('');
+    expect(r.base_url).toBe('https://api.deepseek.com');
+    expect(r.model).toBe('deepseek-flash');
+    expect(r.api_key).toBe('');
+  });
+});
+
+describe('Store · Settings 安全与 provider 补列', () => {
+  it('saveSettings 不覆盖也不清空历史 sqlite 明文 Key，仅显式 clear 才清', () => {
+    const { Store } = require('../electron/store');
+    const store = new Store(dbPath);
+    if (store.mode !== 'sqlite') return;
+    store.saveSettings({ provider: 'deepseek', model: 'm1' });
+    store.run("UPDATE settings SET api_key = ? WHERE id = 1", ['legacy-plain']);
+    store.saveSettings({ provider: 'openai', base_url: 'https://api.openai.com/v1', model: 'gpt-4o-mini', api_key: 'new-should-ignore' });
+    const s = store.getSettings();
+    expect(s.provider).toBe('openai');
+    expect(s.api_key).toBe('legacy-plain');
+    store.clearPlaintextApiKey();
+    expect(store.getSettings().api_key).toBe('');
+  });
+
+  it('历史 v14 库缺少 provider 列时启动会自动补列并保持 provider 持久化', () => {
+    const { Store } = require('../electron/store');
+    const store = new Store(dbPath);
+    if (store.mode !== 'sqlite') return;
+    store.saveSettings({ base_url: 'https://api.deepseek.com/v1', model: 'deepseek-chat' });
+    store.exec('ALTER TABLE settings DROP COLUMN provider');
+    store.run('PRAGMA user_version = 14');
+    try { store.db.close(); } catch (_e) {}
+    const reopened = new Store(dbPath);
+    const cols = reopened.all('PRAGMA table_info(settings)').map(function (c) { return c.name; });
+    expect(cols).toContain('provider');
+    expect(reopened.version).toBe(14);
+    expect(reopened.getSettings().provider).toBe('');
+    expect(reopened.getSettings().base_url).toBe('https://api.deepseek.com/v1');
+    reopened.saveSettings({ provider: 'deepseek', base_url: 'https://api.deepseek.com/v1', model: 'deepseek-chat' });
+    expect(reopened.getSettings().provider).toBe('deepseek');
   });
 });
 
@@ -205,7 +246,8 @@ describe('Store · JSON 兜底', () => {
     }
     // json 模式下，损坏文件应回退到默认 settings
     const s = store.getSettings();
-    expect(s.base_url).toBe('https://api.deepseek.com/v1');
+    expect(s.provider).toBe('');
+    expect(s.base_url).toBe('https://api.deepseek.com');
     expect(s.api_key).toBe('');
   });
 
@@ -216,11 +258,13 @@ describe('Store · JSON 兜底', () => {
       // sqlite 模式下不测试 json 落盘（已通过 CRUD 测试覆盖）
       return;
     }
-    store.saveSettings({ api_key: 'k', model: 'm' });
+    store.saveSettings({ provider: 'deepseek', api_key: 'k', model: 'm' });
     const jsonFile = path.join(tmpDir, 'ai-launch-master-data.json');
     expect(fs.existsSync(jsonFile)).toBe(true);
     const data = JSON.parse(fs.readFileSync(jsonFile, 'utf8'));
-    expect(data.settings.api_key).toBe('k');
+    expect(data.settings.provider).toBe('deepseek');
+    expect(data.settings.model).toBe('m');
+    expect(data.settings.api_key).toBeUndefined();
   });
 });
 
@@ -328,10 +372,12 @@ describe('Store · Channels（推广渠道）', () => {
   it('迁移应当幂等：旧库 v1 升级到 v2 后可正常增删渠道', () => {
     const { Store } = require('../electron/store');
     const s1 = new Store(dbPath);
-    s1.saveSettings({ api_key: 'k' });
+    s1.saveSettings({ provider: 'deepseek', model: 'm1', api_key: 'k' });
     // 再次实例化：触发 migrate 检查（已是 v2 应直接跳过）
     const s2 = new Store(dbPath);
-    expect(s2.getSettings().api_key).toBe('k');
+    expect(s2.getSettings().provider).toBe('deepseek');
+    expect(s2.getSettings().model).toBe('m1');
+    expect(s2.getSettings().api_key).toBe('');
     // 新表可写
     s2.saveChannel({ name: 'A', kind: 'custom' });
     expect(s2.listChannels()).toHaveLength(1);

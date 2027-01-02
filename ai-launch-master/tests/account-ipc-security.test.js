@@ -216,26 +216,51 @@ describe('账号分区 DOM · 结构完整性', () => {
     expect(dups, '重复 id: ' + dups.join(',')).toEqual([]);
   });
 
-  it('账号分区的 nav item 与 section 一一对应', () => {
+  it('设置页不再包含账号 nav item / section（ROKIT-ACCOUNT-HOME-ENTRY-REDESIGN-001）', () => {
     const html = readFile('index.html');
     const sections = [...new Set([...html.matchAll(/data-section="(cfg-sec-[^"]+)"/g)].map((m) => m[1]))];
     const navs = [...new Set([...html.matchAll(/data-section="(cfg-sec-[^"]+)" onclick="cfgNavJump/g)].map((m) => m[1]))];
-    expect(sections).toContain('cfg-sec-account');
-    expect(navs).toContain('cfg-sec-account');
-    // 每个 nav 都要有对应 section，反之亦然
+    expect(sections).not.toContain('cfg-sec-account');
+    expect(navs).not.toContain('cfg-sec-account');
+    // 设置页每个 nav 仍须有对应 section，反之亦然
     for (const n of navs) expect(sections).toContain(n);
     for (const s of sections) expect(navs).toContain(s);
   });
 
-  it('账号分区不新增一级导航（只作为设置页的一个 section）', () => {
+  it('账号认证 / 资料 DOM 位于独立 accountModal，设置页不再承担登录注册退出入口', () => {
     const html = readFile('index.html');
-    // 账号分区必须位于 settingsModal 内部
-    const modalStart = html.indexOf('id="settingsModal"');
-    const modalEnd = html.indexOf('id="settingsModal"') + 20000;
-    const accountIdx = html.indexOf('id="cfg-sec-account"');
-    expect(modalStart).toBeGreaterThan(-1);
-    expect(accountIdx).toBeGreaterThan(modalStart);
-    expect(accountIdx).toBeLessThan(modalEnd);
+    const accountModalIdx = html.indexOf('id="accountModal"');
+    const settingsIdx = html.indexOf('id="settingsModal"');
+    expect(accountModalIdx).toBeGreaterThan(-1);
+    expect(settingsIdx).toBeGreaterThan(accountModalIdx);
+    const accountScope = html.slice(accountModalIdx, settingsIdx);
+    for (const id of ['cfgAccountSignedOut', 'cfgAccountLoginForm', 'cfgAccountRegisterForm', 'cfgAccountCodeBtn', 'cfgAccountSignedIn', 'cfgAccountLogoutBtn']) {
+      expect(accountScope).toContain('id="' + id + '"');
+    }
+    // 设置弹窗及其后的页面中不得再出现账号登录 / 注册 / 验证码 / 退出入口
+    const settingsScope = html.slice(settingsIdx);
+    for (const id of ['cfgAccountEmailInput', 'cfgAccountPasswordInput', 'cfgAccountCodeInput', 'cfgAccountRegisterBtn', 'cfgAccountLoginBtn', 'cfgAccountLogoutBtn', 'cfg-sec-account']) {
+      expect(settingsScope).not.toContain(id);
+    }
+  });
+
+  it('首页顶栏右上角提供未登录「登录 / 注册」入口与账号下拉菜单', () => {
+    const html = readFile('index.html');
+    const topbarStart = html.indexOf('id="titleBar"');
+    const wcStart = html.indexOf('id="wcCtrls"');
+    expect(topbarStart).toBeGreaterThan(-1);
+    expect(wcStart).toBeGreaterThan(topbarStart);
+    const topbarScope = html.slice(topbarStart, wcStart);
+    expect(topbarScope).toContain('id="accountBtn"');
+    expect(topbarScope).toContain('id="accountLabel"');
+    expect(topbarScope).toContain('登录 / 注册');
+    expect(topbarScope).toContain('id="accountMenu"');
+    expect(topbarScope).toContain('账号信息');
+    expect(topbarScope).toContain('退出登录');
+    expect(topbarScope).toContain('id="accountMenuPerms"');
+    // 账号菜单/弹窗均显式退出拖动区
+    expect(html).toMatch(/\.account-btn,\.account-btn \*,\.account-menu,\.account-menu \*\{[^}]*-webkit-app-region:no-drag/);
+    expect(html).toMatch(/#accountModal,#accountModal \*\{[^}]*-webkit-app-region:no-drag/);
   });
 
   it('账号面板脚本已引入', () => {
